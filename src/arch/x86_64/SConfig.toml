@@ -1,0 +1,29 @@
+[module]
+id = "kernel.arch.x86_64"
+name = "x86_64 Architecture"
+description = "x86_64 CPU and interrupt-controller options."
+
+[[option]]
+id = "apic"
+name = "APIC interrupt controller"
+type = "bool"
+default = true
+feature = "apic"
+help = "Enable local APIC and IOAPIC discovery when firmware tables are available."
+
+[[option]]
+id = "smp"
+name = "Symmetric Multiprocessing (SMP)"
+type = "bool"
+default = true
+feature = "smp"
+help = "Bring up Application Processors via ACPI MADT and enable multi-CPU scheduling and TLB shootdowns."
+
+[[option]]
+id = "iommu"
+name = "IOMMU DMA remapping (Intel VT-d / AMD-Vi)"
+type = "bool"
+default = true
+feature = "iommu"
+help = "Enable Intel VT-d (DMAR) and AMD-Vi (IVRS) hardware DMA remapping when firmware tables are available."
+

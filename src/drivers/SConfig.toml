@@ -1,0 +1,108 @@
+[module]
+id = "kernel.drivers"
+name = "Drivers"
+description = "Console, input, display, Ethernet, and entropy driver options."
+
+[[option]]
+id = "serial"
+name = "Serial console"
+type = "bool"
+default = true
+feature = "serial"
+help = "Enable COM1 serial output for debugging and QEMU logs."
+
+[[option]]
+id = "framebuffer"
+name = "Framebuffer console"
+type = "bool"
+default = true
+feature = "framebuffer"
+help = "Enable GOP framebuffer console support for UEFI boots; disable to force VGA/text fallback."
+
+[[option]]
+id = "vga_text"
+name = "VGA text console"
+type = "bool"
+default = true
+feature = "vga-text"
+help = "Enable the legacy VGA text console used by BIOS boots."
+
+[[option]]
+id = "keyboard"
+name = "Keyboard input"
+type = "bool"
+default = true
+feature = "keyboard"
+help = "Enable PS/2 keyboard input for the interactive shell."
+
+[[option]]
+id = "usb_keyboard"
+name = "USB keyboard input"
+type = "bool"
+default = false
+feature = "usb-keyboard"
+help = "Use a directly attached USB boot keyboard on an xHCI controller."
+
+[[option]]
+id = "gpm"
+name = "TTY mouse selection"
+type = "bool"
+default = true
+feature = "gpm"
+help = "Enable the TTY pointer and selection, PS/2 mouse, and optional Microsoft serial mouse on COM2."
+
+[[option]]
+id = "usb_mouse"
+name = "USB mouse input"
+type = "bool"
+default = true
+feature = "usb-mouse"
+help = "Use a directly attached USB boot mouse on an xHCI controller."
+
+[[option]]
+id = "bochs_vbe"
+name = "Bochs VBE display"
+type = "bool"
+default = true
+feature = "bochs-vbe"
+help = "Drive the Bochs/QEMU standard VGA (-vga std) in graphics mode for /dev/fb0 on BIOS boots. UEFI boots use the firmware's GOP framebuffer."
+
+[[option]]
+id = "e1000"
+name = "Intel E1000 networking"
+type = "bool"
+default = true
+feature = "e1000"
+help = "Enable the QEMU 82540EM driver and IPv4 networking. Uses procfs for interface and resolver configuration."
+
+[[option]]
+id = "virtio_blk"
+name = "VirtIO block storage"
+type = "bool"
+default = true
+feature = "virtio-blk"
+help = "Enable modern VirtIO PCI block devices (/dev/vda, GPT partitions)."
+
+[[option]]
+id = "virtio_rng"
+name = "VirtIO entropy"
+type = "bool"
+default = true
+feature = "virtio-rng"
+help = "Accept host entropy from a modern VirtIO PCI entropy device."
+
+[[option]]
+id = "virtio_gpu"
+name = "VirtIO GPU 2D"
+type = "bool"
+default = false
+feature = "virtio-gpu"
+help = "Use a modern non-VGA VirtIO GPU PCI device for /dev/fb0 on a separate QEMU output."
+
+[[option]]
+id = "virtio_gpu_virgl"
+name = "VirtIO GPU VirGL"
+type = "bool"
+default = false
+feature = "virtio-gpu-virgl"
+help = "Enable classic VirGL capability discovery on VirtIO GPU devices with a host OpenGL renderer. Includes the VirtIO GPU 2D driver."

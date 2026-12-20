@@ -1,0 +1,16 @@
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Sreehari Anil"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+[[annotations]]
+# SaeOS wraps glyphs rasterized from Pillow's subset of Aileron Regular.
+# https://dotcolon.net/fonts/aileron/
+path = "src/drivers/font.rs"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 Sreehari Anil", "Sora Sagano"]
+SPDX-License-Identifier = "AGPL-3.0-only AND CC0-1.0"
+

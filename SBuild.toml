@@ -1,0 +1,18 @@
+[module]
+id = "kernel"
+name = "Kernel"
+
+[config]
+files = []
+children = [
+    "src/scheduler/SConfig.toml",
+    "src/time/SConfig.toml",
+    "src/mm/SConfig.toml",
+    "src/drivers/SConfig.toml",
+    "src/net/SConfig.toml",
+    "src/arch/x86_64/SConfig.toml",
+    "src/sound/SConfig.toml",
+    "src/fs/SConfig.toml",
+    "src/shell/SConfig.toml",
+    "src/boot_test/SConfig.toml",
+]

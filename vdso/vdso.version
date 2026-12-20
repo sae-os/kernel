@@ -1,0 +1,10 @@
+/* Inspired by Linux's vDSO symbol versioning (LINUX_2.6). */
+SAEOS_1.0 {
+    global:
+        __vdso_clock_gettime;
+        __vdso_gettimeofday;
+        __vdso_time;
+        __vdso_getcpu;
+    local:
+        *;
+};
