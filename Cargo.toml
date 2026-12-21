@@ -66,3 +66,17 @@ bench = false
 saeos-elf = { path = "../elf" }
 saeos-crypto = { path = "../crypto" }
 saeos-vdso-abi = { path = "../abi/vdso-abi" }
+
+[workspace]
+resolver = "3"
+members = ["kani-ring", "kani-mapping", "kani-buddy"]
+
+[workspace.package]
+edition = "2024"
+
+[profile.dev-kernel]
+inherits = "dev"
+opt-level = 2
+debug = true
+debug-assertions = true
+overflow-checks = true

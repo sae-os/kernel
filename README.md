@@ -5,12 +5,27 @@ The monolithic x86-64 kernel, host model and verification sources for [SaeOS](ht
 ## Development
 
 Follow the [distribution build guide](https://github.com/sae-os/distribution/blob/main/docs/build.md).
-Edit this project at `sources/kernel` and run the following from the distribution root.
+From an initialized distribution directory, use the four-project kernel profile:
 
 ```sh
+mess sync --profile kernel
+nix develop .#kernel
 make defconfig
+cd sources/kernel
+make bios uefi
 make check
 ```
+
+Kernel Make targets also include `asm`, `clippy` and `clean`. Direct builds
+write to `target/` here. Set `O` to change the output directory and
+`PROFILE=dev-kernel` or `PROFILE=release` for optimized builds.
+Set `CONFIG` to select a Ratconf file or `FEATURES` to pass a resolved list.
+By default Make reads the distribution configuration if present. The
+distribution Makefile passes its own features and output directory.
+
+Run Cargo from this directory to load the firmware flags. The kernel and
+three Kani packages share a lockfile. The ELF, ABI and crypto dependencies
+are sibling checkouts under the distribution root.
 
 Run `reuse lint` here. Create your branch and pull request in this repository.
 For linked changes, test the combined workspace and reference the related pull requests.
