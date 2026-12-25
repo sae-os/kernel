@@ -420,6 +420,12 @@ pub fn install_current(image: PreparedImage) -> (u64, u64) {
     crate::scheduler::with_scheduler(|scheduler| {
         if let Some(task) = scheduler.task_mut(task) {
             task.fs_base = 0;
+    if let Some(process) = process
+        && let Some(process) = crate::scheduler::PROCESSES.lock().process_mut(process)
+    {
+        // Nothing of the old program is left to protect.
+        process.private = process.credentials.uid != process.credentials.real_uid;
+    }
         }
     });
     crate::arch::x86_64::cpu::set_fs_base(0);

@@ -128,6 +128,9 @@ pub struct ProcessControlBlock {
     pub file_creation_mask: u16,
     pub job: Job,
     pub has_execed: bool,
+    /// Only root may look into it, because it has or had privileges that its
+    /// user lacks (not `dumpable` in Linux).
+    pub private: bool,
     pub signals: Signals,
     /// True while the process is stopped by a job-control stop signal.
     pub stopped: bool,
@@ -185,6 +188,7 @@ impl ProcessControlBlock {
                 group: id,
             },
             has_execed: false,
+            private: false,
             signals: Signals::default(),
             stopped: false,
             stop_signal: None,
@@ -697,6 +701,7 @@ impl ProcessTable {
         let signals = parent_record.signals.fork();
         let name = parent_record.name.clone();
         let program = parent_record.program.clone();
+        let private = parent_record.private;
         let child = self.create(address_space, thread)?;
         let record = self.process_mut(child).expect("new process exists");
         record.parent = Some(parent);
@@ -706,6 +711,7 @@ impl ProcessTable {
         record.signals = signals;
         record.name = name;
         record.program = program;
+        record.private = private;
         self.process_mut(parent)
             .ok_or(ProcessError::UnknownProcess)?
             .children

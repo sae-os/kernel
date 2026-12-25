@@ -1,4 +1,5 @@
 use super::format::{self, Memory, State, Task};
+use super::links::{Descriptors, Link, ProcessLink};
 use crate::fs::credentials::{Credentials, Permissions};
 use crate::fs::file::OpenFlags;
 use crate::fs::inode::{DirEntry, Inode, InodeKind, Stat};
@@ -16,7 +17,7 @@ use core::any::Any;
 
 /// Which process or thread an inode is about.
 #[derive(Clone, Copy)]
-struct Target {
+pub(super) struct Target {
     process: ProcessId,
     /// Tells the process from a later one with the same number.
     serial: TaskId,
@@ -57,19 +58,32 @@ impl Target {
     }
 
     /// Run `read` on the process, if it still exists.
-    fn with<T>(self, read: impl FnOnce(&mut ProcessControlBlock) -> T) -> FsResult<T> {
+    pub(super) fn with<T>(self, read: impl FnOnce(&mut ProcessControlBlock) -> T) -> FsResult<T> {
         self.process(&mut PROCESSES.lock()).map(read)
     }
 
     /// An inode number no other target or file has.
-    fn ino(self, file: u64) -> u64 {
+    pub(super) fn ino(self, file: u64) -> u64 {
         let task = self.thread.unwrap_or(self.serial).0;
         task << 24 | u64::from(self.group) << 23 | file
     }
 
-    fn stat(self, fs_id: u64, file: u64, kind: InodeKind, mode: u16) -> Stat {
+    pub(super) fn is_current(self) -> bool {
+        crate::scheduler::current_process() == Some(self.process)
+    }
+
+    /// Root owns the files of a private process, except the directories that
+    /// anyone may read.
+    pub(super) fn stat(self, fs_id: u64, file: u64, kind: InodeKind, mode: u16) -> Stat {
+        let open = kind == InodeKind::Directory && mode == 0o555;
         let (uid, gid) = self
-            .with(|process| (process.credentials.uid, process.credentials.gid))
+            .with(|process| {
+                if process.private && !open {
+                    (0, 0)
+                } else {
+                    (process.credentials.uid, process.credentials.gid)
+                }
+            })
             .unwrap_or_default();
         Stat {
             ino: self.ino(file),
@@ -326,6 +340,9 @@ enum File {
     Stat,
     Statm,
     Status,
+    Cwd,
+    Exe,
+    Descriptors,
 }
 
 /// The files of a process and of each of its threads.
@@ -359,6 +376,26 @@ impl Inode for PidDirectory {
         if name == "task" && target.group {
             return Ok(Arc::new(TaskDirectory { fs_id, target }));
         }
+        let link = |link, file| {
+            Ok(Arc::new(ProcessLink {
+                fs_id,
+                target,
+                link,
+                ino: file as u64,
+            }) as Arc<dyn Inode>)
+        };
+        match name {
+            "cwd" => return link(Link::Cwd, File::Cwd),
+            "exe" => return link(Link::Exe, File::Exe),
+            "fd" => {
+                return Ok(Arc::new(Descriptors {
+                    fs_id,
+                    target,
+                    ino: File::Descriptors as u64,
+                }));
+            }
+            _ => {}
+        }
         let (_, file) = FILES
             .into_iter()
             .find(|(own, _)| *own == name)
@@ -382,6 +419,11 @@ impl Inode for PidDirectory {
             .into_iter()
             .map(|(name, file)| entry(name, file, InodeKind::File))
             .collect();
+        entries.extend([
+            entry("cwd", File::Cwd, InodeKind::Symlink),
+            entry("exe", File::Exe, InodeKind::Symlink),
+            entry("fd", File::Descriptors, InodeKind::Directory),
+        ]);
         if self.target.group {
             entries.push(entry("task", File::Tasks, InodeKind::Directory));
         }
@@ -475,7 +517,7 @@ impl PidFile {
             File::Cmdline => target
                 .with(|process| process.program.clone())?
                 .map_or_else(Vec::new, |program| program.arguments.clone()),
-            File::Directory | File::Tasks => return Err(Errno::EISDIR),
+            _ => return Err(Errno::EINVAL),
         })
     }
 }

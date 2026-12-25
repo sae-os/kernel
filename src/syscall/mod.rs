@@ -2081,7 +2081,12 @@ mod kernel {
         fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno> {
             let pid = current_process().ok_or(Errno::ENOSYS)?;
             let mut processes = crate::scheduler::PROCESSES.lock();
-            change.apply(&mut processes.process_mut(pid).ok_or(Errno::ENOSYS)?.credentials)
+            let process = processes.process_mut(pid).ok_or(Errno::ENOSYS)?;
+            let effective = (process.credentials.uid, process.credentials.gid);
+            change.apply(&mut process.credentials)?;
+            // Memory and files may still be from before the change.
+            process.private |= effective != (process.credentials.uid, process.credentials.gid);
+            Ok(())
         }
 
         fn wait(&self, pid: Option<u64>, no_hang: bool) -> Result<Option<(u64, i32)>, Errno> {
@@ -2186,6 +2191,7 @@ mod kernel {
                 let process = processes.process_mut(pid).expect("current process exists");
                 process.has_execed = true;
                 process.credentials.apply_setuid(image.setuid);
+                process.private |= process.credentials.uid != process.credentials.real_uid;
                 process.signals.reset_for_exec();
                 (process.files.clone(), process.signals.ignored_mask())
             };

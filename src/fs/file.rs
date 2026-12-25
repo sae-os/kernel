@@ -170,6 +170,11 @@ impl OpenFile {
         })
     }
 
+    /// What was opened, even if `inode` is a session of a device.
+    pub fn node(&self) -> &Arc<dyn Inode> {
+        self.node.as_ref().unwrap_or(&self.inode)
+    }
+
     pub(super) fn advance_readahead(&self, page: u64) -> Option<(u64, u32)> {
         self.readahead.lock().advance(page)
     }
@@ -446,6 +451,14 @@ impl FileTable {
     /// How many descriptors fit without growing, in the steps of Linux.
     pub fn capacity(&self) -> usize {
         self.slots.lock().len().max(64).next_power_of_two()
+    }
+
+    /// The open descriptors, ascending.
+    pub fn numbers(&self) -> Vec<Fd> {
+        (0..)
+            .zip(self.slots.lock().iter())
+            .filter_map(|(fd, slot)| slot.is_some().then_some(fd))
+            .collect()
     }
 
     pub fn open_count(&self) -> usize {

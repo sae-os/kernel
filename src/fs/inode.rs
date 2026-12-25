@@ -72,6 +72,9 @@ pub struct DirEntry {
     pub kind: InodeKind,
 }
 
+/// An object, and the path it was opened with, if any.
+pub type NamedInode = (Arc<dyn Inode>, Option<String>);
+
 pub trait Inode: Send + Sync + Any {
     fn stat(&self) -> Stat;
 
@@ -163,6 +166,16 @@ pub trait Inode: Send + Sync + Any {
     /// Read the target path of a symbolic link.
     fn readlink(&self) -> FsResult<String> {
         Err(Errno::EINVAL)
+    }
+
+    /// Like [`Self::readlink`], for a link that not everyone may read.
+    fn readlink_as(&self, _reader: &Credentials) -> FsResult<String> {
+        self.readlink()
+    }
+
+    /// For a link that leads to an object rather than to a path.
+    fn follow(&self, _reader: &Credentials) -> FsResult<Option<NamedInode>> {
+        Ok(None)
     }
 
     /// How `/proc/<pid>/fd` names an open file that has no path.

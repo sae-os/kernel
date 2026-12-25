@@ -10,4 +10,6 @@ pub mod format;
 #[cfg(not(host_model))]
 mod files;
 #[cfg(not(host_model))]
+mod links;
+#[cfg(not(host_model))]
 pub use files::Processes;
