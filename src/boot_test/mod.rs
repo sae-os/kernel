@@ -557,7 +557,9 @@ fn wait_event_test() -> bool {
 /// keep switching. Busy-polling tasks would show up as missing idle ticks.
 fn idle_test() -> bool {
     const IDLE_MS: u64 = 200;
-    const MAX_SWITCHES: u64 = 20;
+    // The screen refresh (every 50 ms, two tasks), the entropy task (100 ms)
+    // and the writeback (250 ms) need up to 25 together.
+    const MAX_SWITCHES: u64 = 40;
     // Let the waker exit and the reaper finish first.
     scheduler::sleep_ms(10);
     let before = scheduler::stats();
