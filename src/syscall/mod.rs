@@ -52,6 +52,32 @@ pub const PATH_MAX: usize = 4096;
 const MAX_TRANSFER: usize = 64 * 1024;
 
 /// What the process side of the kernel provides to syscalls.
+/// What `syslog(2)` can ask of the kernel log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogRequest {
+    /// Take up to `max` bytes out of the queue `/proc/kmsg` reads; waits.
+    Consume {
+        max: usize,
+    },
+    /// The newest whole messages since the last clear that fit in `max`.
+    Newest {
+        max: usize,
+        clear: bool,
+    },
+    Clear,
+    ConsoleOff,
+    ConsoleOn,
+    ConsoleLevel(u8),
+    /// Bytes `Consume` has left to return.
+    Unread,
+    Capacity,
+}
+
+pub enum LogReply {
+    Bytes(Vec<u8>),
+    Number(usize),
+}
+
 pub trait ProcessOps {
     fn getpid(&self) -> u64;
     fn getppid(&self) -> u64;
@@ -73,6 +99,14 @@ pub trait ProcessOps {
     }
     fn set_signal_mask(&self, mask: u64);
     fn credentials(&self) -> Credentials;
+    /// Whether `kernel.dmesg_restrict` is set.
+    fn log_restricted(&self) -> bool {
+        false
+    }
+    /// Carry out a permitted and valid `syslog(2)` request.
+    fn kernel_log(&self, _request: LogRequest) -> Result<LogReply, Errno> {
+        Err(Errno::ENOSYS)
+    }
     fn file_creation_mask(&self, _replacement: Option<u16>) -> u16 {
         0
     }
@@ -367,6 +401,7 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         GETSOCKOPT => net::sockopt(context, args, true),
         GETPID => Ok(context.process.getpid()),
         GETPPID => Ok(context.process.getppid()),
+        SYSLOG => syslog(context, a0 as i32, a1, a2 as i32),
         GETSID => context.process.job(a0 as i32).map(|job| job.session.0),
         GETPGID => context.process.job(a0 as i32).map(|job| job.group.0),
         SETSID => context.process.create_session(),
@@ -989,6 +1024,55 @@ fn readlinkat_syscall<M: UserMemory>(
     let count = bytes.len().min(buf_len as usize);
     context.memory.write(buf_ptr, &bytes[..count])?;
     Ok(count as u64)
+}
+
+/// `syslog(2)`, with Linux's action numbers, checks and results.
+fn syslog<M: UserMemory>(
+    context: &Context<M>,
+    action: i32,
+    address: u64,
+    length: i32,
+) -> Result<u64, Errno> {
+    const READ_ALL: i32 = 3;
+    const SIZE_BUFFER: i32 = 10;
+
+    let public = matches!(action, READ_ALL | SIZE_BUFFER) && !context.process.log_restricted();
+    if !public && !context.process.credentials().can_syslog() {
+        return Err(Errno::EPERM);
+    }
+    let buffer = || match usize::try_from(length) {
+        Ok(max) if address != 0 => Ok(max),
+        _ => Err(Errno::EINVAL),
+    };
+    let request = match action {
+        // Open and close do nothing.
+        0 | 1 => return Ok(0),
+        2 => LogRequest::Consume { max: buffer()? },
+        READ_ALL | 4 => LogRequest::Newest {
+            max: buffer()?,
+            clear: action == 4,
+        },
+        5 => LogRequest::Clear,
+        6 => LogRequest::ConsoleOff,
+        7 => LogRequest::ConsoleOn,
+        8 if (1..=8).contains(&length) => LogRequest::ConsoleLevel(length as u8),
+        9 => LogRequest::Unread,
+        SIZE_BUFFER => LogRequest::Capacity,
+        _ => return Err(Errno::EINVAL),
+    };
+    if matches!(
+        request,
+        LogRequest::Consume { max: 0 } | LogRequest::Newest { max: 0, .. }
+    ) {
+        return Ok(0);
+    }
+    match context.process.kernel_log(request)? {
+        LogReply::Bytes(bytes) => {
+            context.memory.write(address, &bytes)?;
+            Ok(bytes.len() as u64)
+        }
+        LogReply::Number(number) => Ok(number as u64),
+    }
 }
 
 fn change_id<M: UserMemory>(
@@ -1848,8 +1932,8 @@ fn getdents64<M: UserMemory>(
 #[cfg(not(host_model))]
 mod kernel {
     use super::{
-        Context, CredentialChange, Credentials, DeviceMapping, Outcome, ProcessOps, Protection,
-        SignalAction, dispatch,
+        Context, CredentialChange, Credentials, DeviceMapping, LogReply, LogRequest, Outcome,
+        ProcessOps, Protection, SignalAction, dispatch,
     };
     use crate::arch::x86_64::syscall::UserFrame;
     use crate::fs::Errno;
@@ -1948,6 +2032,33 @@ mod kernel {
 
         fn set_signal_mask(&self, mask: u64) {
             crate::scheduler::set_current_signal_mask(mask);
+        }
+
+        fn log_restricted(&self) -> bool {
+            crate::klog::restricted()
+        }
+
+        fn kernel_log(&self, request: LogRequest) -> Result<LogReply, Errno> {
+            use crate::klog;
+
+            match request {
+                LogRequest::Consume { max } => {
+                    let mut bytes = alloc::vec![0; max.min(crate::fs::kmsg::MAX_CONSUME)];
+                    let count = crate::fs::kmsg::consume(&mut bytes, false)?;
+                    bytes.truncate(count);
+                    return Ok(LogReply::Bytes(bytes));
+                }
+                LogRequest::Newest { max, clear } => {
+                    return Ok(LogReply::Bytes(klog::newest(max, clear)));
+                }
+                LogRequest::Clear => klog::clear(),
+                LogRequest::ConsoleOff => klog::silence_console(),
+                LogRequest::ConsoleOn => klog::restore_console(),
+                LogRequest::ConsoleLevel(level) => klog::set_console_level(level),
+                LogRequest::Unread => return Ok(LogReply::Number(klog::unread_bytes())),
+                LogRequest::Capacity => return Ok(LogReply::Number(klog::CAPACITY)),
+            }
+            Ok(LogReply::Number(0))
         }
 
         fn credentials(&self) -> Credentials {

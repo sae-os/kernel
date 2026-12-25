@@ -1,5 +1,5 @@
 //! Device files: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/console`,
-//! `/dev/dsp`, the numbered framebuffers, and the terminal devices.
+//! `/dev/kmsg`, `/dev/dsp`, the numbered framebuffers, and the terminal devices.
 //! Devices are ordinary inodes, so they use the same `open` / `write` path
 //! as files; `/dev/dsp` and `/dev/fb0` hand each open its own inode
 //! (`sound/mod.rs`, `drivers/fb.rs`).
@@ -31,6 +31,8 @@ enum Device {
     Console,
     /// Per-session controlling terminal alias (`/dev/tty`).
     ControllingTty,
+    /// The kernel log (`fs/kmsg.rs`).
+    Kmsg,
     /// Sound output (OSS): each open gets the card through
     /// `sound::open`; `ENODEV` without a card.
     Dsp,
@@ -44,8 +46,9 @@ enum Device {
     Vfio,
 }
 
-const DEVICES: [(&str, Device); 6] = [
+const DEVICES: [(&str, Device); 7] = [
     ("console", Device::Console),
+    ("kmsg", Device::Kmsg),
     ("urandom", Device::Urandom),
     ("dsp", Device::Dsp),
     ("fb0", Device::Fb(0)),
@@ -100,9 +103,11 @@ impl Inode for DeviceNode {
             Device::Urandom => crate::random::fill(buf),
             #[cfg(not(host_model))]
             Device::Display(_) | Device::Gpu(_) | Device::Vfio => Err(Errno::EINVAL),
-            Device::Console | Device::ControllingTty | Device::Dsp | Device::Fb(_) => {
-                Err(Errno::EINVAL)
-            }
+            Device::Console
+            | Device::ControllingTty
+            | Device::Kmsg
+            | Device::Dsp
+            | Device::Fb(_) => Err(Errno::EINVAL),
         }
     }
 
@@ -143,6 +148,8 @@ impl Inode for DeviceNode {
         }
         match self.device {
             #[cfg(not(host_model))]
+            Device::Kmsg => super::kmsg::DevKmsg::open(self.stat(), _flags, _credentials).map(Some),
+            #[cfg(not(host_model))]
             Device::Dsp => crate::sound::open(self.ino, self.fs_id).map(Some),
             #[cfg(not(host_model))]
             Device::Fb(index) => crate::drivers::fb::open(index, self.ino, self.fs_id).map(Some),
@@ -153,7 +160,7 @@ impl Inode for DeviceNode {
             #[cfg(not(host_model))]
             Device::Vfio => crate::drivers::vfio::open(self.stat(), _credentials).map(Some),
             #[cfg(host_model)]
-            Device::Dsp | Device::Fb(_) => Err(Errno::ENODEV),
+            Device::Kmsg | Device::Dsp | Device::Fb(_) => Err(Errno::ENODEV),
             _ => Ok(None),
         }
     }
@@ -254,6 +261,7 @@ impl DevFs {
                 let mode = match device {
                     Device::Null | Device::Zero | Device::ControllingTty => 0o666,
                     Device::Urandom => 0o444,
+                    Device::Kmsg => 0o644,
                     #[cfg(not(host_model))]
                     Device::Display(_) | Device::Gpu(_) | Device::Vfio => 0o600,
                     Device::Console | Device::Dsp | Device::Fb(_) => 0o600,

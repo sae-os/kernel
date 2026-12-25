@@ -12,10 +12,10 @@ use crate::drivers::vga::Color;
 #[cfg(feature = "mm-selftest")]
 use crate::mm::selftest::{self, Status};
 use crate::mm::{HEAP_SIZE, heap_start};
-use crate::println;
 use crate::scheduler;
 use crate::task::TaskState;
 use crate::time;
+use crate::{print, println};
 
 pub fn execute(cmd: &str) {
     if super::fs_commands::execute(cmd) {
@@ -45,21 +45,24 @@ pub fn execute(cmd: &str) {
             println!("  ls [path] / cat / stat / mkdir / rm <path> - Files");
             println!("  write <path> <text> - Create or replace a file");
             println!("  dmesg   - Show the kernel log");
-            println!("  loglevel [error|warn|info|debug|trace] - Show or set the log threshold");
+            println!(
+                "  loglevel [1-8|error|warn|info|debug|trace] - Show or set the console log level"
+            );
             println!("  <text>  - Echoes your input back to the screen");
         }
         "clear" => {
             console::clear_screen();
         }
-        "dmesg" => crate::klog::replay(|line| println!("{}", line)),
-        "loglevel" => println!("loglevel={:?}", crate::klog::level()),
+        "dmesg" => crate::klog::replay(|record| print!("{}", record)),
+        "loglevel" => println!("loglevel={}", crate::klog::console_level()),
         command if command.starts_with("loglevel ") => {
-            match crate::klog::Level::parse(command[9..].trim()) {
-                Some(level) => {
-                    crate::klog::set_level(level);
-                    println!("loglevel={:?}", level);
+            match crate::cmdline::console_level(command[9..].trim()) {
+                Some((level, trace)) => {
+                    crate::klog::set_console_level(level);
+                    crate::klog::set_trace(trace);
+                    println!("loglevel={}", level);
                 }
-                None => println!("Usage: loglevel [error|warn|info|debug|trace]"),
+                None => println!("Usage: loglevel [1-8|error|warn|info|debug|trace]"),
             }
         }
         "tasks" => {

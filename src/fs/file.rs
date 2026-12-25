@@ -54,6 +54,8 @@ pub enum Whence {
     Set,
     Current,
     End,
+    /// `SEEK_DATA`. Only `/dev/kmsg` supports it.
+    Data,
 }
 
 /// A file descriptor number.

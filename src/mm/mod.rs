@@ -54,8 +54,8 @@ pub use multiboot::MultibootInfo;
 
 pub fn init_boot_memory(boot_info: &crate::boot::BootInfo) -> bool {
     if let Err(error) = frame::init(boot_info.memory_map) {
-        crate::serial_println!(
-            "Memory: allocator metadata initialization failed: {:?}.",
+        crate::kerror!(
+            "Memory: allocator metadata initialization failed: {:?}",
             error
         );
         return false;
@@ -127,8 +127,8 @@ pub fn activate_higher_half() {
 pub fn init_heap() {
     heap::init();
     if !heap::validate() {
-        crate::serial_println!(
-            "Memory: heap allocator integrity failed after initialization: {}.",
+        crate::kerror!(
+            "Memory: heap allocator integrity failed after initialization: {}",
             heap::validate_reason()
         );
     }
@@ -161,8 +161,8 @@ pub fn init_early(boot_info: &crate::boot::BootInfo) {
             crate::arch::x86_64::cpu::hlt();
         }
     }
-    crate::serial_println!(
-        "Memory: kernel range {:#x}..{:#x}; heap range {:#x}..{:#x}.",
+    crate::kinfo!(
+        "Memory: kernel range {:#x}..{:#x}; heap range {:#x}..{:#x}",
         boot_info.kernel_physical_start,
         boot_info.kernel_physical_end,
         heap_phys_start(),
@@ -174,8 +174,8 @@ pub fn init_early(boot_info: &crate::boot::BootInfo) {
         if region.end() >= heap_start_u64.saturating_sub(0x10000)
             && region.start <= heap_end_u64.saturating_add(0x10000)
         {
-            crate::serial_println!(
-                "Memory: nearby {:?} region {:#x}..{:#x}.",
+            crate::kinfo!(
+                "Memory: nearby {:?} region {:#x}..{:#x}",
                 region.kind,
                 region.start,
                 region.end()
@@ -190,7 +190,7 @@ pub fn init_early(boot_info: &crate::boot::BootInfo) {
     );
     paging::reserve_page_tables();
     if let Err(error) = mapping_model::check_memory_map(&boot_info.memory_map, true, true) {
-        crate::serial_println!("Memory: mapping policy self-check failed: {:?}", error);
+        crate::kerror!("Memory: mapping policy self-check failed: {:?}", error);
     }
     if let Some(rsdp) = boot_info.rsdp_addr {
         frame::reserve_range(PhysAddr(rsdp & !4095), PhysAddr((rsdp & !4095) + 4096));
@@ -239,8 +239,8 @@ pub fn init_late(boot_info: &crate::boot::BootInfo) {
         unsafe {
             address.write_volatile(0x5341_454f_5348_4947);
             if address.read_volatile() == 0x5341_454f_5348_4947 {
-                crate::serial_println!(
-                    "Memory: verified direct access to frame {:#x} above 4 GiB.",
+                crate::kinfo!(
+                    "Memory: verified direct access to frame {:#x} above 4 GiB",
                     frame.0
                 );
             }
@@ -251,8 +251,8 @@ pub fn init_late(boot_info: &crate::boot::BootInfo) {
     #[cfg(feature = "mm-stress")]
     {
         let report = selftest::run();
-        crate::serial_println!(
-            "Memory: boot MM stress report: {} passed, {} failed, {} skipped.",
+        crate::kinfo!(
+            "Memory: boot MM stress report: {} passed, {} failed, {} skipped",
             report.passed,
             report.failed,
             report.skipped
@@ -261,7 +261,7 @@ pub fn init_late(boot_info: &crate::boot::BootInfo) {
     #[cfg(feature = "mm-allocator-stats")]
     {
         let stats = frame::stats();
-        crate::serial_println!(
+        crate::kinfo!(
             "Memory: frames total={} usable={} allocated={} reserved={} free={} largest={}",
             stats.total_frames,
             stats.usable_frames,
@@ -271,8 +271,8 @@ pub fn init_late(boot_info: &crate::boot::BootInfo) {
             stats.largest_contiguous_block
         );
     }
-    crate::serial_println!(
-        "Memory: {} MiB usable, highest physical {:#x}; direct map active at {:#x}.",
+    crate::kinfo!(
+        "Memory: {} MiB usable, highest physical {:#x}; direct map active at {:#x}",
         boot_info.total_memory_mb(),
         boot_info.memory_map.regions[..boot_info.memory_map.count]
             .iter()
@@ -286,10 +286,10 @@ pub fn init_late(boot_info: &crate::boot::BootInfo) {
 /// Retire boot-only mappings once nothing references them.
 pub fn finish_boot() {
     paging::drop_lower_half();
-    crate::serial_println!("Memory: boot identity map removed; lower half reserved for processes.");
+    crate::kinfo!("Memory: boot identity map removed; lower half reserved for processes");
     heap::enable_page_heap();
-    crate::serial_println!(
-        "Memory: page heap enabled at {:#x} for allocations above {} bytes.",
+    crate::kinfo!(
+        "Memory: page heap enabled at {:#x} for allocations above {} bytes",
         layout::PAGE_HEAP_BASE,
         4096
     );
@@ -297,7 +297,7 @@ pub fn finish_boot() {
 
 fn memory_self_check(boot_info: &crate::boot::BootInfo) {
     let Some(low_frame) = frame::alloc_frame() else {
-        crate::serial_println!("Memory: unable to allocate low diagnostic frame.");
+        crate::kerror!("Memory: unable to allocate low diagnostic frame");
         return;
     };
     let low_virtual = paging::phys_to_virt(PhysAddr(low_frame.0));
@@ -308,9 +308,9 @@ fn memory_self_check(boot_info: &crate::boot::BootInfo) {
         if low_address.read_volatile() == marker
             && paging::virt_to_phys(low_virtual) == Some(PhysAddr(low_frame.0))
         {
-            crate::serial_println!("Memory: low frame access and address round-trip verified.");
+            crate::kinfo!("Memory: low frame access and address round-trip verified");
         } else {
-            crate::serial_println!("Memory: low frame diagnostic failed.");
+            crate::kerror!("Memory: low frame diagnostic failed");
         }
     }
     frame::free_frame(low_frame);
@@ -320,16 +320,16 @@ fn memory_self_check(boot_info: &crate::boot::BootInfo) {
         .filter(|region| region.kind != crate::boot::PhysicalMemoryKind::Usable)
         .all(|region| !mapping_model::usable_region_contains(&boot_info.memory_map, region.start));
     if holes_ok {
-        crate::serial_println!("Memory: reserved holes excluded from usable direct-map coverage.");
+        crate::kinfo!("Memory: reserved holes excluded from usable direct-map coverage");
     } else {
-        crate::serial_println!("Memory: reserved-hole coverage check failed.");
+        crate::kerror!("Memory: reserved-hole coverage check failed");
     }
 
     if let Some(frame) = frame::alloc_frame() {
         let address_space = match paging::AddressSpace::new() {
             Ok(space) => space,
             Err(error) => {
-                crate::serial_println!("Memory: address-space self-check unavailable: {:?}", error);
+                crate::kerror!("Memory: address-space self-check unavailable: {:?}", error);
                 frame::free_frame(frame);
                 return;
             }
@@ -343,21 +343,21 @@ fn memory_self_check(boot_info: &crate::boot::BootInfo) {
             .and_then(|_| address_space.unmap_user_page(VirtAddr(0x4000_0000)));
         match result {
             Ok(unmapped) if unmapped == frame => {
-                crate::serial_println!(
-                    "Memory: kernel address-space user mapping self-check passed (root {:#x}).",
+                crate::kinfo!(
+                    "Memory: kernel address-space user mapping self-check passed (root {:#x})",
                     address_space.root_frame().0
                 );
                 frame::free_frame(unmapped);
             }
             Ok(unmapped) => {
-                crate::serial_println!(
-                    "Memory: address-space returned unexpected frame {:#x}.",
+                crate::kerror!(
+                    "Memory: address-space returned unexpected frame {:#x}",
                     unmapped.0
                 );
                 frame::free_frame(unmapped);
             }
             Err(error) => {
-                crate::serial_println!("Memory: address-space self-check failed: {:?}", error);
+                crate::kerror!("Memory: address-space self-check failed: {:?}", error);
                 frame::free_frame(frame);
             }
         }
@@ -389,7 +389,7 @@ fn map_framebuffer(display: crate::boot::DisplayMode) {
     while physical < end {
         let virtual_address = paging::phys_to_virt(PhysAddr(physical));
         if paging::remap_page(virtual_address, PhysAddr(physical), flags).is_err() {
-            crate::serial_println!("Memory: unable to map framebuffer page at {:#x}.", physical);
+            crate::kerror!("Memory: unable to map framebuffer page at {:#x}", physical);
             break;
         }
         physical += frame::PAGE_SIZE;

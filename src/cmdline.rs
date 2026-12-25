@@ -15,8 +15,9 @@
 //!
 //! | parameter         | effect                                            |
 //! |-------------------|---------------------------------------------------|
-//! | `loglevel=LEVEL`  | log threshold: `error`/`warn`/`info`/`debug`/`trace`, or Linux-style numbers |
-//! | `quiet`           | same as `loglevel=warn`                           |
+//! | `loglevel=N`      | show messages below level N on the console, as Linux; also `error`/`warn`/`info`/`debug`/`trace` |
+//! | `sysctl.kernel.dmesg_restrict=1` | only root may read the kernel log |
+//! | `quiet`           | same as `loglevel=4`: errors only                 |
 //! | `init=PATH`       | the program PID 1 runs (`sources/kernel/src/init.rs`) |
 //! | `saeos.kshell`    | run the in-kernel debug shell instead of userspace init |
 //! | `saeos.perf`      | collect process counters for the PID 1 test verdict |
@@ -136,28 +137,29 @@ impl<'a> Params<'a> {
     }
 }
 
-/// Normalize a `loglevel=` value to a level name. Linux-style numbers map
-/// from `error` through `debug`. `trace` requires the explicit level name.
-pub fn level_name(value: &str) -> Option<&'static str> {
-    match value {
-        "error" => Some("error"),
-        "warn" => Some("warn"),
-        "info" => Some("info"),
-        "debug" => Some("debug"),
-        "trace" => Some("trace"),
-        number => Some(match number.parse::<u8>().ok()? {
-            0..=4 => "error",
-            5..=6 => "warn",
-            7 => "info",
-            _ => "debug",
-        }),
-    }
+/// `quiet`: show errors and worse.
+pub const QUIET_CONSOLE_LEVEL: u8 = 4;
+
+/// The console level a `loglevel=` value asks for (messages below it are
+/// shown), and whether trace messages are wanted too. Names show that level
+/// and everything more severe; `trace` has no Linux number.
+pub fn console_level(value: &str) -> Option<(u8, bool)> {
+    let level = match value {
+        "error" => 4,
+        "warn" => 5,
+        "info" => 7,
+        "debug" => 8,
+        "trace" => return Some((8, true)),
+        number => number.parse().ok()?,
+    };
+    Some((level, false))
 }
 
 /// The parameters the kernel itself understands.
 pub const KNOWN: &[&str] = &[
     "loglevel",
     "quiet",
+    "sysctl.kernel.dmesg_restrict",
     "init",
     "saeos.kshell",
     "saeos.tty",
@@ -190,9 +192,9 @@ pub const KNOWN: &[&str] = &[
 
 #[cfg(not(host_model))]
 mod kernel {
-    use super::{KNOWN, Params, level_name};
+    use super::{KNOWN, Params, QUIET_CONSOLE_LEVEL, console_level};
     use crate::boot::boot_info::Cmdline;
-    use crate::klog::{self, Level};
+    use crate::klog;
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -229,13 +231,21 @@ mod kernel {
             );
         }
         if params.flag("quiet") {
-            klog::set_level(Level::Warn);
+            klog::set_console_level(QUIET_CONSOLE_LEVEL);
         }
         if let Some(value) = params.get("loglevel") {
-            match level_name(value).and_then(Level::parse) {
-                Some(level) => klog::set_level(level),
+            match console_level(value) {
+                Some((level, trace)) => {
+                    klog::set_console_level(level);
+                    klog::set_trace(trace);
+                }
                 None => crate::kwarn!("cmdline: bad loglevel={}", value),
             }
+        }
+        match params.get("sysctl.kernel.dmesg_restrict") {
+            Some("1") => klog::set_restricted(true),
+            Some("0") | None => {}
+            Some(value) => crate::kwarn!("cmdline: bad sysctl.kernel.dmesg_restrict={}", value),
         }
         for (key, _) in params.iter().filter(|(key, _)| !KNOWN.contains(key)) {
             crate::kdebug!("cmdline: unknown parameter {}", key);

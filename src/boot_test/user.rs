@@ -457,7 +457,7 @@ fn syscall_child() -> ! {
         11,
         syscall(nr::WRITE, &[console as u64, buffer, message.len() as u64]) == message.len() as i64,
     );
-    check(12, crate::klog::contains("written by the write syscall"));
+    check(12, super::terminal_shows("written by the write syscall"));
     check(13, syscall(999, &[]) == errno(Errno::ENOSYS));
     check(14, syscall(nr::GETPID, &[]) > 0);
     // wait4 on a grandchild, with the status written to user memory.

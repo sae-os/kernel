@@ -67,6 +67,7 @@ pub const SERIAL_READ_WAIT_ID: u64 = 9;
 pub const THREAD_EXIT_WAIT_ID: u64 = 10;
 pub const SECOND_DISPLAY_READ_WAIT_ID: u64 = 11;
 pub const JOB_STOP_WAIT_ID: u64 = 12;
+pub const KLOG_WAIT_ID: u64 = 13;
 
 /// The reaper sleeps here; `exit_current` wakes it.
 pub static REAPER_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(REAPER_WAIT_ID));
@@ -76,6 +77,8 @@ pub static CHILD_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::ne
 /// removes a retired thread from its process.
 pub static THREAD_EXIT_WAIT: IrqSpinMutex<WaitQueue> =
     IrqSpinMutex::new(WaitQueue::new(THREAD_EXIT_WAIT_ID));
+/// The task that draws kernel messages on the screen.
+pub static KLOG_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(KLOG_WAIT_ID));
 /// Threads parked in a job-control stop (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`).
 pub static JOB_STOP_WAIT: IrqSpinMutex<WaitQueue> =
     IrqSpinMutex::new(WaitQueue::new(JOB_STOP_WAIT_ID));
@@ -294,8 +297,8 @@ pub fn start_first_task() -> ! {
         next_context.2.base,
         next_context.2.top
     ));
-    crate::serial_println!(
-        "Scheduler: starting {} through voluntary bootstrap.",
+    crate::kinfo!(
+        "scheduler: starting {} through voluntary bootstrap",
         next_context.1
     );
     // Release Application Processors into the scheduler now that CPU 0 has

@@ -8,6 +8,7 @@
 
 mod dma_msi;
 mod iommu;
+mod klog;
 mod pci;
 mod smp;
 mod smp_stress;
@@ -18,6 +19,7 @@ use crate::mm::selftest::{self, Status};
 use crate::sync::IrqSpinMutex;
 use crate::task::{ExitStatus, WaitQueue};
 use crate::{drivers, scheduler, serial_println, time};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Upper bound for the scheduler self-test; it normally finishes in ~1 s.
@@ -28,14 +30,13 @@ pub fn run() -> ! {
         let passed = smp_stress::run();
         qemu::exit(passed);
     }
-    serial_println!("boot-test: starting.");
+    crate::kinfo!("boot-test: starting.");
     let mm_passed = memory_tests();
     let irq_passed = irq_lock_test();
     let breakpoint_passed = breakpoint_test();
     let cache_passed = cache_attributes_test();
-    // Everything printed so far must also be in the kernel log ring.
-    let log_passed = crate::klog::contains("boot-test: starting.");
     let fs_passed = filesystem_test();
+    let log_passed = klog::klog_test();
     let pci_passed = pci::pci_test();
     let dma_msi_passed = dma_msi::dma_msi_test();
     let iommu_passed = iommu::iommu_test();
@@ -366,7 +367,7 @@ fn filesystem_test() -> bool {
         let console = fs::open("/dev/console", OpenFlags::WRITE)?;
         fs::write(console, b"boot-test: written through /dev/console\n")?;
         fs::close(console)?;
-        let console_ok = crate::klog::contains("written through /dev/console");
+        let console_ok = terminal_shows("written through /dev/console");
         Ok(null_ok && zero_ok && random_ok && console_ok)
     })()
     .unwrap_or(false);
@@ -440,6 +441,25 @@ fn fs_reader() {
         }
         scheduler::yield_now();
     }
+}
+
+/// The latest terminal output, for checking that writes to `/dev/console`
+/// arrive. The kernel log does not record terminals.
+static TERMINAL_OUTPUT: IrqSpinMutex<Vec<u8>> = IrqSpinMutex::new(Vec::new());
+
+pub(crate) fn capture_terminal(bytes: &[u8]) {
+    const KEEP: usize = 1024;
+    let mut output = TERMINAL_OUTPUT.lock();
+    output.extend_from_slice(bytes);
+    let excess = output.len().saturating_sub(KEEP);
+    output.drain(..excess);
+}
+
+fn terminal_shows(text: &str) -> bool {
+    let output = TERMINAL_OUTPUT.lock();
+    output
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
 }
 
 macro_rules! fs_worker_task {

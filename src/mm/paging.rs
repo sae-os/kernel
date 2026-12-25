@@ -1302,7 +1302,7 @@ pub fn init_with_mode(
             region.kind,
             gigabyte_pages,
         ) {
-            crate::serial_println!(
+            crate::kerror!(
                 "Memory: identity-map construction failed for {:#x}..{:#x}: {}",
                 region.start,
                 region.end(),
@@ -1316,7 +1316,7 @@ pub fn init_with_mode(
             region.kind,
             gigabyte_pages,
         ) {
-            crate::serial_println!(
+            crate::kerror!(
                 "Memory: direct-map construction failed for {:#x}..{:#x}: {}",
                 region.start,
                 region.end(),
@@ -1335,7 +1335,7 @@ pub fn init_with_mode(
                 crate::boot::PhysicalMemoryKind::Usable,
                 gigabyte_pages,
             ) {
-                crate::serial_println!(
+                crate::kerror!(
                     "Memory: kernel mapping failed for {:#x}..{:#x}: {}",
                     kernel_start,
                     kernel_end,
@@ -1355,7 +1355,7 @@ pub fn init_with_mode(
         }
         for direct in [false, true] {
             if let Err(error) = map_pages(section.start, section.end, direct, flags) {
-                crate::serial_println!(
+                crate::kerror!(
                     "Memory: section mapping failed for {:#x}..{:#x}: {}",
                     section.start,
                     section.end,
@@ -1377,7 +1377,7 @@ pub fn init_with_mode(
             crate::boot::PhysicalMemoryKind::Usable,
             gigabyte_pages,
         ) {
-            crate::serial_println!(
+            crate::kerror!(
                 "Memory: heap writable mapping failed for {:#x}..{:#x}: {}",
                 heap_start,
                 heap_end,
@@ -1389,7 +1389,7 @@ pub fn init_with_mode(
         && kernel_start < kernel_end
         && let Err(error) = map_image_alias(kernel_start, kernel_end, sections, image_high_delta)
     {
-        crate::serial_println!("Memory: high kernel image mapping failed: {}", error);
+        crate::kerror!("Memory: high kernel image mapping failed: {}", error);
     }
     prepopulate_kernel_slots();
     // Do not restore PML4[0] to BOOTSTRAP_PDPT. The final identity mappings

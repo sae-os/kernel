@@ -13,7 +13,15 @@ pub type Setter = Arc<dyn Fn(&[u8]) -> FsResult<()> + Send + Sync>;
 pub enum Entry {
     File(Generator),
     Snapshot(Generator),
-    Setting { read: Generator, write: Setter },
+    Setting {
+        read: Generator,
+        write: Setter,
+    },
+    /// A file with its own reads, such as a stream.
+    Custom {
+        mode: u16,
+        create: fn(Stat) -> Arc<dyn Inode>,
+    },
     Directory(Vec<(&'static str, Entry)>),
 }
 
@@ -164,6 +172,8 @@ impl ProcFs {
                 mtime_ns: 0,
                 permissions: Permissions::root(if directory {
                     0o755
+                } else if let Entry::Custom { mode, .. } = &entry {
+                    *mode
                 } else if writable {
                     0o644
                 } else {
@@ -180,6 +190,7 @@ impl ProcFs {
                 });
             }
             let (generate, setter, snapshot_on_open) = match entry {
+                Entry::Custom { create, .. } => return create(stat),
                 Entry::File(read) => (read, None, false),
                 Entry::Snapshot(read) => (read, None, true),
                 Entry::Setting { read, write } => (read, Some(write), true),

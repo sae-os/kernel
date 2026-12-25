@@ -461,7 +461,8 @@ impl PhysicalTty {
             return;
         }
         let text = alloc::string::String::from_utf8_lossy(bytes);
-        crate::klog::record(format_args!("{text}"));
+        #[cfg(feature = "boot-test")]
+        crate::boot_test::capture_terminal(bytes);
         match self.backend {
             Backend::Shared => {
                 console::write_serial(format_args!("{text}"));
@@ -1026,6 +1027,22 @@ pub(crate) fn scroll_active_vt(delta: isize) {
     {
         crate::drivers::console::render_vt(&mut vt);
     }
+}
+
+/// Show kernel messages on the visible local terminal. Returns false if there
+/// is none.
+#[cfg(not(host_model))]
+pub(crate) fn write_kernel_log(text: &str) -> bool {
+    let tty = SYSTEM
+        .lock()
+        .as_ref()
+        .and_then(|ttys| ttys.visible_display())
+        .cloned();
+    let Some(tty) = tty.filter(|tty| tty.vt.is_some()) else {
+        return false;
+    };
+    tty.feed_vt(text.replace('\n', "\r\n").as_bytes());
+    true
 }
 
 /// Clear the visible VT's screen grid when `/dev/fb0` releases the display.
