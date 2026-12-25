@@ -236,6 +236,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
         drivers::fb::register_gop(info);
     }
     drivers::console::clear_screen();
+    klog::start_early_screen();
 
     drivers::console::set_color(Color::LightCyan, Color::Black);
     println!("========================================");
@@ -388,6 +389,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     #[cfg(feature = "net")]
     net::start();
     println!("[OK] Scheduler initialized; starting the first task.\n");
+    klog::start_screen_task();
 
     // 5. Start the scheduler. The shell is now a kernel task and the idle
     // task handles periods where no normal task is runnable.

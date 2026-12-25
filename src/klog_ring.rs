@@ -56,6 +56,14 @@ pub struct Cursor {
     position: u64,
 }
 
+impl Cursor {
+    /// The first record ever logged.
+    pub const START: Self = Self {
+        seq: 0,
+        position: 0,
+    };
+}
+
 /// The text of one record, copied out of the ring.
 pub struct Text {
     bytes: [u8; MAX_TEXT],
@@ -135,15 +143,11 @@ impl<const CAPACITY: usize> Default for Ring<CAPACITY> {
 impl<const CAPACITY: usize> Ring<CAPACITY> {
     pub const fn new() -> Self {
         assert!(CAPACITY >= HEADER + MAX_TEXT, "a full record must fit");
-        const START: Cursor = Cursor {
-            seq: 0,
-            position: 0,
-        };
         Self {
             bytes: [0; CAPACITY],
-            oldest: START,
-            next: START,
-            cleared: START,
+            oldest: Cursor::START,
+            next: Cursor::START,
+            cleared: Cursor::START,
         }
     }
 
@@ -258,7 +262,8 @@ impl<const CAPACITY: usize> Ring<CAPACITY> {
 impl Record<'_> {
     /// `[    5.140900] [     T42] text`, one line per line of text, each
     /// preceded by `<priority>` when `priority` is set, as the kernel log
-    /// reads through `/proc/kmsg` and `syslog(2)`.
+    /// reads through `/proc/kmsg` and `syslog(2)`. Control characters become
+    /// `?`: a message must not send escape sequences to a terminal.
     pub fn write_text(&self, out: &mut impl Write, priority: bool) -> fmt::Result {
         let micros = self.meta.time_ns / 1_000;
         for line in self.text.split('\n') {
@@ -268,13 +273,23 @@ impl Record<'_> {
             // `Formatter::pad` needs the caller as one string.
             let mut caller = Text::new();
             write!(caller, "{}", self.meta.caller)?;
-            writeln!(
+            write!(
                 out,
-                "[{:5}.{:06}] [{:>8}] {line}",
+                "[{:5}.{:06}] [{:>8}] ",
                 micros / 1_000_000,
                 micros % 1_000_000,
                 caller.as_str(),
             )?;
+            for (index, part) in line
+                .split(|character: char| character.is_control() && character != '\t')
+                .enumerate()
+            {
+                if index != 0 {
+                    out.write_char('?')?;
+                }
+                out.write_str(part)?;
+            }
+            out.write_char('\n')?;
         }
         Ok(())
     }
@@ -462,6 +477,13 @@ mod tests {
             out,
             "[    5.140900] [     T42] usb 5-1: Pixel\\\n[    5.140900] [     T42] second é\n"
         );
+        out.clear();
+        let escape = Record {
+            text: "red \x1b[31m\ttab\r",
+            ..record
+        };
+        escape.write_text(&mut out, false).unwrap();
+        assert!(out.ends_with("] red ?[31m\ttab?\n"), "{out:?}");
         out.clear();
         record.write_extended(&mut out).unwrap();
         assert_eq!(

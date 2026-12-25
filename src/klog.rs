@@ -1,6 +1,7 @@
 //! Kernel log: the leveled macros (`kerror!` through `ktrace!`) store each
 //! message as a record in a ring, with its time, severity and caller, and
-//! print it on the serial port if it is below the console level.
+//! print it on the console (the serial port and the screen) if it is below
+//! the console level.
 //!
 //! `println!` and `serial_println!` talk to a person or a test and are not
 //! logged.
@@ -9,11 +10,18 @@
 //! code that holds the scheduler lock. So the ring never allocates, its lock
 //! is a leaf (nothing else is taken or called while it is held), and the
 //! caller's id comes from per-CPU state, not from the scheduler.
+//!
+//! The serial port is written at once. The screen has locks that the caller
+//! may hold and is slow, so once the scheduler runs, a task draws on it. It
+//! cannot be woken from here either (that takes the scheduler lock): a
+//! message only sets [`PENDING`], and the next timer tick wakes the task.
 
 use crate::arch::x86_64::{irq, percpu};
 pub use crate::klog_ring::Caller;
 use crate::klog_ring::{Cursor, FACILITY_KERNEL, Meta, Read, Record, Ring, Text};
+use crate::scheduler::KLOG_WAIT;
 use crate::sync::IrqSpinMutex;
+use alloc::string::String;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -93,6 +101,7 @@ fn emit(level: u8, facility: u8, args: fmt::Arguments) {
     let mut text = Text::new();
     let _ = text.write_fmt(args);
     let (seq, meta) = store(level, facility, &text);
+    PENDING.store(true, Ordering::Release);
     if level < console_level() {
         let record = Record {
             seq,
@@ -100,6 +109,9 @@ fn emit(level: u8, facility: u8, args: fmt::Arguments) {
             text: text.as_str(),
         };
         crate::drivers::console::write_serial(format_args!("{record}"));
+        if DRAW_DIRECTLY.load(Ordering::Acquire) {
+            draw_directly();
+        }
     }
 }
 
@@ -121,6 +133,121 @@ fn store(level: u8, facility: u8, text: &Text) -> (u64, Meta) {
     let seq = log.end().seq;
     log.push(meta, text);
     (seq, meta)
+}
+
+/// Messages were logged since the last timer tick.
+static PENDING: AtomicBool = AtomicBool::new(false);
+/// Between console setup and the start of the scheduler.
+static DRAW_DIRECTLY: AtomicBool = AtomicBool::new(false);
+/// The next record to draw on the screen.
+static SCREEN: IrqSpinMutex<Cursor> = IrqSpinMutex::new(Cursor::START);
+
+/// The console can draw: show what was logged so far, and from now on each
+/// message as it comes.
+pub fn start_early_screen() {
+    DRAW_DIRECTLY.store(true, Ordering::Release);
+    draw_directly();
+}
+
+/// Draw every new record that fits the console level, unless the screen is
+/// busy: then a later message or [`start_screen_task`] draws them.
+fn draw_directly() {
+    let Some(mut cursor) = SCREEN.try_lock() else {
+        return;
+    };
+    loop {
+        let mut next = *cursor;
+        let mut text = Text::new();
+        match read(&mut next, &mut text) {
+            Read::Empty => return,
+            Read::Overrun => {}
+            Read::Record { seq, meta } if meta.level < console_level() => {
+                let record = Record {
+                    seq,
+                    meta,
+                    text: text.as_str(),
+                };
+                if !crate::drivers::console::try_write_display(format_args!("{record}")) {
+                    return;
+                }
+            }
+            Read::Record { .. } => {}
+        }
+        *cursor = next;
+    }
+}
+
+/// Hand the screen to a task, just before the scheduler starts. Terminals
+/// keep their own copy of the screen, so the log is drawn again into the
+/// visible one, where it also becomes part of the scrollback.
+pub fn start_screen_task() {
+    DRAW_DIRECTLY.store(false, Ordering::Release);
+    if !terminal_owns_screen() {
+        draw_directly();
+    } else {
+        crate::drivers::console::clear_screen();
+        *SCREEN.lock() = LOG.lock().oldest();
+        draw_pending();
+    }
+    crate::scheduler::spawn_kernel_task(screen_task, "klog-screen");
+}
+
+fn screen_task() -> ! {
+    loop {
+        crate::scheduler::wait_event(&KLOG_WAIT, || {
+            let drawn = SCREEN.lock().seq;
+            LOG.lock().end().seq > drawn
+        });
+        draw_pending();
+    }
+}
+
+/// The kernel shell prints straight to the screen, not to a terminal.
+fn terminal_owns_screen() -> bool {
+    !(cfg!(feature = "kernel-shell") && crate::cmdline::params().flag("saeos.kshell"))
+}
+
+/// Draw new records in batches: drawing each one alone would redraw the
+/// whole screen per line while it scrolls. Task context only.
+fn draw_pending() {
+    const BATCH: usize = 4096;
+    let mut cursor = *SCREEN.lock();
+    let mut more = true;
+    while more {
+        let mut batch = String::new();
+        let mut text = Text::new();
+        while batch.len() < BATCH {
+            match read(&mut cursor, &mut text) {
+                Read::Empty => {
+                    more = false;
+                    break;
+                }
+                Read::Overrun => {}
+                Read::Record { seq, meta } if meta.level < console_level() => {
+                    let record = Record {
+                        seq,
+                        meta,
+                        text: text.as_str(),
+                    };
+                    let _ = write!(batch, "{record}");
+                }
+                Read::Record { .. } => {}
+            }
+        }
+        *SCREEN.lock() = cursor;
+        if !batch.is_empty()
+            && !(terminal_owns_screen() && crate::fs::physical_tty::write_kernel_log(&batch))
+        {
+            crate::drivers::console::write_display(format_args!("{batch}"));
+        }
+    }
+}
+
+/// Timer interrupt: wake whoever waits for new messages.
+pub fn on_timer_tick() {
+    if PENDING.swap(false, Ordering::AcqRel) {
+        crate::scheduler::wake_all(&KLOG_WAIT);
+    }
 }
 
 /// Keep part of a fatal report. The fatal path prints it itself.

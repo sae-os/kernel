@@ -221,10 +221,20 @@ pub fn set_color(fg: Color, bg: Color) {
     }
 }
 
-#[doc(hidden)]
 pub(crate) fn write_display(args: fmt::Arguments) {
-    #[allow(unused_mut)]
-    let mut state = CONSOLE_STATE.lock();
+    write_locked(&mut CONSOLE_STATE.lock(), args);
+}
+
+/// Draw `args`, or return false if the screen is in use, perhaps by the code
+/// that is logging.
+pub(crate) fn try_write_display(args: fmt::Arguments) -> bool {
+    CONSOLE_STATE
+        .try_lock()
+        .map(|mut state| write_locked(&mut state, args))
+        .is_some()
+}
+
+fn write_locked(state: &mut ConsoleState, args: fmt::Arguments) {
     if !drawing() {
         return;
     }

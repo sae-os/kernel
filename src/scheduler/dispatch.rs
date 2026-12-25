@@ -47,6 +47,7 @@ pub extern "sysv64" fn saeos_timer_interrupt_rust(stack_pointer: u64) -> TimerDi
     let now = crate::time::now_ns();
     if cpu_idx == 0 {
         super::wait::expire_io_waiters(now);
+        crate::klog::on_timer_tick();
     }
     let ticks = crate::time::ticks();
     preempt_from_irq(cpu_idx, stack_pointer, now, Some(ticks))
