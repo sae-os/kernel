@@ -311,7 +311,6 @@ pub(crate) fn write_serial(args: fmt::Arguments) {
 }
 
 pub fn _print(args: fmt::Arguments) {
-    crate::klog::record(args);
     write_display(args);
     write_serial(args);
 }

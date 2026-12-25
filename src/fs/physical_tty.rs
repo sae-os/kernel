@@ -461,7 +461,8 @@ impl PhysicalTty {
             return;
         }
         let text = alloc::string::String::from_utf8_lossy(bytes);
-        crate::klog::record(format_args!("{text}"));
+        #[cfg(feature = "boot-test")]
+        crate::boot_test::capture_terminal(bytes);
         match self.backend {
             Backend::Shared => {
                 console::write_serial(format_args!("{text}"));

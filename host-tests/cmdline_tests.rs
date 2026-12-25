@@ -1,7 +1,7 @@
 //! The kernel command line: the boot-time copy and the Linux-style parser.
 
 use crate::boot_info::{COMMAND_LINE_SIZE, Cmdline};
-use crate::cmdline::{MAX_PARAMS, Params, level_name};
+use crate::cmdline::{MAX_PARAMS, Params, console_level};
 
 fn pairs<'a>(params: &Params<'a>) -> Vec<(&'a str, Option<&'a str>)> {
     params.iter().collect()
@@ -69,21 +69,21 @@ fn too_many_parameters_are_counted_and_dropped() {
 #[test]
 fn log_levels_accept_names_and_linux_numbers() {
     for (value, expected) in [
-        ("error", Some("error")),
-        ("warn", Some("warn")),
-        ("debug", Some("debug")),
-        ("trace", Some("trace")),
-        ("0", Some("error")),
-        ("4", Some("error")),
-        ("5", Some("warn")),
-        ("7", Some("info")),
-        ("8", Some("debug")),
-        ("15", Some("debug")),
+        ("error", Some((4, false))),
+        ("warn", Some((5, false))),
+        ("info", Some((7, false))),
+        ("debug", Some((8, false))),
+        ("trace", Some((8, true))),
+        ("0", Some((0, false))),
+        ("4", Some((4, false))),
+        ("6", Some((6, false))),
+        ("15", Some((15, false))),
+        ("256", None),
         ("loud", None),
         ("-1", None),
         ("", None),
     ] {
-        assert_eq!(level_name(value), expected, "{value:?}");
+        assert_eq!(console_level(value), expected, "{value:?}");
     }
 }
 

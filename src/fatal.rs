@@ -61,6 +61,7 @@ pub fn report(message: fmt::Arguments, passed: bool) -> ! {
         crate::drivers::vga::Color::Black,
     );
     crate::println!("\n{}", message);
+    crate::klog::store_emergency(message);
     print_backtrace();
     halt(passed)
 }
@@ -74,6 +75,7 @@ fn print_backtrace() {
     );
     crate::backtrace::walk_current(|depth, address| {
         crate::println!("  #{} {:#x}", depth, address);
+        crate::klog::store_emergency(format_args!("  #{} {:#x}", depth, address));
     });
 }
 

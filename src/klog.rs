@@ -1,116 +1,189 @@
-//! Kernel log: everything printed to the serial port or console is kept in
-//! a 64 KiB ring (`dmesg` in the shell), and the leveled macros
-//! (`kerror!` through `ktrace!`) add a runtime threshold.
+//! Kernel log: the leveled macros (`kerror!` through `ktrace!`) store each
+//! message as a record in a ring, with its time, severity and caller, and
+//! print it on the serial port if it is below the console level.
 //!
-//! The ring never allocates and sits behind an `IrqSpinMutex`, so interrupt
-//! handlers and the fatal path (which steals the lock) may log.
+//! `println!` and `serial_println!` talk to a person or a test and are not
+//! logged.
+//!
+//! Messages may come from anywhere: interrupt handlers, the fatal path, and
+//! code that holds the scheduler lock. So the ring never allocates, its lock
+//! is a leaf (nothing else is taken or called while it is held), and the
+//! caller's id comes from per-CPU state, not from the scheduler.
 
-use crate::klog_ring::Ring;
+use crate::arch::x86_64::{irq, percpu};
+pub use crate::klog_ring::Caller;
+use crate::klog_ring::{Cursor, FACILITY_KERNEL, Meta, Read, Record, Ring, Text};
 use crate::sync::IrqSpinMutex;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-pub const CAPACITY: usize = 64 * 1024;
+pub const CAPACITY: usize = 128 * 1024;
 
 static LOG: IrqSpinMutex<Ring<CAPACITY>> = IrqSpinMutex::new(Ring::new());
-/// Set while `dmesg` replays the ring, so the replay is not logged again.
-static PAUSED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
+/// Severities, numbered as in Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
-    Error = 0,
-    Warn = 1,
-    Info = 2,
-    Debug = 3,
-    Trace = 4,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    /// Frequent events. Linux has no such level; stored as debug.
+    Trace,
 }
 
 impl Level {
-    pub const fn tag(self) -> &'static str {
+    const fn number(self) -> u8 {
         match self {
-            Level::Error => "[ERR]",
-            Level::Warn => "[WRN]",
-            Level::Info => "[INF]",
-            Level::Debug => "[DBG]",
-            Level::Trace => "[TRC]",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "error" => Some(Level::Error),
-            "warn" => Some(Level::Warn),
-            "info" => Some(Level::Info),
-            "debug" => Some(Level::Debug),
-            "trace" => Some(Level::Trace),
-            _ => None,
+            Level::Error => 3,
+            Level::Warn => 4,
+            Level::Info => 6,
+            Level::Debug | Level::Trace => 7,
         }
     }
 }
 
-const DEFAULT_LEVEL: Level = if cfg!(feature = "scheduler-debug") {
-    Level::Debug
+const EMERGENCY: u8 = 0;
+
+/// Console level that shows info and everything more severe.
+pub const DEFAULT_CONSOLE_LEVEL: u8 = 7;
+/// Console level that shows (and starts storing) debug messages.
+const DEBUG_CONSOLE_LEVEL: u8 = 8;
+
+/// Messages below this level are printed on the console.
+static CONSOLE_LEVEL: AtomicU8 = AtomicU8::new(if cfg!(feature = "scheduler-debug") {
+    DEBUG_CONSOLE_LEVEL
 } else {
-    Level::Info
-};
-static LEVEL: AtomicU8 = AtomicU8::new(DEFAULT_LEVEL as u8);
+    DEFAULT_CONSOLE_LEVEL
+});
+static TRACE: AtomicBool = AtomicBool::new(false);
 
-pub fn level() -> Level {
-    match LEVEL.load(Ordering::Relaxed) {
-        0 => Level::Error,
-        1 => Level::Warn,
-        2 => Level::Info,
-        3 => Level::Debug,
-        _ => Level::Trace,
+pub fn console_level() -> u8 {
+    CONSOLE_LEVEL.load(Ordering::Relaxed)
+}
+
+pub fn set_console_level(level: u8) {
+    CONSOLE_LEVEL.store(level, Ordering::Relaxed);
+}
+
+/// Whether to store trace messages.
+pub fn set_trace(enabled: bool) {
+    TRACE.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether messages of `level` are stored. Info and above always are, so
+/// `quiet` only hides them; debug and trace would crowd out the rest.
+fn enabled(level: Level) -> bool {
+    match level {
+        Level::Error | Level::Warn | Level::Info => true,
+        Level::Debug => console_level() >= DEBUG_CONSOLE_LEVEL,
+        Level::Trace => TRACE.load(Ordering::Relaxed),
     }
 }
 
-pub fn set_level(level: Level) {
-    LEVEL.store(level as u8, Ordering::Relaxed);
-}
-
-pub fn enabled(level: Level) -> bool {
-    level as u8 <= LEVEL.load(Ordering::Relaxed)
-}
-
-/// Append to the ring (called by the serial and console print paths).
-pub fn record(args: fmt::Arguments) {
-    if !PAUSED.load(Ordering::Relaxed) {
-        let _ = LOG.lock().write_fmt(args);
-    }
-}
-
-/// Emit a leveled message: to the ring, and to the serial port when the
-/// `serial` feature is on. Not to the screen: logs are for diagnostics.
+/// Log a message (the macros below).
 pub fn log(level: Level, args: fmt::Arguments) {
-    if !enabled(level) {
-        return;
+    if enabled(level) {
+        emit(level.number(), FACILITY_KERNEL, args);
     }
-    #[cfg(feature = "serial")]
-    crate::drivers::serial::_serial_print(format_args!("{} {}\n", level.tag(), args));
-    #[cfg(not(feature = "serial"))]
-    record(format_args!("{} {}\n", level.tag(), args));
 }
 
-/// Whether `text` is in the log (diagnostics and tests).
-pub fn contains(text: &str) -> bool {
-    LOG.lock().contains(text.as_bytes())
+fn emit(level: u8, facility: u8, args: fmt::Arguments) {
+    // Format first: a `Display` implementation may itself log.
+    let mut text = Text::new();
+    let _ = text.write_fmt(args);
+    let (seq, meta) = store(level, facility, &text);
+    if level < console_level() {
+        let record = Record {
+            seq,
+            meta,
+            text: text.as_str(),
+        };
+        crate::drivers::console::write_serial(format_args!("{record}"));
+    }
 }
 
-/// Copy the log out and hand it to `print` without recording the replay.
-/// Task context only: the copy is heap allocated.
-pub fn replay(print: impl Fn(&str)) {
-    let snapshot = {
-        let ring = LOG.lock();
-        let (first, second) = ring.as_slices();
-        [first, second].concat()
+fn store(level: u8, facility: u8, text: &Text) -> (u64, Meta) {
+    let mut log = LOG.lock();
+    // Under the lock: interrupts are off, so the CPU cannot change, and
+    // times are in the order of the records.
+    let caller = if irq::in_interrupt() {
+        Caller::Cpu(percpu::current().cpu_index)
+    } else {
+        Caller::Task(percpu::current().current_task.load(Ordering::Relaxed))
     };
-    PAUSED.store(true, Ordering::Relaxed);
-    for line in snapshot.split(|byte| *byte == b'\n') {
-        print(core::str::from_utf8(line).unwrap_or("<non-UTF-8 log line>"));
+    let meta = Meta {
+        time_ns: crate::time::now_ns(),
+        level,
+        facility,
+        caller,
+    };
+    let seq = log.end().seq;
+    log.push(meta, text);
+    (seq, meta)
+}
+
+/// Keep part of a fatal report. The fatal path prints it itself.
+pub fn store_emergency(args: fmt::Arguments) {
+    let mut text = Text::new();
+    let _ = text.write_fmt(args);
+    store(EMERGENCY, FACILITY_KERNEL, &text);
+}
+
+/// Copy out the record at `cursor` and advance it.
+pub fn read(cursor: &mut Cursor, text: &mut Text) -> Read {
+    LOG.lock().read(cursor, text)
+}
+
+/// Call `visit` with each stored record, oldest first, until it returns
+/// true. The lock is not held during the call.
+fn any(mut visit: impl FnMut(&Record) -> bool) -> bool {
+    let mut cursor = LOG.lock().oldest();
+    // Messages logged by `visit` must not extend the walk.
+    let end = LOG.lock().end().seq;
+    let mut text = Text::new();
+    while cursor.seq < end {
+        match read(&mut cursor, &mut text) {
+            Read::Empty => break,
+            Read::Overrun => {}
+            Read::Record { seq, meta } => {
+                let record = Record {
+                    seq,
+                    meta,
+                    text: text.as_str(),
+                };
+                if visit(&record) {
+                    return true;
+                }
+            }
+        }
     }
-    PAUSED.store(false, Ordering::Relaxed);
+    false
+}
+
+/// Print the whole log (the kernel shell's `dmesg`).
+pub fn replay(print: impl Fn(&Record)) {
+    any(|record| {
+        print(record);
+        false
+    });
+}
+
+/// The metadata of the first record containing `needle`.
+#[cfg(feature = "boot-test")]
+pub fn find(needle: &str) -> Option<Meta> {
+    let mut found = None;
+    any(|record| {
+        found = record.text.contains(needle).then_some(record.meta);
+        found.is_some()
+    });
+    found
+}
+
+impl fmt::Display for Record<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_text(f, false)
+    }
 }
 
 #[macro_export]
