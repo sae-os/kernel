@@ -52,9 +52,10 @@ impl Level {
 }
 
 const EMERGENCY: u8 = 0;
-/// Level of messages written by programs without one (Linux's
-/// `default_message_loglevel`).
-const DEFAULT_MESSAGE_LEVEL: u8 = 4;
+/// Level of messages written by programs without one.
+static DEFAULT_MESSAGE_LEVEL: AtomicU8 = AtomicU8::new(4);
+/// `kernel.dmesg_restrict`: reading the log takes `can_syslog`.
+static RESTRICTED: AtomicBool = AtomicBool::new(false);
 
 /// Console level that shows info and everything more severe.
 pub const DEFAULT_CONSOLE_LEVEL: u8 = 7;
@@ -75,6 +76,80 @@ pub fn console_level() -> u8 {
 
 pub fn set_console_level(level: u8) {
     CONSOLE_LEVEL.store(level, Ordering::Relaxed);
+}
+
+pub fn restricted() -> bool {
+    RESTRICTED.load(Ordering::Relaxed)
+}
+
+pub fn set_restricted(restricted: bool) {
+    RESTRICTED.store(restricted, Ordering::Relaxed);
+}
+
+/// Console level below which nothing can be hidden: emergencies always show.
+const MINIMUM_CONSOLE_LEVEL: u8 = 1;
+
+/// `kernel.dmesg_restrict` and `kernel.printk`. The latter is, as in Linux,
+/// the console level, the level of messages without one, and the minimum and
+/// default console level; only the first two can change.
+#[cfg(feature = "sysctl")]
+pub fn register_settings(registry: &mut crate::sysctl::Registry) {
+    use crate::fs::Errno;
+    use crate::sysctl::{Setting, ValueType};
+    use alloc::sync::Arc;
+
+    let settings = [
+        Setting {
+            name: "kernel.dmesg_restrict",
+            kind: ValueType::Boolean,
+            read: Arc::new(|| alloc::format!("{}\n", u8::from(restricted())).into_bytes()),
+            write: Arc::new(|bytes| {
+                set_restricted(bytes.trim_ascii() == b"1");
+                Ok(())
+            }),
+        },
+        Setting {
+            name: "kernel.printk",
+            kind: ValueType::Text,
+            read: Arc::new(|| {
+                alloc::format!(
+                    "{}\t{}\t{}\t{}\n",
+                    console_level(),
+                    DEFAULT_MESSAGE_LEVEL.load(Ordering::Relaxed),
+                    MINIMUM_CONSOLE_LEVEL,
+                    DEFAULT_CONSOLE_LEVEL
+                )
+                .into_bytes()
+            }),
+            write: Arc::new(|bytes| {
+                let text = core::str::from_utf8(bytes).map_err(|_| Errno::EINVAL)?;
+                let mut values = [
+                    console_level(),
+                    DEFAULT_MESSAGE_LEVEL.load(Ordering::Relaxed),
+                    MINIMUM_CONSOLE_LEVEL,
+                    DEFAULT_CONSOLE_LEVEL,
+                ];
+                let mut words = text.split_ascii_whitespace();
+                for (value, word) in values.iter_mut().zip(&mut words) {
+                    *value = word.parse().map_err(|_| Errno::EINVAL)?;
+                }
+                let [console, message, minimum, default] = values;
+                if words.next().is_some()
+                    || message > 7
+                    || minimum != MINIMUM_CONSOLE_LEVEL
+                    || default != DEFAULT_CONSOLE_LEVEL
+                {
+                    return Err(Errno::EINVAL);
+                }
+                set_console_level(console.max(MINIMUM_CONSOLE_LEVEL));
+                DEFAULT_MESSAGE_LEVEL.store(message, Ordering::Relaxed);
+                Ok(())
+            }),
+        },
+    ];
+    for setting in settings {
+        registry.register(setting).expect("unique kernel settings");
+    }
 }
 
 /// Whether to store trace messages.
@@ -276,7 +351,8 @@ pub fn expect_reader() {
 /// Log a message written to `/dev/kmsg`, with an optional `<N>` priority.
 pub fn log_from_program(message: &str) {
     let message = message.strip_suffix('\n').unwrap_or(message);
-    let (level, facility, text) = parse_priority(message, DEFAULT_MESSAGE_LEVEL);
+    let (level, facility, text) =
+        parse_priority(message, DEFAULT_MESSAGE_LEVEL.load(Ordering::Relaxed));
     emit(level, facility, format_args!("{text}"));
 }
 

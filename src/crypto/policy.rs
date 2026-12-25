@@ -299,8 +299,15 @@ impl Service {
         }
         Ok(())
     }
+    #[cfg(host_model)]
     pub fn proc_entries(self: &Arc<Self>) -> Vec<(&'static str, Entry)> {
-        let mut registry = Registry::default();
+        self.proc_entries_with(Registry::default())
+    }
+    /// `/proc/crypto`, and `/proc/sys` with the settings already in `registry`.
+    pub fn proc_entries_with(
+        self: &Arc<Self>,
+        mut registry: Registry,
+    ) -> Vec<(&'static str, Entry)> {
         self.register(&mut registry)
             .expect("unique crypto settings");
         let discovery = self.clone();

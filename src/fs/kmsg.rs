@@ -5,8 +5,9 @@
 //! - `/proc/kmsg` ([`ProcKmsg`]): reading takes messages out of one shared
 //!   queue, which `syslog(2)` also reads.
 
+use super::credentials::Credentials;
 use super::errno::{Errno, FsResult};
-use super::file::Whence;
+use super::file::{OpenFlags, Whence};
 use super::inode::{Inode, Stat};
 use super::readiness::*;
 use crate::klog::{self, Cursor, Read, Record, Text};
@@ -27,11 +28,20 @@ pub struct DevKmsg {
 }
 
 impl DevKmsg {
-    pub fn open(stat: Stat) -> Arc<dyn Inode> {
-        Arc::new(Self {
+    /// The file mode decides who may write. Reading is open to everyone
+    /// unless `kernel.dmesg_restrict` is set, whatever the mode says.
+    pub fn open(
+        stat: Stat,
+        flags: OpenFlags,
+        credentials: &Credentials,
+    ) -> FsResult<Arc<dyn Inode>> {
+        if flags.contains(OpenFlags::READ) && klog::restricted() && !credentials.can_syslog() {
+            return Err(Errno::EPERM);
+        }
+        Ok(Arc::new(Self {
             stat,
             next: IrqSpinMutex::new(klog::oldest()),
-        })
+        }))
     }
 }
 
@@ -114,11 +124,21 @@ impl Inode for DevKmsg {
 }
 
 /// `/proc/kmsg`. Every open shares the one position.
+#[cfg(feature = "procfs")]
 pub struct ProcKmsg(pub Stat);
 
+#[cfg(feature = "procfs")]
 impl Inode for ProcKmsg {
     fn stat(&self) -> Stat {
         self.0
+    }
+
+    fn open(&self, _: OpenFlags, credentials: &Credentials) -> FsResult<Option<Arc<dyn Inode>>> {
+        if credentials.can_syslog() {
+            Ok(None)
+        } else {
+            Err(Errno::EPERM)
+        }
     }
 
     fn is_stream(&self) -> bool {

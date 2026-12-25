@@ -157,18 +157,19 @@ pub fn mount_devices(boot_info: &BootInfo) {
                     },
                 )))
                 .collect();
+            #[cfg(feature = "sysctl")]
+            let mut settings = crate::sysctl::Registry::default();
+            #[cfg(feature = "sysctl")]
+            crate::klog::register_settings(&mut settings);
             #[cfg(feature = "crypto-user-api")]
             let entries = entries
                 .into_iter()
-                .chain(crate::crypto::global().proc_entries())
+                .chain(crate::crypto::global().proc_entries_with(settings))
                 .collect();
             #[cfg(all(feature = "sysctl", not(feature = "crypto-user-api")))]
             let entries = entries
                 .into_iter()
-                .chain(core::iter::once((
-                    "sys",
-                    crate::sysctl::Registry::default().into_entry(),
-                )))
+                .chain(core::iter::once(("sys", settings.into_entry())))
                 .collect();
             entries
         }),

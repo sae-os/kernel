@@ -16,6 +16,7 @@
 //! | parameter         | effect                                            |
 //! |-------------------|---------------------------------------------------|
 //! | `loglevel=N`      | show messages below level N on the console, as Linux; also `error`/`warn`/`info`/`debug`/`trace` |
+//! | `sysctl.kernel.dmesg_restrict=1` | only root may read the kernel log |
 //! | `quiet`           | same as `loglevel=4`: errors only                 |
 //! | `init=PATH`       | the program PID 1 runs (`sources/kernel/src/init.rs`) |
 //! | `saeos.kshell`    | run the in-kernel debug shell instead of userspace init |
@@ -158,6 +159,7 @@ pub fn console_level(value: &str) -> Option<(u8, bool)> {
 pub const KNOWN: &[&str] = &[
     "loglevel",
     "quiet",
+    "sysctl.kernel.dmesg_restrict",
     "init",
     "saeos.kshell",
     "saeos.tty",
@@ -239,6 +241,11 @@ mod kernel {
                 }
                 None => crate::kwarn!("cmdline: bad loglevel={}", value),
             }
+        }
+        match params.get("sysctl.kernel.dmesg_restrict") {
+            Some("1") => klog::set_restricted(true),
+            Some("0") | None => {}
+            Some(value) => crate::kwarn!("cmdline: bad sysctl.kernel.dmesg_restrict={}", value),
         }
         for (key, _) in params.iter().filter(|(key, _)| !KNOWN.contains(key)) {
             crate::kdebug!("cmdline: unknown parameter {}", key);

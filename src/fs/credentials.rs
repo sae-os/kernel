@@ -41,6 +41,12 @@ impl Credentials {
         }
     }
 
+    /// Whether the holder may use the kernel log without restrictions. Root
+    /// only, until there are capabilities (Linux: `CAP_SYSLOG`).
+    pub fn can_syslog(&self) -> bool {
+        self.uid == 0
+    }
+
     pub fn set_uid(&mut self, uid: u32) -> FsResult<()> {
         if self.uid == 0 {
             self.uid = uid;

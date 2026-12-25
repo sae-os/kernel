@@ -148,7 +148,7 @@ impl Inode for DeviceNode {
         }
         match self.device {
             #[cfg(not(host_model))]
-            Device::Kmsg => Ok(Some(super::kmsg::DevKmsg::open(self.stat()))),
+            Device::Kmsg => super::kmsg::DevKmsg::open(self.stat(), _flags, _credentials).map(Some),
             #[cfg(not(host_model))]
             Device::Dsp => crate::sound::open(self.ino, self.fs_id).map(Some),
             #[cfg(not(host_model))]
