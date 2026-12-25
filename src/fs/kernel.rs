@@ -160,7 +160,10 @@ pub fn mount_devices(boot_info: &BootInfo) {
             #[cfg(feature = "sysctl")]
             let mut settings = crate::sysctl::Registry::default();
             #[cfg(feature = "sysctl")]
-            crate::klog::register_settings(&mut settings);
+            {
+                crate::klog::register_settings(&mut settings);
+                crate::pid::register_settings(&mut settings);
+            }
             #[cfg(feature = "crypto-user-api")]
             let entries = entries
                 .into_iter()

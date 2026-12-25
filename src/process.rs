@@ -10,6 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::{Errno, FileTable};
+use crate::pid::PidAllocator;
 use crate::task::{AddressSpaceId, ExitStatus, ProcessId, TaskId};
 
 /// The process init runs in.
@@ -29,6 +30,8 @@ pub enum ProcessError {
     NotExited,
     DuplicateWaiter,
     UnknownWaiter,
+    /// Every number below `kernel.pid_max` is in use.
+    NoFreeNumber,
 }
 
 #[path = "process/signals.rs"]
@@ -63,6 +66,8 @@ pub struct ProcessControlBlock {
     pub exec_leader: Option<TaskId>,
     /// Threads currently attached to this process (removed when reaped).
     pub threads: Vec<TaskId>,
+    /// What userspace calls each of `threads` (`gettid`), in the same order.
+    numbers: Vec<u64>,
     pub retired_cpu_ns: u64,
     /// Live threads that have not yet entered `exit_thread`. Process-wide
     /// teardown (closing files, marking zombie, waking parent) runs when this
@@ -115,6 +120,7 @@ impl ProcessControlBlock {
             group_exit_status: None,
             exec_leader: None,
             threads: alloc::vec![thread],
+            numbers: alloc::vec![id.0],
             retired_cpu_ns: 0,
             live_threads: 1,
             child_waiters: Vec::new(),
@@ -133,6 +139,19 @@ impl ProcessControlBlock {
             stop_signal: None,
             continued: false,
         }
+    }
+
+    /// The thread userspace calls `number`.
+    pub fn thread(&self, number: u64) -> Option<TaskId> {
+        let index = self.numbers.iter().position(|&own| own == number)?;
+        Some(self.threads[index])
+    }
+
+    /// Give `thread`, the only one left, the number of the process, as
+    /// `execve` does.
+    pub fn make_leader(&mut self, thread: TaskId) {
+        debug_assert_eq!(self.threads, [thread]);
+        self.numbers = alloc::vec![self.id.0];
     }
 
     /// Decrement `live_threads` when a thread enters exit. Returns `true` if
@@ -185,7 +204,7 @@ pub enum WaitEvent {
 
 pub struct ProcessTable {
     processes: Vec<ProcessControlBlock>,
-    next_id: u64,
+    pids: PidAllocator,
     /// Address spaces of reaped processes, for the caller to free once the
     /// table lock is released (page-table teardown takes the frame lock).
     released_spaces: Vec<AddressSpaceId>,
@@ -198,7 +217,7 @@ mod tests {
     #[test]
     fn resize_targets_only_foreground_groups_with_installed_handlers() {
         let mut table = ProcessTable::new();
-        let leader = table.create(None, TaskId(2));
+        let leader = table.create(None, TaskId(2)).unwrap();
         let background = table.create_child(leader, None, TaskId(3)).unwrap();
         table.set_group(leader, background, background).unwrap();
         let foreground = table.create_child(leader, None, TaskId(4)).unwrap();
@@ -310,8 +329,9 @@ mod tests {
     #[test]
     fn process_keeps_resources_separate_from_threads() {
         let mut table = ProcessTable::new();
-        let process = table.create(Some(AddressSpaceId(7)), TaskId(1));
-        table.add_thread(process, TaskId(2)).unwrap();
+        let process = table.create(Some(AddressSpaceId(7)), TaskId(1)).unwrap();
+        let number = table.reserve_number().unwrap();
+        table.add_thread(process, TaskId(2), number).unwrap();
         table.exit(process, ExitStatus(3)).unwrap();
         let record = table.process(process).unwrap();
         assert_eq!(record.address_space, Some(AddressSpaceId(7)));
@@ -322,7 +342,7 @@ mod tests {
     #[test]
     fn child_process_is_unlinked_after_final_thread_reaped() {
         let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1));
+        let parent = table.create(None, TaskId(1)).unwrap();
         let child = table.create_child(parent, None, TaskId(2)).unwrap();
         table.exit(child, ExitStatus(0)).unwrap();
         assert_eq!(table.remove_thread(child, TaskId(2)).unwrap(), true);
@@ -335,7 +355,7 @@ mod tests {
     #[test]
     fn child_status_waits_for_parent_collection_and_references() {
         let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1));
+        let parent = table.create(None, TaskId(1)).unwrap();
         let child = table.create_child(parent, None, TaskId(2)).unwrap();
         table.retain(child).unwrap();
         table.add_child_waiter(child, TaskId(1)).unwrap();
@@ -353,7 +373,7 @@ mod tests {
     #[test]
     fn reaping_releases_the_address_space_exactly_once() {
         let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1));
+        let parent = table.create(None, TaskId(1)).unwrap();
         let child = table
             .create_child(parent, Some(AddressSpaceId(42)), TaskId(2))
             .unwrap();
@@ -369,7 +389,7 @@ mod tests {
         assert!(!table.reap_if_empty(child), "already gone");
         assert!(table.take_released_spaces().is_empty());
         // A process without its own space releases nothing.
-        let kernel = table.create(None, TaskId(3));
+        let kernel = table.create(None, TaskId(3)).unwrap();
         table.exit(kernel, ExitStatus(0)).unwrap();
         table.remove_thread(kernel, TaskId(3)).unwrap();
         assert!(table.reap_if_empty(kernel));
@@ -379,18 +399,60 @@ mod tests {
     #[test]
     fn init_is_pid_one_whatever_the_creation_order() {
         let mut table = ProcessTable::new();
-        let idle = table.create(None, TaskId(1));
+        let idle = table.create(None, TaskId(1)).unwrap();
         let init = table.create_init(TaskId(2)).unwrap();
-        let other = table.create(None, TaskId(3));
+        let other = table.create(None, TaskId(3)).unwrap();
         assert_eq!(init, INIT_PID);
         assert!(idle.0 > 1 && other.0 > 1 && idle != other);
         assert!(table.create_init(TaskId(4)).is_err(), "only one init");
     }
 
     #[test]
+    fn threads_and_processes_share_one_sequence_of_numbers() {
+        let mut table = ProcessTable::new();
+        let first = table.create(None, TaskId(1)).unwrap();
+        let number = table.reserve_number().unwrap();
+        // A number is taken from the moment it is reserved.
+        let second = table.create(None, TaskId(2)).unwrap();
+        assert_eq!((first.0, number, second.0), (2, 3, 4));
+
+        table.add_thread(first, TaskId(3), number).unwrap();
+        let process = table.process(first).unwrap();
+        assert_eq!(process.thread(2), Some(TaskId(1)));
+        assert_eq!(process.thread(3), Some(TaskId(3)));
+        assert_eq!(process.thread(4), None, "a thread of another process");
+
+        // `execve` in the second thread: it becomes the process's thread.
+        table.remove_thread(first, TaskId(1)).unwrap();
+        let process = table.process_mut(first).unwrap();
+        assert_eq!(process.thread(2), None);
+        process.make_leader(TaskId(3));
+        assert_eq!(process.thread(2), Some(TaskId(3)));
+        assert_eq!(process.thread(3), None);
+    }
+
+    #[test]
+    fn a_number_stays_in_use_while_a_group_or_session_has_it() {
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let leader = table.create_child(init, None, TaskId(2)).unwrap();
+        table.create_session(leader).unwrap();
+        let member = table.create_child(leader, None, TaskId(3)).unwrap();
+        table.exit(leader, ExitStatus(0)).unwrap();
+        table.remove_thread(leader, TaskId(2)).unwrap();
+        table.reparent_children(leader, init);
+        table.wait_child(init, leader).unwrap();
+        assert!(table.process(leader).is_none());
+
+        table.pids = PidAllocator::new();
+        let next = table.create(None, TaskId(4)).unwrap();
+        assert!(next != leader && next != member);
+    }
+
+    #[test]
     fn exited_children_are_found_oldest_first() {
         let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1));
+        let parent = table.create(None, TaskId(1)).unwrap();
         let first = table.create_child(parent, None, TaskId(2)).unwrap();
         let second = table.create_child(parent, None, TaskId(3)).unwrap();
         assert!(table.has_children(parent));
@@ -444,7 +506,7 @@ mod tests {
     #[test]
     fn child_waiter_registration_rejects_duplicates_and_unknown_removal() {
         let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1));
+        let parent = table.create(None, TaskId(1)).unwrap();
         let child = table.create_child(parent, None, TaskId(2)).unwrap();
         assert_eq!(table.add_child_waiter(child, TaskId(1)), Ok(()));
         assert_eq!(
@@ -469,23 +531,50 @@ impl ProcessTable {
     pub const fn new() -> Self {
         Self {
             processes: Vec::new(),
-            // PID 1 is reserved for init (`create_init`).
-            next_id: 2,
+            pids: PidAllocator::new(),
             released_spaces: Vec::new(),
         }
     }
 
     /// Create the initial one-process/one-thread kernel process.
-    pub fn create(&mut self, address_space: Option<AddressSpaceId>, thread: TaskId) -> ProcessId {
-        let id = ProcessId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
+    pub fn create(
+        &mut self,
+        address_space: Option<AddressSpaceId>,
+        thread: TaskId,
+    ) -> Result<ProcessId, ProcessError> {
+        let id = ProcessId(self.allocate_number().ok_or(ProcessError::NoFreeNumber)?);
         self.processes
             .push(ProcessControlBlock::new(id, None, address_space, thread));
-        id
+        Ok(id)
     }
 
-    /// Create PID 1, the process init runs in. Every other process gets a
-    /// higher id, whatever the creation order.
+    /// A number no thread, process, group or session has.
+    fn allocate_number(&mut self) -> Option<u64> {
+        let processes = &self.processes;
+        self.pids.allocate(crate::pid::max(), || {
+            processes.iter().flat_map(|process| {
+                [process.id, process.job.group, process.job.session]
+                    .into_iter()
+                    .map(|id| id.0)
+                    .chain(process.numbers.iter().copied())
+            })
+        })
+    }
+
+    /// Take a number for a thread about to be added with
+    /// [`add_thread`](Self::add_thread). Give it back with
+    /// [`release_number`](Self::release_number) if that does not happen.
+    pub fn reserve_number(&mut self) -> Option<u64> {
+        let number = self.allocate_number()?;
+        self.pids.hold(number);
+        Some(number)
+    }
+
+    pub fn release_number(&mut self, number: u64) {
+        self.pids.release(number);
+    }
+
+    /// Create PID 1, the process init runs in, whatever the creation order.
     pub fn create_init(&mut self, thread: TaskId) -> Result<ProcessId, ProcessError> {
         if self.process(INIT_PID).is_some() {
             return Err(ProcessError::DuplicateThread);
@@ -506,7 +595,7 @@ impl ProcessTable {
         let file_creation_mask = parent_record.file_creation_mask;
         let job = parent_record.job;
         let signals = parent_record.signals.fork();
-        let child = self.create(address_space, thread);
+        let child = self.create(address_space, thread)?;
         let record = self.process_mut(child).expect("new process exists");
         record.parent = Some(parent);
         record.credentials = credentials;
@@ -715,7 +804,13 @@ impl ProcessTable {
         Ok(())
     }
 
-    pub fn add_thread(&mut self, process: ProcessId, thread: TaskId) -> Result<(), ProcessError> {
+    /// Add a thread with a number from [`reserve_number`](Self::reserve_number).
+    pub fn add_thread(
+        &mut self,
+        process: ProcessId,
+        thread: TaskId,
+        number: u64,
+    ) -> Result<(), ProcessError> {
         let process = self
             .process_mut(process)
             .ok_or(ProcessError::UnknownProcess)?;
@@ -723,7 +818,9 @@ impl ProcessTable {
             return Err(ProcessError::DuplicateThread);
         }
         process.threads.push(thread);
+        process.numbers.push(number);
         process.live_threads = process.live_threads.saturating_add(1);
+        self.pids.release(number);
         Ok(())
     }
 
@@ -750,6 +847,7 @@ impl ProcessTable {
             return Err(ProcessError::UnknownProcess);
         };
         process.threads.swap_remove(index);
+        process.numbers.swap_remove(index);
         Ok(process.threads.is_empty())
     }
 

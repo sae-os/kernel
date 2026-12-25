@@ -2379,7 +2379,7 @@ mod kernel {
         }
 
         fn gettid(&self) -> u64 {
-            crate::scheduler::current().map_or(0, |tid| tid.0)
+            crate::scheduler::current_number()
         }
 
         fn sched_yield(&self) {
@@ -2457,10 +2457,9 @@ mod kernel {
             let clear_tid =
                 (flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0).then_some(child_tidptr);
 
-            let tid = crate::scheduler::spawn_thread(
+            crate::scheduler::spawn_thread(
                 name, frame, fpu, fs_base, parent_tid, child_tid, clear_tid,
-            )?;
-            Ok(tid.0)
+            )
         }
 
         fn futex_wait(
@@ -2479,7 +2478,7 @@ mod kernel {
         }
 
         fn tgkill(&self, tgid: u64, tid: u64, signal: i32) -> Result<(), Errno> {
-            crate::scheduler::tgkill(ProcessId(tgid), crate::task::TaskId(tid), signal)
+            crate::scheduler::tgkill(ProcessId(tgid), tid, signal)
         }
     }
 

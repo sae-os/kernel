@@ -267,7 +267,7 @@ impl World {
         let mut jobs = ProcessTable::new();
         jobs.create_init(TaskId(1)).unwrap();
         for id in 2..5 {
-            jobs.create(None, TaskId(id));
+            jobs.create(None, TaskId(id)).unwrap();
         }
         jobs.create_child(INIT_PID, None, TaskId(5)).unwrap();
         Self {

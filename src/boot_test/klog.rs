@@ -42,10 +42,10 @@ pub fn klog_test() -> bool {
     passed
 }
 
-/// Leveled messages are logged with the running task's id; plain console
+/// Leveled messages are logged with the running task's number; plain console
 /// output is not logged.
 fn records() -> Check {
-    let task = scheduler::current().map_or(0, |task| task.0);
+    let task = scheduler::current_number();
     let logged = klog::find("boot-test: starting.")
         .is_some_and(|meta| meta.level == 6 && meta.caller == Caller::Task(task));
     serial_println!("boot-test: plain serial output.");

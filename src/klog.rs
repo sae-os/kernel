@@ -218,7 +218,7 @@ fn store(level: u8, facility: u8, text: &Text) -> (u64, Meta) {
     let caller = if irq::in_interrupt() {
         Caller::Cpu(percpu::current().cpu_index)
     } else {
-        Caller::Task(percpu::current().current_task.load(Ordering::Relaxed))
+        Caller::Task(percpu::current().current_number.load(Ordering::Relaxed))
     };
     let meta = Meta {
         time_ns: crate::time::now_ns(),

@@ -415,6 +415,7 @@ impl Scheduler {
             .flatten()
             .map(|task| TaskSnapshot {
                 task_id: task.task_id,
+                number: task.number,
                 name: task.name,
                 process_id: task.process_id,
                 state: task.state,

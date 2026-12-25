@@ -28,6 +28,7 @@ pub mod mm;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod perf;
+pub mod pid;
 pub mod process;
 mod random;
 pub mod scheduler;

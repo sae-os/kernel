@@ -183,6 +183,7 @@ impl core::fmt::Debug for FpuState {
 #[derive(Clone, Copy, Debug)]
 pub struct SwitchTarget {
     pub task: TaskId,
+    pub number: u64,
     pub address_space: Option<AddressSpaceId>,
     pub kernel_stack_top: u64,
     pub fpu: *const FpuState,

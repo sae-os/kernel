@@ -77,8 +77,9 @@ pub fn execute(cmd: &str) {
                     TaskState::Exited => "exited",
                 };
                 println!(
-                    "task={} name={} process={:?} state={} block={:?} vruntime={} deadline={} eligible={} lag={} enqueued={} exec={} addr={:?} resume={:?}{}",
+                    "task={} tid={} name={} process={:?} state={} block={:?} vruntime={} deadline={} eligible={} lag={} enqueued={} exec={} addr={:?} resume={:?}{}",
                     task.task_id.0,
+                    task.number,
                     task.name,
                     task.process_id.map(|process| process.0),
                     state,

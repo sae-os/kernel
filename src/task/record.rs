@@ -18,6 +18,7 @@ pub enum SchedulerError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskSnapshot {
     pub task_id: TaskId,
+    pub number: u64,
     pub name: &'static str,
     pub process_id: Option<ProcessId>,
     pub state: TaskState,
@@ -48,6 +49,9 @@ pub struct SchedulerStats {
 
 pub struct TaskControlBlock {
     pub task_id: TaskId,
+    /// What userspace calls this thread (`gettid`); 0 for idle tasks. See
+    /// [`crate::pid`].
+    pub number: u64,
     pub process_id: Option<ProcessId>,
     pub(super) state: TaskState,
     pub block_reason: Option<BlockReason>,
@@ -108,6 +112,7 @@ impl TaskControlBlock {
     pub fn new(task_id: TaskId, kernel_stack: KernelStack, name: &'static str) -> Self {
         Self {
             task_id,
+            number: 0,
             process_id: None,
             state: TaskState::New,
             block_reason: None,
@@ -139,6 +144,12 @@ impl TaskControlBlock {
         }
     }
 
+    /// Make this task the first thread of `process`, with the same number.
+    pub fn lead(&mut self, process: ProcessId) {
+        self.process_id = Some(process);
+        self.number = process.0;
+    }
+
     /// Pointer to this task's `on_cpu` flag, stored in `PerCpu.pending_on_cpu_release`
     /// (`gs:[24]`) so assembly `finish_task_switch` can clear it after switching stacks.
     #[inline]
@@ -150,6 +161,7 @@ impl TaskControlBlock {
     pub fn switch_target(&self) -> SwitchTarget {
         SwitchTarget {
             task: self.task_id,
+            number: self.number,
             address_space: self.address_space,
             kernel_stack_top: self.kernel_stack.top,
             fpu: &self.fpu,
