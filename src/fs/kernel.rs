@@ -129,6 +129,9 @@ pub fn mount_devices(boot_info: &BootInfo) {
                         generator(crate::arch::x86_64::vectors::proc_text)
                     ),
                     ("meminfo", generator(proc_meminfo)),
+                    ("loadavg", generator(super::proc_system::loadavg)),
+                    ("stat", generator(super::proc_system::stat)),
+                    ("uptime", generator(super::proc_system::uptime)),
                     #[cfg(feature = "user-test")]
                     (
                         "dynamic-stats",

@@ -100,6 +100,11 @@ impl PidAllocator {
         Some(number)
     }
 
+    /// The number handed out most recently.
+    pub fn last(&self) -> u64 {
+        self.next - 1
+    }
+
     /// Keep `number` in use until [`release`](Self::release).
     pub fn hold(&mut self, number: u64) {
         self.pending.push(number);

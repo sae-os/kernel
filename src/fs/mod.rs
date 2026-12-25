@@ -50,6 +50,8 @@ pub mod path;
 pub(crate) mod physical_tty;
 pub(crate) mod pipe;
 pub mod proc_pid;
+#[cfg(all(feature = "procfs", not(host_model)))]
+mod proc_system;
 pub mod procfs;
 pub(crate) mod pty;
 pub mod ramfs;

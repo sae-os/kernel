@@ -4,15 +4,17 @@ extern crate alloc;
 
 mod cpu_time;
 mod entity;
+mod load;
 mod record;
 mod scheduler;
 mod types;
 mod wait_queue;
 
-pub use cpu_time::{CpuTime, ModeTicks};
+pub use cpu_time::{CpuTicks, CpuTime, ModeTicks};
 pub use entity::{
     BASE_SLICE_NS, EevdfEntity, LAG_LIMIT, MAX_NICE, MIN_NICE, NICE_0_WEIGHT, nice_to_weight,
 };
+pub use load::LoadAverage;
 pub(crate) use record::boot_time;
 pub use record::{SchedulerError, SchedulerStats, TaskControlBlock, TaskSnapshot};
 pub use scheduler::{PolicyKind, Scheduler};

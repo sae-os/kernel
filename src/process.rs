@@ -1171,6 +1171,10 @@ impl ProcessTable {
         Ok(())
     }
 
+    pub fn last_number(&self) -> u64 {
+        self.pids.last()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &ProcessControlBlock> {
         self.processes.iter()
     }

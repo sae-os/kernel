@@ -84,6 +84,8 @@ fn preempt_from_irq(
             scheduler.sample_mode(cpu_idx, from_user);
             if cpu_idx == 0 {
                 scheduler.wake_expired(ticks);
+                let runnable = scheduler.runnable_count();
+                scheduler.load.tick(ticks, || runnable);
             }
             // Always consume an explicit request, even when the tick alone
             // already asks for a switch.

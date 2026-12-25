@@ -26,6 +26,16 @@ pub struct ModeTicks {
     pub system: u64,
 }
 
+/// What the timer found a CPU doing, in ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTicks {
+    pub user: u64,
+    /// In user mode, in a task with a positive nice value.
+    pub nice: u64,
+    pub system: u64,
+    pub idle: u64,
+}
+
 impl ModeTicks {
     pub fn count(&mut self, user: bool) {
         if user {
