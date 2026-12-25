@@ -10,7 +10,7 @@
 use super::block::BlockDevice;
 use super::credentials::{Credentials, Permissions};
 use super::errno::{Errno, FsResult};
-use super::file::OpenFlags;
+use super::file::{OpenFlags, Whence};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -188,6 +188,12 @@ pub trait Inode: Send + Sync + Any {
     /// that is memory (`/dev/fb0`) says yes.
     fn seekable(&self) -> bool {
         self.kind() != InodeKind::CharDevice
+    }
+
+    /// `lseek` for a device whose position is not a byte offset. `None`: use
+    /// the open file's offset.
+    fn seek(&self, _offset: i64, _whence: Whence) -> Option<FsResult<u64>> {
+        None
     }
 
     fn supports_nonblocking(&self) -> bool {

@@ -17,8 +17,8 @@
 //! message only sets [`PENDING`], and the next timer tick wakes the task.
 
 use crate::arch::x86_64::{irq, percpu};
-pub use crate::klog_ring::Caller;
-use crate::klog_ring::{Cursor, FACILITY_KERNEL, Meta, Read, Record, Ring, Text};
+pub use crate::klog_ring::{Caller, Cursor, Read, Record, Text};
+use crate::klog_ring::{FACILITY_KERNEL, Meta, Ring, parse_priority};
 use crate::scheduler::KLOG_WAIT;
 use crate::sync::IrqSpinMutex;
 use alloc::string::String;
@@ -52,6 +52,9 @@ impl Level {
 }
 
 const EMERGENCY: u8 = 0;
+/// Level of messages written by programs without one (Linux's
+/// `default_message_loglevel`).
+const DEFAULT_MESSAGE_LEVEL: u8 = 4;
 
 /// Console level that shows info and everything more severe.
 pub const DEFAULT_CONSOLE_LEVEL: u8 = 7;
@@ -202,6 +205,13 @@ fn screen_task() -> ! {
     }
 }
 
+/// Whether the screen task has nothing to do and holds no memory.
+#[cfg(feature = "boot-test")]
+pub fn screen_idle() -> bool {
+    let drawn = SCREEN.lock().seq;
+    LOG.lock().end().seq == drawn
+}
+
 /// The kernel shell prints straight to the screen, not to a terminal.
 fn terminal_owns_screen() -> bool {
     !(cfg!(feature = "kernel-shell") && crate::cmdline::params().flag("saeos.kshell"))
@@ -234,12 +244,13 @@ fn draw_pending() {
                 Read::Record { .. } => {}
             }
         }
-        *SCREEN.lock() = cursor;
         if !batch.is_empty()
             && !(terminal_owns_screen() && crate::fs::physical_tty::write_kernel_log(&batch))
         {
             crate::drivers::console::write_display(format_args!("{batch}"));
         }
+        drop(batch);
+        *SCREEN.lock() = cursor;
     }
 }
 
@@ -247,7 +258,150 @@ fn draw_pending() {
 pub fn on_timer_tick() {
     if PENDING.swap(false, Ordering::AcqRel) {
         crate::scheduler::wake_all(&KLOG_WAIT);
+        if READERS.swap(false, Ordering::AcqRel) {
+            crate::scheduler::wake_io();
+        }
     }
+}
+
+/// A program may be waiting for new messages in `read` or `poll`. They share
+/// one wait queue with all other I/O, so it is only woken when needed.
+static READERS: AtomicBool = AtomicBool::new(false);
+
+/// Call before looking for a record that a program will wait for.
+pub fn expect_reader() {
+    READERS.store(true, Ordering::Release);
+}
+
+/// Log a message written to `/dev/kmsg`, with an optional `<N>` priority.
+pub fn log_from_program(message: &str) {
+    let message = message.strip_suffix('\n').unwrap_or(message);
+    let (level, facility, text) = parse_priority(message, DEFAULT_MESSAGE_LEVEL);
+    emit(level, facility, format_args!("{text}"));
+}
+
+pub fn oldest() -> Cursor {
+    LOG.lock().oldest()
+}
+
+pub fn end() -> Cursor {
+    LOG.lock().end()
+}
+
+pub fn since_clear() -> Cursor {
+    LOG.lock().since_clear()
+}
+
+/// The queue behind `/proc/kmsg` and `syslog(2)`.
+struct Queue {
+    next: Cursor,
+    /// Bytes of the next record's text form that were already handed out.
+    taken: usize,
+}
+
+static QUEUE: IrqSpinMutex<Queue> = IrqSpinMutex::new(Queue {
+    next: Cursor::START,
+    taken: 0,
+});
+
+/// Copies the part of the text written to it that starts after `skip` bytes
+/// and fits in `out`, and counts all of it. Formatting into this needs no
+/// memory, so it can be done with interrupts off.
+struct Window<'a> {
+    out: &'a mut [u8],
+    skip: usize,
+    total: usize,
+}
+
+impl Write for Window<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for &byte in text.as_bytes() {
+            if let Some(slot) = self
+                .total
+                .checked_sub(self.skip)
+                .and_then(|index| self.out.get_mut(index))
+            {
+                *slot = byte;
+            }
+            self.total += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Write the text form of the record at `cursor` to `out` without its first
+/// `skip` bytes, and advance. Returns its whole length, even if it did not
+/// fit; `None` at the end. Overwritten records are skipped.
+fn next_text(cursor: &mut Cursor, out: &mut [u8], skip: usize) -> Option<usize> {
+    let mut text = Text::new();
+    loop {
+        match read(cursor, &mut text) {
+            Read::Empty => return None,
+            Read::Overrun => {}
+            Read::Record { seq, meta } => {
+                let mut window = Window {
+                    out,
+                    skip,
+                    total: 0,
+                };
+                let _ = Record {
+                    seq,
+                    meta,
+                    text: text.as_str(),
+                }
+                .write_text(&mut window, true);
+                return Some(window.total);
+            }
+        }
+    }
+}
+
+/// Take as many whole messages as fit out of the queue, or part of one that
+/// does not fit alone. Returns 0 if there are none.
+pub fn consume(out: &mut [u8]) -> usize {
+    let mut queue = QUEUE.lock();
+    let mut written = 0;
+    while written < out.len() {
+        if queue.next.seq < oldest().seq {
+            // The record that was partly read is gone.
+            queue.taken = 0;
+        }
+        let mut next = queue.next;
+        let space = out.len() - written;
+        let Some(length) = next_text(&mut next, &mut out[written..], queue.taken) else {
+            break;
+        };
+        let rest = length.saturating_sub(queue.taken);
+        if rest > space {
+            if written == 0 {
+                queue.taken += space;
+                written = space;
+            }
+            break;
+        }
+        written += rest;
+        *queue = Queue { next, taken: 0 };
+    }
+    written
+}
+
+/// Whether [`consume`] has something to return.
+pub fn has_unread() -> bool {
+    let next = QUEUE.lock().next.seq;
+    next < end().seq
+}
+
+/// Bytes [`consume`] would return in total.
+pub fn unread_bytes() -> usize {
+    let (mut next, taken) = {
+        let queue = QUEUE.lock();
+        (queue.next, queue.taken)
+    };
+    let mut total = 0;
+    while let Some(length) = next_text(&mut next, &mut [], 0) {
+        total += length;
+    }
+    total.saturating_sub(taken)
 }
 
 /// Keep part of a fatal report. The fatal path prints it itself.

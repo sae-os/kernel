@@ -803,6 +803,9 @@ impl Vfs {
 
     pub fn lseek(&self, files: &FileTable, fd: Fd, offset: i64, whence: Whence) -> FsResult<u64> {
         let file = files.get(fd)?;
+        if let Some(result) = file.inode.seek(offset, whence) {
+            return result;
+        }
         if !file.inode.seekable() {
             return Err(Errno::ESPIPE);
         }
@@ -811,6 +814,7 @@ impl Vfs {
             Whence::Set => 0,
             Whence::Current => *position as i64,
             Whence::End => file.inode.stat().size as i64,
+            Whence::Data => return Err(Errno::EINVAL),
         };
         let target = base.checked_add(offset).ok_or(Errno::EINVAL)?;
         if target < 0 {

@@ -49,6 +49,7 @@ pub fn whence(value: u64) -> Result<Whence, Errno> {
         0 => Ok(Whence::Set),
         1 => Ok(Whence::Current),
         2 => Ok(Whence::End),
+        3 => Ok(Whence::Data),
         _ => Err(Errno::EINVAL),
     }
 }

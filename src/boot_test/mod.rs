@@ -8,6 +8,7 @@
 
 mod dma_msi;
 mod iommu;
+mod klog;
 mod pci;
 mod smp;
 mod smp_stress;
@@ -34,8 +35,8 @@ pub fn run() -> ! {
     let irq_passed = irq_lock_test();
     let breakpoint_passed = breakpoint_test();
     let cache_passed = cache_attributes_test();
-    let log_passed = log_test();
     let fs_passed = filesystem_test();
+    let log_passed = klog::klog_test();
     let pci_passed = pci::pci_test();
     let dma_msi_passed = dma_msi::dma_msi_test();
     let iommu_passed = iommu::iommu_test();
@@ -459,22 +460,6 @@ fn terminal_shows(text: &str) -> bool {
     output
         .windows(text.len())
         .any(|window| window == text.as_bytes())
-}
-
-/// Leveled messages are logged with the running task's id; plain console
-/// output is not logged.
-fn log_test() -> bool {
-    use crate::klog::{self, Caller};
-    let task = scheduler::current().map_or(0, |task| task.0);
-    let logged = klog::find("boot-test: starting.")
-        .is_some_and(|meta| meta.level == 6 && meta.caller == Caller::Task(task));
-    serial_println!("boot-test: plain serial output.");
-    let passed = logged && task != 0 && klog::find("plain serial output").is_none();
-    serial_println!(
-        "boot-test: kernel log {}",
-        if passed { "PASS" } else { "FAIL" }
-    );
-    passed
 }
 
 macro_rules! fs_worker_task {

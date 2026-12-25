@@ -149,6 +149,13 @@ pub fn mount_devices(boot_info: &BootInfo) {
             let entries: Vec<_> = files
                 .into_iter()
                 .map(|(name, read)| (name, super::procfs::Entry::File(read)))
+                .chain(core::iter::once((
+                    "kmsg",
+                    super::procfs::Entry::Custom {
+                        mode: 0o400,
+                        create: |stat| Arc::new(super::kmsg::ProcKmsg(stat)),
+                    },
+                )))
                 .collect();
             #[cfg(feature = "crypto-user-api")]
             let entries = entries
