@@ -40,6 +40,9 @@ pub struct PerCpu {
     pub apic_id: AtomicU32,
     /// Hardware interrupt nesting depth on this CPU (`irq::in_interrupt`).
     pub irq_depth: AtomicUsize,
+    /// Thread id of the task running on this CPU (0 before the first one).
+    /// For code that cannot take the scheduler lock, such as the kernel log.
+    pub current_task: AtomicU64,
     /// Active `AddressSpaceId` on this CPU (`u64::MAX` = shared kernel root).
     pub active_address_space: AtomicU64,
     /// Explicit reschedule request pending for this CPU.
@@ -77,6 +80,7 @@ impl PerCpu {
             cpu_index,
             apic_id: AtomicU32::new(apic_id),
             irq_depth: AtomicUsize::new(0),
+            current_task: AtomicU64::new(0),
             active_address_space: AtomicU64::new(u64::MAX),
             need_reschedule: AtomicBool::new(false),
             online: AtomicBool::new(false),

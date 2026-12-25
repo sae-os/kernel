@@ -149,6 +149,7 @@ impl TaskControlBlock {
     /// What the CPU must load to run this task (see [`SwitchTarget`]).
     pub fn switch_target(&self) -> SwitchTarget {
         SwitchTarget {
+            task: self.task_id,
             address_space: self.address_space,
             kernel_stack_top: self.kernel_stack.top,
             fpu: &self.fpu,

@@ -201,9 +201,10 @@ pub(super) unsafe fn prepare_switch(
     outgoing_on_cpu: *const AtomicBool,
     target: &SwitchTarget,
 ) {
-    crate::arch::x86_64::percpu::current()
-        .pending_on_cpu_release
+    let cpu = crate::arch::x86_64::percpu::current();
+    cpu.pending_on_cpu_release
         .store(outgoing_on_cpu as u64, Ordering::Relaxed);
+    cpu.current_task.store(target.task.0, Ordering::Relaxed);
     crate::mm::address_space::activate_if_changed(target.address_space)
         .expect("selected address space is not registered");
     crate::arch::x86_64::gdt::set_kernel_stack(target.kernel_stack_top);

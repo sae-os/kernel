@@ -182,6 +182,7 @@ impl core::fmt::Debug for FpuState {
 /// The pointer refers to the task's boxed TCB, which outlives the switch.
 #[derive(Clone, Copy, Debug)]
 pub struct SwitchTarget {
+    pub task: TaskId,
     pub address_space: Option<AddressSpaceId>,
     pub kernel_stack_top: u64,
     pub fpu: *const FpuState,
