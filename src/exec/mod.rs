@@ -59,6 +59,8 @@ pub struct PreparedImage {
     pub stack_pointer: u64,
     /// Effective UID to adopt on `execve` when the binary carries `S_ISUID`.
     pub setuid: Option<u32>,
+    pub name: Arc<str>,
+    pub program: Arc<crate::process::Program>,
 }
 
 /// The memory map of a freshly loaded image: its segments and the stack;
@@ -192,10 +194,18 @@ pub fn prepare_as(
     credentials: &Credentials,
 ) -> Result<PreparedImage, Errno> {
     let _timer = crate::perf::ExecTimer::start();
-    let inode = crate::fs::VFS.executable(path, credentials)?;
+    let (inode, resolved_path) = crate::fs::VFS.executable(path, credentials)?;
     let perms = inode.stat().permissions;
     let setuid = (perms.mode & crate::fs::credentials::S_ISUID != 0).then_some(perms.uid);
     let secure = setuid.is_some_and(|file_uid| file_uid != credentials.real_uid);
+    let program = crate::process::Program {
+        path: resolved_path,
+        file: crate::process::ProgramFile(inode.clone()),
+        arguments: argv
+            .iter()
+            .flat_map(|argument| argument.bytes().chain([0]))
+            .collect(),
+    };
     let snapshot = inode
         .as_any()
         .downcast_ref::<RamFile>()
@@ -220,7 +230,7 @@ pub fn prepare_as(
             (p, interp.map(alloc::string::ToString::to_string))
         };
     let interpreter = if let Some(name) = path_interp.as_deref() {
-        let interp_inode = crate::fs::VFS.executable(name, credentials)?;
+        let (interp_inode, _) = crate::fs::VFS.executable(name, credentials)?;
         if let Some(ram) = interp_inode.as_any().downcast_ref::<RamFile>() {
             let source = ram.snapshot();
             if source.bytes().len() as u64 > MAX_PROGRAM_SIZE {
@@ -362,6 +372,8 @@ pub fn prepare_as(
         entry,
         stack_pointer: stack.stack_pointer,
         setuid,
+        name: crate::process::program_name(path).into(),
+        program: Arc::new(program),
     })
 }
 
@@ -371,9 +383,20 @@ pub fn prepare_as(
 /// `(entry, stack_pointer)`.
 pub fn install_current(image: PreparedImage) -> (u64, u64) {
     let task = crate::scheduler::current().expect("exec without a current task");
-    let previous = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.task(task).and_then(|task| task.address_space)
+    let (previous, process) = crate::scheduler::with_scheduler(|scheduler| {
+        scheduler
+            .task(task)
+            .map(|task| (task.address_space, task.process_id))
+            .unwrap_or_default()
     });
+    let previous_program = process.and_then(|process| {
+        let mut processes = crate::scheduler::PROCESSES.lock();
+        let process = processes.process_mut(process)?;
+        process.name = Some(image.name);
+        process.program.replace(image.program)
+    });
+    // May be the last reference to a deleted file: not under the lock.
+    drop(previous_program);
     let space = crate::mm::address_space::register_owned_with_map(image.space, image.map);
     // Publish the task's address space and switch CR3 as one non-preemptible
     // operation, just like scheduler dispatch. Migration in the middle can

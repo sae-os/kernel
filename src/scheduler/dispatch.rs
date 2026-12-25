@@ -50,7 +50,7 @@ pub extern "sysv64" fn saeos_timer_interrupt_rust(stack_pointer: u64) -> TimerDi
         crate::klog::on_timer_tick();
     }
     let ticks = crate::time::ticks();
-    preempt_from_irq(cpu_idx, stack_pointer, now, Some(ticks))
+    preempt_from_irq(cpu_idx, stack_pointer, now, Some((ticks, from_user)))
 }
 
 /// Reschedule IPI (`0xF0`) entry. Wakes idle APs immediately when work enters
@@ -77,10 +77,11 @@ fn preempt_from_irq(
     cpu_idx: usize,
     stack_pointer: u64,
     now: u64,
-    timer_ticks: Option<u64>,
+    timer: Option<(u64, bool)>,
 ) -> TimerDispatch {
     let selected = with_scheduler(|scheduler| {
-        if let Some(ticks) = timer_ticks {
+        if let Some((ticks, from_user)) = timer {
+            scheduler.sample_mode(cpu_idx, from_user);
             if cpu_idx == 0 {
                 scheduler.wake_expired(ticks);
             }

@@ -1,7 +1,7 @@
 use super::{
-    AddressSpaceId, BlockReason, EevdfEntity, ExitStatus, FpuState, KernelStack, Nanos, ProcessId,
-    ResumeKind, StackStorage, SwitchTarget, TaskEntry, TaskId, TaskState, VirtualTime,
-    VoluntaryContext,
+    AddressSpaceId, BlockReason, CpuTime, EevdfEntity, ExitStatus, FpuState, KernelStack,
+    ModeTicks, Nanos, ProcessId, ResumeKind, StackStorage, SwitchTarget, TaskEntry, TaskId,
+    TaskState, VirtualTime, VoluntaryContext,
 };
 use core::sync::atomic::AtomicBool;
 
@@ -70,6 +70,11 @@ pub struct TaskControlBlock {
     pub dispatched_at: Nanos,
     /// When the task was last dispatched (round-robin slices).
     pub slice_start: Nanos,
+    /// When the task was created, in time since boot.
+    pub started_at: Nanos,
+    pub mode_ticks: ModeTicks,
+    /// The last result of [`cpu_time`](Self::cpu_time).
+    reported_time: CpuTime,
     pub is_idle: bool,
     pub name: &'static str,
     /// x87/SSE registers while the task is not running.
@@ -97,6 +102,14 @@ pub struct TaskControlBlock {
     pub last_cpu: usize,
 }
 
+/// Now, for the start time of a task or process.
+pub(crate) fn boot_time() -> Nanos {
+    #[cfg(not(host_model))]
+    return crate::time::now_ns();
+    #[cfg(host_model)]
+    0
+}
+
 impl TaskControlBlock {
     pub fn cpu_time_ns(&self, now: Nanos) -> Nanos {
         let running = if self.state == TaskState::Running {
@@ -105,6 +118,12 @@ impl TaskControlBlock {
             0
         };
         self.scheduler_entity.exec_runtime.saturating_add(running)
+    }
+
+    /// The same time, split into user and system time.
+    pub fn cpu_time(&mut self, now: Nanos) -> CpuTime {
+        let runtime = self.cpu_time_ns(now);
+        self.mode_ticks.split(runtime, &mut self.reported_time)
     }
 }
 
@@ -128,6 +147,9 @@ impl TaskControlBlock {
             scheduler_entity: EevdfEntity::default(),
             dispatched_at: 0,
             slice_start: 0,
+            started_at: boot_time(),
+            mode_ticks: ModeTicks::default(),
+            reported_time: CpuTime::default(),
             is_idle: false,
             name,
             fpu: FpuState::INITIAL,

@@ -377,9 +377,7 @@ pub fn reaper_task() -> ! {
             if let Some(pid) = task.process_id
                 && let Some(process) = PROCESSES.lock().process_mut(pid)
             {
-                process.retired_cpu_ns = process
-                    .retired_cpu_ns
-                    .saturating_add(task.scheduler_entity.exec_runtime);
+                process.retire(task.scheduler_entity.exec_runtime, task.mode_ticks);
             }
             Some(task)
         }) {

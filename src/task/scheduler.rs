@@ -439,6 +439,13 @@ impl Scheduler {
             .collect()
     }
 
+    /// Note the mode the timer interrupted on `cpu`.
+    pub fn sample_mode(&mut self, cpu: usize, user: bool) {
+        if let Some(task) = self.current[cpu].and_then(|task| self.task_mut(task)) {
+            task.mode_ticks.count(user);
+        }
+    }
+
     /// Timer hook for the current CPU.
     pub fn tick(&mut self, now: Nanos) -> bool {
         self.tick_on_cpu(default_cpu(), now)

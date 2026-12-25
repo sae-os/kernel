@@ -995,8 +995,12 @@ impl Vfs {
             .ok_or(Errno::ECONNREFUSED)
     }
 
-    pub fn executable(&self, path: &str, credentials: &Credentials) -> FsResult<Arc<dyn Inode>> {
-        let (inode, _) = self.walk(path, credentials)?;
+    pub fn executable(
+        &self,
+        path: &str,
+        credentials: &Credentials,
+    ) -> FsResult<(Arc<dyn Inode>, String)> {
+        let (inode, path) = self.walk(path, credentials)?;
         let permissions = inode.permissions();
         if inode.kind() != InodeKind::File
             || (credentials.uid == 0 && permissions.mode & 0o111 == 0)
@@ -1004,6 +1008,6 @@ impl Vfs {
             return Err(Errno::EACCES);
         }
         permissions.check(credentials, EXECUTE)?;
-        Ok(inode)
+        Ok((inode, path))
     }
 }

@@ -87,12 +87,13 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         if let Some(process) = pid {
             // A zombie retains its exit status, but must not retain open files.
             // Endpoint drops can signal other processes and wake their waits.
-            let files = PROCESSES
+            let held = PROCESSES
                 .lock()
-                .process(process)
-                .map(|record| record.files.clone());
-            if let Some(files) = files {
+                .process_mut(process)
+                .map(|record| (record.files.clone(), record.program.take()));
+            if let Some((files, program)) = held {
                 let _ = files.close_range(0, u32::MAX);
+                drop(program);
             }
             crate::fs::physical_tty::detach_session(process);
             crate::fs::pty::detach_session(process);
@@ -246,6 +247,7 @@ pub fn terminate_siblings_for_exec() -> Result<(), crate::fs::Errno> {
             // The process keeps its number, so its only thread takes it.
             if let Some(process) = PROCESSES.lock().process_mut(pid) {
                 process.make_leader(current);
+                task.started_at = process.started_at;
             }
             task.lead(pid);
             crate::arch::x86_64::percpu::current()

@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use crate::fs::{Errno, FileTable};
 use crate::pid::PidAllocator;
-use crate::task::{AddressSpaceId, ExitStatus, ProcessId, TaskId};
+use crate::task::{AddressSpaceId, CpuTime, ExitStatus, ModeTicks, ProcessId, TaskId};
 
 /// The process init runs in.
 pub const INIT_PID: ProcessId = ProcessId(1);
@@ -53,6 +53,36 @@ impl core::fmt::Debug for SavedSignal {
     }
 }
 
+/// What `execve` was given.
+#[derive(Debug)]
+pub struct Program {
+    /// Where the file was found, without symbolic links.
+    pub path: String,
+    pub file: ProgramFile,
+    /// The arguments, each followed by a NUL byte.
+    pub arguments: Vec<u8>,
+}
+
+pub struct ProgramFile(pub Arc<dyn crate::fs::Inode>);
+
+impl core::fmt::Debug for ProgramFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ProgramFile")
+    }
+}
+
+/// The name a process gets from executing `path`: its last component, cut to
+/// 15 bytes as in Linux.
+pub fn program_name(path: &str) -> &str {
+    let name = path.trim_end_matches('/');
+    let name = name.rsplit('/').next().unwrap_or(name);
+    let mut end = name.len().min(15);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 #[derive(Debug)]
 pub struct ProcessControlBlock {
     pub id: ProcessId,
@@ -69,6 +99,18 @@ pub struct ProcessControlBlock {
     /// What userspace calls each of `threads` (`gettid`), in the same order.
     numbers: Vec<u64>,
     pub retired_cpu_ns: u64,
+    pub retired_ticks: ModeTicks,
+    /// The last result of [`cpu_time`](Self::cpu_time).
+    reported_time: CpuTime,
+    /// CPU time of the children it has waited for, and of theirs.
+    pub children_time: CpuTime,
+    /// When the process was created, in time since boot.
+    pub started_at: u64,
+    /// The name of the program (`comm`), at most 15 bytes, kept after exit.
+    /// `None` for kernel tasks, which go by the name of the task.
+    pub name: Option<Arc<str>>,
+    /// The program it runs, until exit. `None` for kernel tasks.
+    pub program: Option<Arc<Program>>,
     /// Live threads that have not yet entered `exit_thread`. Process-wide
     /// teardown (closing files, marking zombie, waking parent) runs when this
     /// transitions `1 -> 0`.
@@ -122,6 +164,12 @@ impl ProcessControlBlock {
             threads: alloc::vec![thread],
             numbers: alloc::vec![id.0],
             retired_cpu_ns: 0,
+            retired_ticks: ModeTicks::default(),
+            reported_time: CpuTime::default(),
+            children_time: CpuTime::default(),
+            started_at: crate::task::boot_time(),
+            name: None,
+            program: None,
             live_threads: 1,
             child_waiters: Vec::new(),
             references: 0,
@@ -152,6 +200,21 @@ impl ProcessControlBlock {
     pub fn make_leader(&mut self, thread: TaskId) {
         debug_assert_eq!(self.threads, [thread]);
         self.numbers = alloc::vec![self.id.0];
+    }
+
+    /// Take over the CPU time of a thread that exited.
+    pub fn retire(&mut self, runtime: u64, ticks: ModeTicks) {
+        self.retired_cpu_ns = self.retired_cpu_ns.saturating_add(runtime);
+        self.retired_ticks.add(ticks);
+    }
+
+    /// CPU time of the process, given what its present threads used.
+    pub fn cpu_time(&mut self, runtime: u64, mut ticks: ModeTicks) -> CpuTime {
+        ticks.add(self.retired_ticks);
+        ticks.split(
+            self.retired_cpu_ns.saturating_add(runtime),
+            &mut self.reported_time,
+        )
     }
 
     /// Decrement `live_threads` when a thread enters exit. Returns `true` if
@@ -450,6 +513,36 @@ mod tests {
     }
 
     #[test]
+    fn a_program_name_is_the_short_last_component() {
+        assert_eq!(program_name("/bin/hello"), "hello");
+        assert_eq!(program_name("hello"), "hello");
+        assert_eq!(program_name("/a/exactly15bytes_x"), "exactly15bytes_");
+        assert_eq!(
+            program_name("/a/fourteen_bytesé"),
+            "fourteen_bytesé".get(..14).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_parent_collects_the_cpu_time_of_its_descendants() {
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let parent = table.create_child(init, None, TaskId(2)).unwrap();
+        let child = table.create_child(parent, None, TaskId(3)).unwrap();
+        for (process, task, user) in [(child, 3, 1), (parent, 2, 0)] {
+            let record = table.process_mut(process).unwrap();
+            let ticks = ModeTicks { user, system: 1 };
+            record.retire(100, ticks);
+            table.exit(process, ExitStatus(0)).unwrap();
+            table.remove_thread(process, TaskId(task)).unwrap();
+            let waiting = table.process(process).unwrap().parent.unwrap();
+            table.wait_child(waiting, process).unwrap();
+        }
+        let time = table.process(init).unwrap().children_time;
+        assert_eq!((time.user, time.system), (50, 150));
+    }
+
+    #[test]
     fn exited_children_are_found_oldest_first() {
         let mut table = ProcessTable::new();
         let parent = table.create(None, TaskId(1)).unwrap();
@@ -595,6 +688,8 @@ impl ProcessTable {
         let file_creation_mask = parent_record.file_creation_mask;
         let job = parent_record.job;
         let signals = parent_record.signals.fork();
+        let name = parent_record.name.clone();
+        let program = parent_record.program.clone();
         let child = self.create(address_space, thread)?;
         let record = self.process_mut(child).expect("new process exists");
         record.parent = Some(parent);
@@ -602,6 +697,8 @@ impl ProcessTable {
         record.file_creation_mask = file_creation_mask;
         record.job = job;
         record.signals = signals;
+        record.name = name;
+        record.program = program;
         self.process_mut(parent)
             .ok_or(ProcessError::UnknownProcess)?
             .children
@@ -890,10 +987,14 @@ impl ProcessTable {
             return Err(ProcessError::UnknownProcess);
         }
         let status = record.exit_status.ok_or(ProcessError::NotExited)?;
-        self.process_mut(parent)
-            .ok_or(ProcessError::UnknownProcess)?
-            .children
-            .retain(|id| *id != child);
+        let child_record = self.process_mut(child).expect("found above");
+        let mut time = child_record.cpu_time(0, ModeTicks::default());
+        time.add(child_record.children_time);
+        let parent_record = self
+            .process_mut(parent)
+            .ok_or(ProcessError::UnknownProcess)?;
+        parent_record.children_time.add(time);
+        parent_record.children.retain(|id| *id != child);
         self.process_mut(child)
             .ok_or(ProcessError::UnknownProcess)?
             .parent = None;
