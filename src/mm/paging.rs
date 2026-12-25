@@ -358,7 +358,7 @@ impl AddressSpace {
         self.root
     }
 
-    pub(super) fn image(&self, index: usize) -> Option<Arc<Image>> {
+    pub(crate) fn image(&self, index: usize) -> Option<Arc<Image>> {
         self.images.get(index)?.clone()
     }
 

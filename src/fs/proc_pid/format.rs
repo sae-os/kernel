@@ -235,6 +235,49 @@ pub fn status(task: &Task) -> Vec<u8> {
     text.into_bytes()
 }
 
+/// A line of `maps`.
+#[derive(Clone, Debug, Default)]
+pub struct Mapping {
+    pub start: u64,
+    pub end: u64,
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+    pub shared: bool,
+    pub offset: u64,
+    /// `st_dev` and `st_ino` of the file, or 0.
+    pub device: u64,
+    pub ino: u64,
+    pub name: String,
+}
+
+pub fn mapping(mapping: &Mapping) -> Vec<u8> {
+    let flag = |set, character| if set { character } else { '-' };
+    let device = mapping.device;
+    let mut line = alloc::format!(
+        "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ",
+        mapping.start,
+        mapping.end,
+        flag(mapping.read, 'r'),
+        flag(mapping.write, 'w'),
+        flag(mapping.execute, 'x'),
+        if mapping.shared { 's' } else { 'p' },
+        mapping.offset,
+        (device >> 8) & 0xfff | (device >> 32) & !0xfff,
+        device & 0xff | (device >> 12) & 0xffff_ff00,
+        mapping.ino,
+    );
+    if !mapping.name.is_empty() {
+        while line.len() < 73 {
+            line.push(' ');
+        }
+        // One line whatever the name is.
+        line.push_str(&mapping.name.replace('\n', "\\012"));
+    }
+    line.push('\n');
+    line.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +406,37 @@ mod tests {
         );
         task.memory = None;
         assert!(!String::from_utf8(status(&task)).unwrap().contains("Vm"));
+    }
+
+    #[test]
+    fn maps_lines_match_linux() {
+        let mut file = Mapping {
+            start: 0x55d5_59c6_b000,
+            end: 0x55d5_59c7_3000,
+            read: true,
+            execute: true,
+            offset: 0x2000,
+            device: 0x1f,
+            ino: 66_663_895,
+            name: "/usr/bin/he\nad".into(),
+            ..Mapping::default()
+        };
+        assert_eq!(
+            mapping(&file),
+            b"55d559c6b000-55d559c73000 r-xp 00002000 00:1f 66663895                   \
+              /usr/bin/he\\012ad\n"
+        );
+        file = Mapping {
+            start: 0x40_0000,
+            end: 0x40_1000,
+            read: true,
+            write: true,
+            shared: true,
+            ..Mapping::default()
+        };
+        assert_eq!(
+            mapping(&file),
+            b"00400000-00401000 rw-s 00000000 00:00 0 \n"
+        );
     }
 }

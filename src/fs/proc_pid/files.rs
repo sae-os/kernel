@@ -1,5 +1,5 @@
 use super::format::{self, Memory, State, Task};
-use super::links::{Descriptors, Link, ProcessLink};
+use super::links::{Descriptors, Link, Maps, ProcessLink};
 use crate::fs::credentials::{Credentials, Permissions};
 use crate::fs::file::OpenFlags;
 use crate::fs::inode::{DirEntry, Inode, InodeKind, Stat};
@@ -343,6 +343,7 @@ enum File {
     Cwd,
     Exe,
     Descriptors,
+    Maps,
 }
 
 /// The files of a process and of each of its threads.
@@ -394,6 +395,14 @@ impl Inode for PidDirectory {
                     ino: File::Descriptors as u64,
                 }));
             }
+            "maps" => {
+                return Ok(Arc::new(Maps {
+                    fs_id,
+                    target,
+                    ino: File::Maps as u64,
+                    opened: None,
+                }));
+            }
             _ => {}
         }
         let (_, file) = FILES
@@ -423,6 +432,7 @@ impl Inode for PidDirectory {
             entry("cwd", File::Cwd, InodeKind::Symlink),
             entry("exe", File::Exe, InodeKind::Symlink),
             entry("fd", File::Descriptors, InodeKind::Directory),
+            entry("maps", File::Maps, InodeKind::File),
         ]);
         if self.target.group {
             entries.push(entry("task", File::Tasks, InodeKind::Directory));
@@ -522,7 +532,7 @@ impl PidFile {
     }
 }
 
-fn copy_from(contents: &[u8], offset: u64, buffer: &mut [u8]) -> usize {
+pub(super) fn copy_from(contents: &[u8], offset: u64, buffer: &mut [u8]) -> usize {
     let start = usize::try_from(offset).map_or(contents.len(), |offset| offset.min(contents.len()));
     let count = buffer.len().min(contents.len() - start);
     buffer[..count].copy_from_slice(&contents[start..start + count]);

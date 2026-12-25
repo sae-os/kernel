@@ -64,7 +64,7 @@ pub fn mmap<M: UserMemory>(
                 length,
                 protection,
                 flags & MAP_FIXED != 0,
-                file.inode.clone(),
+                &file,
                 offset,
                 false,
             );
@@ -91,7 +91,7 @@ pub fn mmap<M: UserMemory>(
                     length,
                     protection,
                     flags & MAP_FIXED != 0,
-                    file.inode.clone(),
+                    &file,
                     offset,
                     true,
                 );
@@ -102,7 +102,7 @@ pub fn mmap<M: UserMemory>(
                     length,
                     protection,
                     flags & MAP_FIXED != 0,
-                    file.inode.clone(),
+                    &file,
                     offset,
                     false,
                 );

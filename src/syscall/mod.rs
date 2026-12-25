@@ -149,7 +149,7 @@ pub trait ProcessOps {
         _length: u64,
         _protection: Protection,
         _fixed: bool,
-        _inode: alloc::sync::Arc<dyn crate::fs::Inode>,
+        _file: &crate::fs::file::OpenFile,
         _offset: u64,
         _shared: bool,
     ) -> Result<u64, Errno> {
@@ -2260,7 +2260,7 @@ mod kernel {
             length: u64,
             protection: Protection,
             fixed: bool,
-            inode: alloc::sync::Arc<dyn crate::fs::Inode>,
+            file: &crate::fs::file::OpenFile,
             offset: u64,
             shared: bool,
         ) -> Result<u64, Errno> {
@@ -2270,7 +2270,10 @@ mod kernel {
                 length,
                 protection,
                 fixed,
-                inode,
+                crate::mm::image::ImageFile {
+                    inode: file.inode.clone(),
+                    path: file.path.clone(),
+                },
                 offset,
                 shared,
             )

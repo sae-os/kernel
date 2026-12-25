@@ -21,7 +21,7 @@ use crate::fs::Errno;
 use crate::fs::credentials::Credentials;
 use crate::fs::inode::Inode;
 use crate::fs::ramfs::RamFile;
-use crate::mm::image::{Image, ImageSource};
+use crate::mm::image::{Image, ImageFile, ImageSource};
 use crate::mm::paging::{AddressSpace, PageFlags, phys_to_virt};
 use crate::mm::uaccess::USER_TOP;
 use crate::mm::{PhysAddr, PhysFrame, VirtAddr, frame};
@@ -230,7 +230,11 @@ pub fn prepare_as(
             (p, interp.map(alloc::string::ToString::to_string))
         };
     let interpreter = if let Some(name) = path_interp.as_deref() {
-        let (interp_inode, _) = crate::fs::VFS.executable(name, credentials)?;
+        let (interp_inode, interp_path) = crate::fs::VFS.executable(name, credentials)?;
+        let file = ImageFile {
+            inode: interp_inode.clone(),
+            path: Some(interp_path),
+        };
         if let Some(ram) = interp_inode.as_any().downcast_ref::<RamFile>() {
             let source = ram.snapshot();
             if source.bytes().len() as u64 > MAX_PROGRAM_SIZE {
@@ -238,6 +242,7 @@ pub fn prepare_as(
             }
             let (plan, _) = elf::program(source.bytes(), USER_STACK_GUARD, true)?;
             Some(Image {
+                file,
                 source: ImageSource::RamSnapshot(source),
                 plan,
                 shared: false,
@@ -248,6 +253,7 @@ pub fn prepare_as(
             }
             let (plan, _) = elf::program_from_inode(interp_inode.as_ref(), USER_STACK_GUARD, true)?;
             Some(Image {
+                file,
                 source: ImageSource::Inode(interp_inode),
                 plan,
                 shared: false,
@@ -303,6 +309,10 @@ pub fn prepare_as(
         space.bind_image(
             0,
             Arc::try_new(Image {
+                file: ImageFile {
+                    inode: program.file.0.clone(),
+                    path: Some(program.path.clone()),
+                },
                 source,
                 plan,
                 shared: false,
@@ -410,6 +420,12 @@ pub fn install_current(image: PreparedImage) -> (u64, u64) {
     if enabled {
         crate::arch::x86_64::cpu::sti();
     }
+    if let Some(process) = process
+        && let Some(process) = crate::scheduler::PROCESSES.lock().process_mut(process)
+    {
+        // Nothing of the old program is left to protect.
+        process.private = process.credentials.uid != process.credentials.real_uid;
+    }
     if let Some(previous) = previous {
         // No longer active, and owned by nothing else.
         if let Err(error) = crate::mm::address_space::release(previous) {
@@ -420,12 +436,6 @@ pub fn install_current(image: PreparedImage) -> (u64, u64) {
     crate::scheduler::with_scheduler(|scheduler| {
         if let Some(task) = scheduler.task_mut(task) {
             task.fs_base = 0;
-    if let Some(process) = process
-        && let Some(process) = crate::scheduler::PROCESSES.lock().process_mut(process)
-    {
-        // Nothing of the old program is left to protect.
-        process.private = process.credentials.uid != process.credentials.real_uid;
-    }
         }
     });
     crate::arch::x86_64::cpu::set_fs_base(0);

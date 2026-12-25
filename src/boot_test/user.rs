@@ -865,6 +865,10 @@ fn lazy_image_pin_test(id: crate::task::AddressSpaceId) -> Result<bool, crate::f
     let offset = segment.vaddr - page;
     let original = source.bytes()[segment.file_offset as usize];
     let image = Image {
+        file: crate::mm::image::ImageFile {
+            inode: inode.clone(),
+            path: None,
+        },
         source: crate::mm::image::ImageSource::RamSnapshot(source),
         plan,
         shared: false,

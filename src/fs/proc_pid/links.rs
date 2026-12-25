@@ -2,13 +2,17 @@
 //! the object itself, so a deleted file that is still open can be opened.
 //! Only the same user and root may do so, see [`accessible`].
 
-use super::files::Target;
+use super::files::{Target, copy_from};
+use super::format::{self, Mapping};
 use crate::fs::credentials::{Credentials, Permissions};
 use crate::fs::file::{Fd, FileTable, OpenFile, OpenFlags};
 use crate::fs::inode::{DirEntry, Inode, InodeKind, NamedInode, Stat};
 use crate::fs::kernel::VFS;
 use crate::fs::{Errno, FsResult};
+use crate::mm::vma::RegionKind;
 use crate::process::ProcessControlBlock;
+use crate::sync::SleepMutex;
+use crate::task::AddressSpaceId;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -211,6 +215,112 @@ impl Inode for Descriptors {
                 (u64::from(fd) + 1, entry)
             })
             .collect())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `/proc/<pid>/maps`.
+pub(super) struct Maps {
+    pub fs_id: u64,
+    pub target: Target,
+    pub ino: u64,
+    /// Of an open file: the address space it was opened for, which access was
+    /// checked for. After `execve` there is nothing more to read.
+    pub opened: Option<(Option<AddressSpaceId>, SleepMutex<Vec<u8>>)>,
+}
+
+impl Maps {
+    fn generate(&self, space: Option<AddressSpaceId>) -> FsResult<Vec<u8>> {
+        self.target.with(|_| ())?;
+        let Some(space) = space else {
+            return Ok(Vec::new());
+        };
+        // Names are only cloned references here, with interrupts off.
+        let regions = crate::mm::address_space::with_owned_mut(space, |owned| {
+            owned
+                .map
+                .regions()
+                .iter()
+                .map(|region| {
+                    let image = match region.kind {
+                        RegionKind::Image(index) => owned.space.image(index),
+                        _ => None,
+                    };
+                    (*region, image)
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut contents = Vec::new();
+        for (region, image) in regions.unwrap_or_default() {
+            let mut mapping = Mapping {
+                start: region.start,
+                end: region.end,
+                read: region.protection.read,
+                write: region.protection.write,
+                execute: region.protection.execute,
+                shared: matches!(region.kind, RegionKind::Device { .. }),
+                ..Mapping::default()
+            };
+            match region.kind {
+                RegionKind::Heap => mapping.name = "[heap]".into(),
+                RegionKind::Stack => mapping.name = "[stack]".into(),
+                RegionKind::Vvar => mapping.name = "[vvar]".into(),
+                RegionKind::Vdso => mapping.name = "[vdso]".into(),
+                RegionKind::Image(_) | RegionKind::Anonymous | RegionKind::Device { .. } => {}
+            }
+            if let Some(image) = image
+                && let Some(offset) = image.file_offset(region.start)
+            {
+                mapping.shared = image.shared;
+                mapping.offset = offset;
+                let stat = image.file.inode.stat();
+                (mapping.device, mapping.ino) = (stat.fs_id, stat.ino);
+                mapping.name = text(&image.file.inode, image.file.path.as_deref());
+            }
+            contents.extend(format::mapping(&mapping));
+        }
+        Ok(contents)
+    }
+}
+
+impl Inode for Maps {
+    fn stat(&self) -> Stat {
+        self.target
+            .stat(self.fs_id, self.ino, InodeKind::File, 0o444)
+    }
+
+    fn open(&self, _: OpenFlags, reader: &Credentials) -> FsResult<Option<Arc<dyn Inode>>> {
+        let space = self.target.inspect(reader, |process| {
+            process
+                .address_space
+                .filter(|_| process.exit_status.is_none())
+        })?;
+        Ok(Some(Arc::new(Self {
+            fs_id: self.fs_id,
+            target: self.target,
+            ino: self.ino,
+            opened: Some((space, SleepMutex::new(Vec::new()))),
+        })))
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
+        let (space, contents) = self.opened.as_ref().ok_or(Errno::EACCES)?;
+        let mut contents = contents.lock();
+        if offset == 0 {
+            *contents = self.generate(*space)?;
+        }
+        Ok(copy_from(&contents, offset, buffer))
+    }
+
+    fn write_at(&self, _: u64, _: &[u8]) -> FsResult<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn truncate(&self, _: u64) -> FsResult<()> {
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn Any {
