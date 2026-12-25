@@ -312,7 +312,7 @@ pub fn sendmsg<M: UserMemory>(
             return Err(Errno::EINVAL);
         }
         for fd in control[16..size].as_chunks::<4>().0 {
-            let right = ctx.files.get(u32::from_le_bytes(*fd))?;
+            let right = ctx.files.get_any(u32::from_le_bytes(*fd))?;
             // Exclude socket cycles and borrowed device session capabilities.
             if !matches!(
                 right.inode.kind(),

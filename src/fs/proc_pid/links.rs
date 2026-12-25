@@ -46,7 +46,7 @@ impl Target {
 
     fn open_file(self, reader: &Credentials, fd: Fd) -> FsResult<Arc<OpenFile>> {
         self.inspect(reader, |process| process.files.clone())?
-            .get(fd)
+            .get_any(fd)
             .map_err(|_| Errno::ENOENT)
     }
 
@@ -119,7 +119,7 @@ impl Inode for ProcessLink {
                 let flags = self
                     .target
                     .descriptors()
-                    .and_then(|files| files.get(fd))
+                    .and_then(|files| files.get_any(fd))
                     .map(|file| file.flags);
                 let access = |flag, mode| match flags {
                     Ok(flags) if flags.contains(flag) => mode,
@@ -189,7 +189,7 @@ impl Inode for Descriptors {
             .ok_or(Errno::ENOENT)?;
         self.target
             .descriptors()?
-            .get(fd)
+            .get_any(fd)
             .map_err(|_| Errno::ENOENT)?;
         Ok(Arc::new(ProcessLink {
             fs_id: self.fs_id,

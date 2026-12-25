@@ -36,6 +36,8 @@ impl OpenFlags {
     pub const CLOEXEC: Self = Self(1 << 8);
     /// Do not follow a trailing symbolic link (`O_NOFOLLOW`).
     pub const NOFOLLOW: Self = Self(1 << 9);
+    /// Only name what is at the path, without access to it (`O_PATH`).
+    pub const PATH: Self = Self(1 << 10);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -370,7 +372,17 @@ impl FileTable {
         Ok(index as Fd)
     }
 
+    /// The open file, to use its contents: not one opened with `PATH`.
     pub fn get(&self, fd: Fd) -> FsResult<Arc<OpenFile>> {
+        self.get_any(fd)
+            .and_then(|file| match file.flags.contains(OpenFlags::PATH) {
+                true => Err(Errno::EBADF),
+                false => Ok(file),
+            })
+    }
+
+    /// For what is also possible with a file opened with `PATH`.
+    pub fn get_any(&self, fd: Fd) -> FsResult<Arc<OpenFile>> {
         self.slots
             .lock()
             .get(fd as usize)
@@ -472,7 +484,7 @@ impl FileTable {
     }
 
     pub(crate) fn dup_from(&self, fd: Fd, minimum: usize) -> FsResult<Fd> {
-        let file = self.get(fd)?;
+        let file = self.get_any(fd)?;
         self.insert_descriptor_from(
             Descriptor {
                 file,
@@ -483,7 +495,7 @@ impl FileTable {
     }
 
     pub(crate) fn dup_from_cloexec(&self, fd: Fd, minimum: usize) -> FsResult<Fd> {
-        let file = self.get(fd)?;
+        let file = self.get_any(fd)?;
         self.insert_descriptor_from(
             Descriptor {
                 file,
@@ -496,7 +508,7 @@ impl FileTable {
     /// `dup2`: make `new` refer to the same open file as `old`, closing
     /// whatever `new` referred to. `dup2(fd, fd)` only checks `fd`.
     pub fn dup2(&self, old: Fd, new: Fd) -> FsResult<Fd> {
-        let file = self.get(old)?;
+        let file = self.get_any(old)?;
         if old == new {
             return Ok(new);
         }

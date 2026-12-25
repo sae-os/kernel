@@ -17,11 +17,18 @@ pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 pub const O_DIRECTORY: u64 = 0o200000;
 pub const O_NOFOLLOW: u64 = 0o400000;
+pub const O_PATH: u64 = 0o10000000;
 
 /// Translate Linux `open` flags. Flags such as `O_NOCTTY` and `O_LARGEFILE`
 /// are accepted for callers that pass them.
-pub fn open_flags(flags: u64) -> Result<OpenFlags, Errno> {
+pub fn open_flags(mut flags: u64) -> Result<OpenFlags, Errno> {
+    let path = flags & O_PATH != 0;
+    if path {
+        // Everything else is ignored.
+        flags &= O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    }
     let mut result = match flags & O_ACCMODE {
+        _ if path => OpenFlags::PATH,
         O_RDONLY => OpenFlags::READ,
         O_WRONLY => OpenFlags::WRITE,
         O_RDWR => OpenFlags::READ_WRITE,

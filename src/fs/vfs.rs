@@ -661,6 +661,9 @@ impl Vfs {
         mode: u16,
         credentials: &Credentials,
     ) -> FsResult<Fd> {
+        if flags.contains(OpenFlags::PATH) {
+            return self.open_path(files, path, flags, credentials);
+        }
         if !flags.contains(OpenFlags::READ) && !flags.contains(OpenFlags::WRITE) {
             return Err(Errno::EINVAL);
         }
@@ -745,6 +748,27 @@ impl Vfs {
             flags,
             (!normalized.is_empty()).then_some(normalized),
         ))
+    }
+
+    /// `O_PATH`: needs no permissions for the object itself, and does not
+    /// open it, so devices do not notice.
+    fn open_path(
+        &self,
+        files: &FileTable,
+        path: &str,
+        flags: OpenFlags,
+        credentials: &Credentials,
+    ) -> FsResult<Fd> {
+        let (inode, normalized) = if flags.contains(OpenFlags::NOFOLLOW) {
+            self.walk_nofollow(path, credentials)?
+        } else {
+            self.walk(path, credentials)?
+        };
+        if flags.contains(OpenFlags::DIRECTORY) && inode.kind() != InodeKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        let path = (!normalized.is_empty()).then_some(normalized);
+        files.insert(OpenFile::from_open(inode, None, flags, path))
     }
 
     pub fn close(&self, files: &FileTable, fd: Fd) -> FsResult<()> {
@@ -885,7 +909,7 @@ impl Vfs {
     }
 
     pub fn fstat(&self, files: &FileTable, fd: Fd) -> FsResult<Stat> {
-        Ok(files.get(fd)?.stat())
+        Ok(files.get_any(fd)?.stat())
     }
 
     pub fn ftruncate(&self, files: &FileTable, fd: Fd, size: u64) -> FsResult<()> {

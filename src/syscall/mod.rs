@@ -657,7 +657,7 @@ fn path_at<M: UserMemory>(
     if dirfd == AT_FDCWD {
         return Ok(crate::fs::path::resolve(&context.process.cwd(), &raw));
     }
-    let dir_file = context.files.get(fd(dirfd_raw)?)?;
+    let dir_file = context.files.get_any(fd(dirfd_raw)?)?;
     if dir_file.inode.kind() != crate::fs::InodeKind::Directory {
         return Err(Errno::ENOTDIR);
     }
@@ -1584,7 +1584,7 @@ fn chdir<M: UserMemory>(context: &Context<M>, path_address: u64) -> Result<u64, 
 }
 
 fn fchdir<M: UserMemory>(context: &Context<M>, dirfd_raw: u64) -> Result<u64, Errno> {
-    let dir_file = context.files.get(fd(dirfd_raw)?)?;
+    let dir_file = context.files.get_any(fd(dirfd_raw)?)?;
     if dir_file.inode.kind() != crate::fs::InodeKind::Directory {
         return Err(Errno::ENOTDIR);
     }

@@ -1484,3 +1484,33 @@ fn device_nodes_have_the_numbers_of_linux() {
     assert_eq!(vfs.stat("/dev").unwrap().rdev, 0);
     assert_eq!(super::fs::inode::device_number(136, 300), 0x0010_882c);
 }
+
+#[test]
+fn a_path_descriptor_names_a_file_without_access_to_it() {
+    let (vfs, files) = setup();
+    write_file(&vfs, &files, "/secret", b"text");
+    vfs.chmod("/secret", 0o000, &Credentials::ROOT).unwrap();
+    vfs.symlink_as("/secret", "/link", &Credentials::ROOT)
+        .unwrap();
+    let user = Credentials::new(1000, 1000, Vec::new());
+    let open = |path, flags| vfs.open_as(&files, path, OpenFlags::PATH | flags, 0, &user);
+
+    let fd = open("/secret", OpenFlags::NONE).unwrap();
+    assert_eq!(vfs.fstat(&files, fd).unwrap().size, 4);
+    assert_eq!(vfs.read(&files, fd, &mut [0; 4]), Err(Errno::EBADF));
+    assert_eq!(vfs.write(&files, fd, b"x"), Err(Errno::EBADF));
+    assert_eq!(files.get(fd).err(), Some(Errno::EBADF));
+    let copy = files.dup(fd).unwrap();
+    assert_eq!(files.get(copy).err(), Some(Errno::EBADF));
+
+    assert_eq!(open("/secret", OpenFlags::DIRECTORY), Err(Errno::ENOTDIR));
+    assert!(open("/", OpenFlags::DIRECTORY).is_ok());
+    assert_eq!(open("/missing", OpenFlags::NONE), Err(Errno::ENOENT));
+    // The link itself, or what it leads to.
+    let kind = |flags| {
+        let fd = open("/link", flags).unwrap();
+        vfs.fstat(&files, fd).unwrap().kind
+    };
+    assert_eq!(kind(OpenFlags::NOFOLLOW), InodeKind::Symlink);
+    assert_eq!(kind(OpenFlags::NONE), InodeKind::File);
+}
