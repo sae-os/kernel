@@ -165,6 +165,16 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::EINVAL)
     }
 
+    /// How `/proc/<pid>/fd` names an open file that has no path.
+    fn label(&self) -> String {
+        let ino = self.stat().ino;
+        match self.kind() {
+            InodeKind::Pipe => alloc::format!("pipe:[{ino}]"),
+            InodeKind::Socket => alloc::format!("socket:[{ino}]"),
+            _ => String::from("anon_inode:[device]"),
+        }
+    }
+
     /// Create a hard link named `name` in this directory pointing to `target`
     /// (which the VFS guarantees is on the same filesystem).
     fn link(&self, _name: &str, _target: &Arc<dyn Inode>) -> FsResult<()> {
@@ -356,6 +366,13 @@ pub fn check_name(name: &str) -> FsResult<()> {
     } else {
         Ok(())
     }
+}
+
+static NEXT_ANONYMOUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// A fresh inode number for a pipe or socket, which have the `fs_id` 0.
+pub fn anonymous_ino() -> u64 {
+    NEXT_ANONYMOUS.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 static NEXT_FS_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);

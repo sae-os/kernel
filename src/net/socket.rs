@@ -26,6 +26,7 @@ struct Received {
 }
 
 pub struct Socket {
+    ino: u64,
     pub kind: Kind,
     received: Mutex<VecDeque<Received>>,
 }
@@ -56,7 +57,7 @@ impl Socket {
 impl Inode for Socket {
     fn stat(&self) -> Stat {
         Stat {
-            ino: 0,
+            ino: self.ino,
             fs_id: 0,
             kind: InodeKind::Socket,
             size: 0,
@@ -123,6 +124,7 @@ impl Sockets {
             return Err(Errno::ENOBUFS);
         }
         let socket = Arc::new(Socket {
+            ino: crate::fs::inode::anonymous_ino(),
             kind,
             received: Mutex::new(VecDeque::new()),
         });

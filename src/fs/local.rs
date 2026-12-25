@@ -113,6 +113,7 @@ enum State {
 }
 
 pub(crate) struct Socket {
+    ino: u64,
     state: IrqSpinMutex<State>,
 }
 
@@ -132,6 +133,7 @@ pub(crate) fn wait<T>(
 impl Socket {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            ino: super::inode::anonymous_ino(),
             state: IrqSpinMutex::new(State::Fresh),
         })
     }
@@ -140,6 +142,7 @@ impl Socket {
         let a_to_b = Arc::new(IrqSpinMutex::new(Queue::new()));
         let b_to_a = Arc::new(IrqSpinMutex::new(Queue::new()));
         let first = Arc::new(Self {
+            ino: super::inode::anonymous_ino(),
             state: IrqSpinMutex::new(State::Connected(Arc::new(Connection {
                 incoming: b_to_a.clone(),
                 outgoing: a_to_b.clone(),
@@ -147,6 +150,7 @@ impl Socket {
             }))),
         });
         let second = Arc::new(Self {
+            ino: super::inode::anonymous_ino(),
             state: IrqSpinMutex::new(State::Connected(Arc::new(Connection {
                 incoming: a_to_b,
                 outgoing: b_to_a,
@@ -208,6 +212,7 @@ impl Socket {
         let incoming = Arc::new(IrqSpinMutex::new(Queue::new()));
         let outgoing = Arc::new(IrqSpinMutex::new(Queue::new()));
         let peer = Arc::new(Self {
+            ino: super::inode::anonymous_ino(),
             state: IrqSpinMutex::new(State::Connected(Arc::new(Connection {
                 incoming: outgoing.clone(),
                 outgoing: incoming.clone(),
@@ -362,7 +367,7 @@ impl Drop for Socket {
 impl Inode for Socket {
     fn stat(&self) -> Stat {
         Stat {
-            ino: 0,
+            ino: self.ino,
             fs_id: 0,
             kind: InodeKind::Socket,
             size: 0,

@@ -438,6 +438,8 @@ struct ShmInner {
 }
 
 struct SharedMemory {
+    /// Only for `/proc`.
+    name: String,
     inner: Mutex<ShmInner>,
     permissions: Permissions,
 }
@@ -488,6 +490,10 @@ impl SharedMemory {
 }
 
 impl Inode for SharedMemory {
+    fn label(&self) -> String {
+        alloc::format!("/memfd:{} (deleted)", self.name)
+    }
+
     fn stat(&self) -> Stat {
         let length = self.inner.lock().length;
         Stat {
@@ -580,6 +586,7 @@ pub fn shm_create<M: UserMemory>(ctx: &Context<M>, length: u64, options: u64) ->
     let backing = Backing::allocate(length)?;
     let credentials = ctx.process.credentials();
     let memory = Arc::new(SharedMemory {
+        name: String::from("shm"),
         inner: Mutex::new(ShmInner {
             backing: Some(backing),
             length,
@@ -591,22 +598,27 @@ pub fn shm_create<M: UserMemory>(ctx: &Context<M>, length: u64, options: u64) ->
         .map(u64::from)
 }
 
+/// As in Linux: `NAME_MAX` without "memfd:".
+const MFD_NAME_MAX: usize = 249;
+
 pub fn memfd_create<M: UserMemory>(ctx: &Context<M>, name_ptr: u64, mfd_flags: u64) -> FsResult<u64> {
     if mfd_flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 {
         return Err(Errno::EINVAL);
     }
-    // Validate the name pointer is readable (up to 249 bytes like Linux).
-    if name_ptr == 0 {
-        return Err(Errno::EFAULT);
-    }
-    let mut byte = [0u8; 1];
-    ctx.memory.read(name_ptr, &mut byte)?;
+    let name = ctx
+        .memory
+        .read_cstr(name_ptr, MFD_NAME_MAX)
+        .map_err(|error| match error {
+            Errno::ENAMETOOLONG => Errno::EINVAL,
+            error => error,
+        })?;
     let mut open = OpenFlags::READ_WRITE;
     if mfd_flags & MFD_CLOEXEC != 0 {
         open = open | OpenFlags::CLOEXEC;
     }
     let credentials = ctx.process.credentials();
     let memory = Arc::new(SharedMemory {
+        name,
         inner: Mutex::new(ShmInner {
             backing: None,
             length: 0,

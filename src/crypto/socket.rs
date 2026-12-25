@@ -102,6 +102,7 @@ enum State {
     },
 }
 pub struct Socket {
+    ino: u64,
     pub service: Arc<Service>,
     state: Mutex<State>,
     _charge: Charge,
@@ -112,6 +113,7 @@ impl Socket {
         let charge = service.charge(8192, true)?;
         service.allocation()?;
         Arc::try_new(Self {
+            ino: crate::fs::inode::anonymous_ino(),
             service,
             state: Mutex::new(State::Parent {
                 algorithm: None,
@@ -205,6 +207,7 @@ impl Socket {
         let charge = self.service.charge(8192, true)?;
         self.service.allocation()?;
         let child = Arc::try_new(Self {
+            ino: crate::fs::inode::anonymous_ino(),
             service: self.service.clone(),
             state: Mutex::new(operation),
             _charge: charge,
@@ -382,7 +385,7 @@ impl Socket {
 impl Inode for Socket {
     fn stat(&self) -> Stat {
         Stat {
-            ino: 0,
+            ino: self.ino,
             fs_id: 0,
             kind: InodeKind::Socket,
             size: 0,

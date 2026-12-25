@@ -681,7 +681,7 @@ impl Vfs {
             }
             InodeKind::CharDevice | InodeKind::BlockDevice => {}
             InodeKind::Symlink => return Err(Errno::ELOOP),
-            InodeKind::Socket | InodeKind::Pipe => return Err(Errno::EOPNOTSUPP),
+            InodeKind::Socket | InodeKind::Pipe => return Err(Errno::ENXIO),
         }
         let session = inode.open(flags, credentials)?;
         files.insert(OpenFile::from_open(inode, session, flags, Some(normalized)))
