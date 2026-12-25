@@ -22,6 +22,7 @@ use crate::klog_ring::{FACILITY_KERNEL, Meta, Ring, parse_priority};
 use crate::scheduler::KLOG_WAIT;
 use crate::sync::IrqSpinMutex;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -76,6 +77,23 @@ pub fn console_level() -> u8 {
 
 pub fn set_console_level(level: u8) {
     CONSOLE_LEVEL.store(level, Ordering::Relaxed);
+    SILENCED_LEVEL.store(0, Ordering::Relaxed);
+}
+
+/// The console level before [`silence_console`]; 0 if it is not silenced.
+static SILENCED_LEVEL: AtomicU8 = AtomicU8::new(0);
+
+/// Show only emergencies, until [`restore_console`] or a new level.
+pub fn silence_console() {
+    let level = CONSOLE_LEVEL.swap(MINIMUM_CONSOLE_LEVEL, Ordering::Relaxed);
+    let _ = SILENCED_LEVEL.compare_exchange(0, level, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+pub fn restore_console() {
+    let level = SILENCED_LEVEL.swap(0, Ordering::Relaxed);
+    if level != 0 {
+        CONSOLE_LEVEL.store(level, Ordering::Relaxed);
+    }
 }
 
 pub fn restricted() -> bool {
@@ -465,6 +483,45 @@ pub fn consume(out: &mut [u8]) -> usize {
 pub fn has_unread() -> bool {
     let next = QUEUE.lock().next.seq;
     next < end().seq
+}
+
+/// Hide everything logged so far from [`newest`] and `SEEK_DATA`.
+pub fn clear() {
+    LOG.lock().clear();
+}
+
+/// The text form of the newest whole messages since the last [`clear`] that
+/// fit in `max` bytes together. With `clear`, clears up to the last of them.
+pub fn newest(max: usize, clear: bool) -> Vec<u8> {
+    let (start, end) = {
+        let mut log = LOG.lock();
+        let range = (log.since_clear(), log.end());
+        if clear {
+            log.clear();
+        }
+        range
+    };
+    let mut total = 0;
+    let mut cursor = start;
+    while cursor.seq < end.seq
+        && let Some(length) = next_text(&mut cursor, &mut [], 0)
+    {
+        total += length;
+    }
+    let mut out = alloc::vec![0; total.min(max)];
+    let mut written = 0;
+    let mut cursor = start;
+    while cursor.seq < end.seq
+        && let Some(length) = next_text(&mut cursor, &mut out[written..], 0)
+    {
+        // Skip from the start until the rest fits.
+        if total <= max && written + length <= out.len() {
+            written += length;
+        }
+        total = total.saturating_sub(length);
+    }
+    out.truncate(written);
+    out
 }
 
 /// Bytes [`consume`] would return in total.

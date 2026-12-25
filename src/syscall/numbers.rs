@@ -70,6 +70,7 @@ pub const FCHOWN: u64 = 93;
 pub const LCHOWN: u64 = 94;
 pub const UMASK: u64 = 95;
 pub const GETUID: u64 = 102;
+pub const SYSLOG: u64 = 103;
 pub const GETGID: u64 = 104;
 pub const SETUID: u64 = 105;
 pub const SETGID: u64 = 106;

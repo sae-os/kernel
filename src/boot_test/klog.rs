@@ -113,7 +113,19 @@ fn proc_kmsg() -> Check {
     let taken = line.starts_with("<11>[") && line.ends_with("] boot-test: consumed once\n");
     let empty = read_line(fd) == Err(Errno::EAGAIN);
     fs::close(fd)?;
-    Ok(started && taken && empty)
+
+    kinfo!("boot-test: newest one");
+    kinfo!("boot-test: newest two");
+    let size = klog::newest(usize::MAX, false).len();
+    // One byte short: whole messages are dropped from the start.
+    let shorter = klog::newest(size - 1, false);
+    let newest = shorter.len() < size
+        && shorter.starts_with(b"<6>[")
+        && shorter.ends_with(b"newest two\n")
+        && klog::unread_bytes() > 0
+        && klog::newest(usize::MAX, true).len() >= size
+        && klog::newest(usize::MAX, false).len() < size;
+    Ok(started && taken && empty && newest)
 }
 
 const WRITERS: u64 = 4;

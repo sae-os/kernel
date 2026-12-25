@@ -13,6 +13,7 @@ use crate::syscall::memory::{
 };
 use crate::syscall::numbers::*;
 use crate::syscall::{Context, Outcome, ProcessOps, dispatch};
+use crate::syscall::{LogReply, LogRequest};
 use crate::task::{ProcessId, TaskId};
 use crate::vma::{MemoryMap, Protection};
 use std::cell::{Cell, RefCell};
@@ -39,6 +40,8 @@ pub(crate) struct FakeProcess {
     pub(crate) epoch: Cell<Option<u64>>,
     /// The deadline of every sleep.
     pub(crate) sleeps: RefCell<Vec<u64>>,
+    log_restricted: Cell<bool>,
+    log_requests: RefCell<Vec<LogRequest>>,
 }
 
 impl ProcessOps for FakeProcess {
@@ -122,6 +125,20 @@ impl ProcessOps for FakeProcess {
             .unwrap()
             .signals
             .set_blocked(mask);
+    }
+
+    fn log_restricted(&self) -> bool {
+        self.log_restricted.get()
+    }
+
+    fn kernel_log(&self, request: LogRequest) -> Result<LogReply, Errno> {
+        self.log_requests.borrow_mut().push(request);
+        Ok(match request {
+            LogRequest::Consume { .. } | LogRequest::Newest { .. } => {
+                LogReply::Bytes(b"<6>text\n".to_vec())
+            }
+            _ => LogReply::Number(77),
+        })
     }
 
     fn credentials(&self) -> Credentials {
@@ -269,6 +286,8 @@ impl World {
                 clock: Cell::new(0),
                 epoch: Cell::new(None),
                 sleeps: RefCell::new(Vec::new()),
+                log_restricted: Cell::new(false),
+                log_requests: RefCell::new(Vec::new()),
             },
         }
     }
@@ -1453,4 +1472,63 @@ fn ioctl_record_rejects_unmapped_output_tail_before_mutating() {
         0
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn syslog_decodes_actions_and_checks_permission() {
+    const EINVAL: Errno = Errno::EINVAL;
+    let world = World::new();
+    let buffer = BASE + 128;
+    let requests = || world.process.log_requests.borrow().last().copied();
+    let syslog = |action: u64, address: u64, length: i64| {
+        world.call(SYSLOG, &[action, address, length as u64])
+    };
+
+    assert_eq!((syslog(0, 0, 0), syslog(1, 0, 0)), (0, 0));
+    assert_eq!(requests(), None);
+    assert_eq!(syslog(2, buffer, 100), 8);
+    assert_eq!(requests(), Some(LogRequest::Consume { max: 100 }));
+    let mut read = [0; 8];
+    crate::uaccess::UserMemory::read(&world.memory, buffer, &mut read).unwrap();
+    assert_eq!(&read, b"<6>text\n");
+    for (action, clear) in [(3, false), (4, true)] {
+        assert_eq!(syslog(action, buffer, 9), 8);
+        assert_eq!(requests(), Some(LogRequest::Newest { max: 9, clear }));
+        assert_eq!(syslog(action, buffer, 0), 0);
+        assert_eq!(syslog(action, buffer, -1), errno(EINVAL));
+        assert_eq!(syslog(action, 0, 10), errno(EINVAL));
+        assert_eq!(syslog(action, 8, 10), errno(Errno::EFAULT));
+    }
+    for (action, length, request) in [
+        (5, 0, LogRequest::Clear),
+        (6, 0, LogRequest::ConsoleOff),
+        (7, 0, LogRequest::ConsoleOn),
+        (8, 1, LogRequest::ConsoleLevel(1)),
+        (8, 8, LogRequest::ConsoleLevel(8)),
+        (9, 0, LogRequest::Unread),
+        (10, 0, LogRequest::Capacity),
+    ] {
+        assert_eq!(syslog(action, 0, length), 77);
+        assert_eq!(requests(), Some(request));
+    }
+    for (action, length) in [(8, 0), (8, 9), (11, 0), (u64::MAX, 0)] {
+        assert_eq!(syslog(action, 0, length), errno(EINVAL));
+    }
+
+    // Others may only read everything and ask for the size, if not restricted.
+    *world.process.credentials.borrow_mut() = Credentials::new(1000, 1000, Vec::new());
+    for action in 0..12 {
+        let expected = match action {
+            3 => 8,
+            10 => 77,
+            _ => errno(Errno::EPERM),
+        };
+        assert_eq!(syslog(action, buffer, 8), expected, "action {action}");
+    }
+    world.process.log_restricted.set(true);
+    for action in 0..12 {
+        assert_eq!(syslog(action, buffer, 8), errno(Errno::EPERM));
+    }
+    *world.process.credentials.borrow_mut() = Credentials::ROOT;
+    assert_eq!(syslog(3, buffer, 8), 8);
 }
