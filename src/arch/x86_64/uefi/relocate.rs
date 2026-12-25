@@ -42,8 +42,8 @@ pub unsafe fn enter_higher_half(handoff: Handoff) -> ! {
     let image_base = handoff.boot_info.kernel_physical_start;
     let delta = layout::KERNEL_IMAGE_BASE.wrapping_sub(image_base);
     let relocations = unsafe { apply_pe_relocations(image_base, delta) };
-    crate::serial_println!(
-        "[UEFI] Rebased image {:#x} -> {:#x} ({} relocations).",
+    crate::kinfo!(
+        "uefi: rebased image {:#x} -> {:#x} ({} relocations)",
         image_base,
         layout::KERNEL_IMAGE_BASE,
         relocations

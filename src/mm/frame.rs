@@ -390,8 +390,8 @@ pub fn init(map: PhysicalMemoryMap) -> Result<(), FrameError> {
         .max()
         .ok_or(FrameError::InvalidRange)?;
     if highest > MAX_TRACKED_PHYS {
-        crate::serial_println!(
-            "Memory: tracking first {} GiB of {} GiB; memory above that is ignored.",
+        crate::kwarn!(
+            "Memory: tracking first {} GiB of {} GiB; memory above that is ignored",
             MAX_TRACKED_PHYS >> 30,
             highest.div_ceil(1 << 30)
         );
@@ -414,7 +414,7 @@ pub fn init(map: PhysicalMemoryMap) -> Result<(), FrameError> {
     let metadata_virtual = core::ptr::addr_of!(BOOT_METADATA_ARENA) as u64;
     let metadata_start = crate::mm::layout::image_virt_to_phys(metadata_virtual);
     if !metadata_start.is_multiple_of(PAGE_SIZE) || metadata_bytes > BOOT_METADATA_ARENA_SIZE {
-        crate::serial_println!(
+        crate::kerror!(
             "Memory: metadata range invalid start={:#x} bytes={} arena={}",
             metadata_start,
             metadata_bytes,
@@ -479,7 +479,7 @@ pub fn hold_range(start: u64, end: u64) -> Option<HoldId> {
         if allocator.reserve(run_first, run_last).is_ok()
             && !allocator.holds.add(id, run_start, frame)
         {
-            crate::serial_println!(
+            crate::kwarn!(
                 "Memory: hold table full; {:#x}..{:#x} stays reserved",
                 run_first,
                 run_last
@@ -732,13 +732,13 @@ pub fn reserve_range(start: PhysAddr, end: PhysAddr) {
         let first = (start.0 / PAGE_SIZE) as usize;
         let last = (end.0 / PAGE_SIZE) as usize;
         if !allocator.holds.punch(first, last) {
-            crate::serial_println!("Memory: hold table full; part of a hold stays reserved");
+            crate::kwarn!("Memory: hold table full; part of a hold stays reserved");
         }
     }
     drop(allocator);
     if let Err(error) = result {
-        crate::serial_println!(
-            "Memory: reservation failure for {:#x}..{:#x}: {:?}.",
+        crate::kwarn!(
+            "Memory: reservation failure for {:#x}..{:#x}: {:?}",
             start.0,
             end.0,
             error
@@ -820,8 +820,8 @@ fn init_refcounts(allocator: &mut Allocator) {
     let pages = bytes.div_ceil(PAGE_SIZE);
     let order = pages.next_power_of_two().trailing_zeros() as usize;
     let Ok(block) = allocator.allocate(AllocationOrder(order), 0, u64::MAX) else {
-        crate::serial_println!(
-            "Memory: no {} KiB block for frame reference counts.",
+        crate::kerror!(
+            "Memory: no {} KiB block for frame reference counts",
             bytes >> 10
         );
         return;

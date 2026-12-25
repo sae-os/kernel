@@ -297,8 +297,8 @@ pub fn start_first_task() -> ! {
         next_context.2.base,
         next_context.2.top
     ));
-    crate::serial_println!(
-        "Scheduler: starting {} through voluntary bootstrap.",
+    crate::kinfo!(
+        "scheduler: starting {} through voluntary bootstrap",
         next_context.1
     );
     // Release Application Processors into the scheduler now that CPU 0 has

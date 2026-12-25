@@ -8,7 +8,6 @@ use crate::arch::x86_64::vectors;
 #[cfg(all(feature = "keyboard", not(feature = "gpm")))]
 use crate::drivers::keyboard;
 use crate::mm::kvm;
-use crate::serial_println;
 
 unsafe extern "sysv64" {
     fn saeos_exc_stub_0();
@@ -368,8 +367,8 @@ extern "sysv64" fn saeos_exception_dispatch_rust(
             report_exception(3, "BREAKPOINT IN INT3 PADDING (wild jump?)", None, frame);
         }
         BREAKPOINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        serial_println!(
-            "[BREAKPOINT] RIP={:#x} RSP={:#x}; resuming",
+        crate::kinfo!(
+            "breakpoint: RIP={:#x} RSP={:#x}; resuming",
             frame.instruction_pointer - 1,
             frame.stack_pointer
         );

@@ -717,8 +717,8 @@ pub fn init() {
         PAGE_HEAP_READY.store(false, Ordering::Release);
     }
     if !initialized || !validate() {
-        crate::serial_println!(
-            "Memory: fatal heap initialization failure: {}.",
+        crate::kerror!(
+            "Memory: fatal heap initialization failure: {}",
             validate_reason()
         );
     }

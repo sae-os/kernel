@@ -157,8 +157,8 @@ impl InterruptController {
                                         false,
                                     );
                                 } else {
-                                    crate::serial_println!(
-                                        "[APIC] COM1 IRQ on another IOAPIC; serial input disabled"
+                                    crate::kwarn!(
+                                        "apic: COM1 IRQ on another IOAPIC; serial input disabled"
                                     );
                                 }
                             }

@@ -46,7 +46,6 @@ use arch::x86_64::interrupt_controller::ControllerKind;
 use boot::boot_info::KernelSection;
 use boot::boot_info::{BootInfo, BootMode, DisplayMode, KernelSections};
 use core::panic::PanicInfo;
-use drivers::vga::Color;
 
 /// Must match `KERNEL_OFFSET` in `linker.ld` and `boot.asm`.
 const KERNEL_OFFSET: u64 = mm::layout::KERNEL_IMAGE_BASE;
@@ -219,12 +218,12 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
         Some(address) => match unsafe { acpi::parse_rsdp(address) } {
             Ok(topology) => Some(topology),
             Err(error) => {
-                serial_println!("[ACPI] MADT discovery failed: {:?}", error);
+                crate::kerror!("acpi: MADT discovery failed: {:?}", error);
                 None
             }
         },
         None => {
-            serial_println!("[ACPI] RSDP not found; using legacy PIC fallback.");
+            crate::kwarn!("acpi: RSDP not found; using legacy PIC fallback");
             None
         }
     });
@@ -238,15 +237,11 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     drivers::console::clear_screen();
     klog::start_early_screen();
 
-    drivers::console::set_color(Color::LightCyan, Color::Black);
-    println!("========================================");
-    println!("       Welcome to SaeOS (x86_64)!       ");
-    println!("========================================");
+    kinfo!("Welcome to SaeOS (x86_64)");
 
-    drivers::console::set_color(Color::LightGreen, Color::Black);
-    println!("[OK] Available RAM: {} MiB.", boot_info.total_memory_mb());
-    println!(
-        "[OK] Highest physical address: {:#x}.",
+    kinfo!("boot: {} MiB of RAM", boot_info.total_memory_mb());
+    kinfo!(
+        "boot: highest physical address {:#x}",
         boot_info.memory_map.regions[..boot_info.memory_map.count]
             .iter()
             .map(|region| region.end())
@@ -256,17 +251,14 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
 
     match boot_info.display {
         DisplayMode::VgaText { buffer_addr } => {
-            drivers::console::set_color(Color::LightCyan, Color::Black);
-            println!(
-                "[OK] Boot Mode: Legacy BIOS (VGA Text 80x25 @ {:#x}).",
-                buffer_addr
-            );
+            kinfo!("boot: legacy BIOS, VGA text 80x25 at {:#x}", buffer_addr);
         }
         DisplayMode::GopFramebuffer(info) => {
-            drivers::console::set_color(Color::LightCyan, Color::Black);
-            println!(
-                "[OK] Boot Mode: Modern 64-bit UEFI (GOP Truecolor {}x{} @ {:#x}).",
-                info.width, info.height, info.base_addr
+            kinfo!(
+                "boot: 64-bit UEFI, GOP framebuffer {}x{} at {:#x}",
+                info.width,
+                info.height,
+                info.base_addr
             );
         }
     }
@@ -292,13 +284,11 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     drivers::pci::probe_drivers();
     drivers::fb::finalize(cmdline::params().get("saeos.fb"));
     fs::mount_devices(boot_info);
-    drivers::console::set_color(Color::LightGreen, Color::Black);
-    println!("[OK] GDT & TSS with IST loaded.");
-    println!("[OK] IDT loaded (256 vectors).");
+    kinfo!("cpu: GDT and TSS with IST loaded");
+    kinfo!("cpu: IDT loaded (256 vectors)");
 
     match mode {
         ControllerKind::Apic => {
-            drivers::console::set_color(Color::LightGreen, Color::Black);
             let (lapic_base, ioapic_base) = {
                 let controller = arch::x86_64::interrupt_controller::CONTROLLER.lock();
                 (
@@ -306,68 +296,65 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
                     controller.ioapic.base_address(),
                 )
             };
-            println!(
-                "[OK] APIC active (LAPIC @ {:#x}, IOAPIC @ {:#x}).",
-                lapic_base, ioapic_base
+            kinfo!(
+                "apic: LAPIC at {:#x}, IOAPIC at {:#x}",
+                lapic_base,
+                ioapic_base
             );
-            println!("[OK] 8259 Legacy PIC masked and disabled.");
+            kinfo!("apic: legacy 8259 PIC masked and disabled");
             #[cfg(feature = "apic-timer")]
             {
                 if time::apic_timer::is_active() {
-                    println!(
-                        "[OK] Local APIC Timer active ({} ticks/ms).",
+                    kinfo!(
+                        "apic: local timer active ({} ticks/ms)",
                         time::apic_timer::ticks_per_ms()
                     );
                 }
             }
         }
         ControllerKind::LegacyPic => {
-            drivers::console::set_color(Color::Yellow, Color::Black);
-            println!("[WARN] APIC unavailable. Falling back to 8259 Legacy PIC.");
+            kwarn!("apic: unavailable; using the legacy 8259 PIC");
         }
     }
 
     #[cfg(feature = "tsc")]
     {
-        drivers::console::set_color(Color::LightGreen, Color::Black);
         let hz = time::tsc::frequency_hz();
         let mhz = hz / 1_000_000;
         let remainder_khz = (hz % 1_000_000) / 1_000;
         let inv_str = if time::tsc::is_invariant() {
-            "Invariant TSC"
+            "invariant TSC"
         } else {
-            "Non-Invariant TSC"
+            "non-invariant TSC"
         };
-        println!(
-            "[OK] {} calibrated @ {}.{:03} MHz.",
-            inv_str, mhz, remainder_khz
+        kinfo!(
+            "tsc: {} calibrated at {}.{:03} MHz",
+            inv_str,
+            mhz,
+            remainder_khz
         );
     }
 
     #[cfg(feature = "iommu")]
     if let Some(summary) = arch::x86_64::iommu::summary() {
-        drivers::console::set_color(Color::LightGreen, Color::Black);
-        println!("[OK] IOMMU active: {}.", summary);
+        kinfo!("iommu: active: {}", summary);
     }
 
     if online_cpus > 1 {
-        drivers::console::set_color(Color::LightGreen, Color::Black);
-        println!("[OK] SMP active: {} CPU(s) online.", online_cpus);
+        kinfo!("smp: {} CPUs online", online_cpus);
     }
 
     if let Some(info) = vdso::mapping() {
-        drivers::console::set_color(Color::LightGreen, Color::Black);
-        println!(
-            "[OK] vDSO active ({} page(s), mode={}).",
+        kinfo!(
+            "vdso: active ({} pages, mode={})",
             info.pages,
             vdso::mode_name()
         );
     }
 
     // 3. Memory management and heap were initialized before ACPI/hardware use.
-    drivers::console::set_color(Color::LightGreen, Color::Black);
-    println!(
-        "[OK] Kernel Heap Allocator initialized (10 MiB at {:#x}).",
+    kinfo!(
+        "Memory: Kernel Heap Allocator initialized (10 MiB at {:#x})",
         mm::heap_start()
     );
 
@@ -388,7 +375,6 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     drivers::xhci::start();
     #[cfg(feature = "net")]
     net::start();
-    println!("[OK] Scheduler initialized; starting the first task.\n");
     klog::start_screen_task();
 
     // 5. Start the scheduler. The shell is now a kernel task and the idle
