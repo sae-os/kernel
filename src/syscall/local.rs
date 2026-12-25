@@ -497,6 +497,7 @@ impl Inode for SharedMemory {
             size: length as u64,
             nlink: 0,
             mtime_ns: 0,
+            rdev: 0,
             permissions: self.permissions,
         }
     }

@@ -701,6 +701,7 @@ impl Inode for FbHandle {
             size: self.mode.size() as u64,
             nlink: 1,
             mtime_ns: 0,
+            rdev: 0,
             permissions: crate::fs::credentials::Permissions::root(0o600),
         }
     }

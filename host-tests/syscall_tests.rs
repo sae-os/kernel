@@ -696,6 +696,7 @@ impl crate::fs::Inode for FakeDevice {
             size: DEVICE_BYTES,
             nlink: 1,
             mtime_ns: 0,
+            rdev: 0,
             permissions: crate::fs::credentials::Permissions::root(0o666),
         }
     }
@@ -1443,6 +1444,7 @@ fn ioctl_record_rejects_unmapped_output_tail_before_mutating() {
             size: 0,
             nlink: 1,
             mtime_ns: 0,
+            rdev: 0,
             permissions: crate::fs::credentials::Permissions::root(0o600),
         },
         calls: Arc::clone(&calls),

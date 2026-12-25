@@ -842,6 +842,7 @@ impl Inode for Ext2Inode {
             size: meta.raw.size,
             nlink: u32::from(meta.raw.links_count),
             mtime_ns: u64::from(meta.raw.mtime).saturating_mul(1_000_000_000),
+            rdev: 0,
             permissions: Permissions {
                 uid: meta.raw.uid,
                 gid: meta.raw.gid,

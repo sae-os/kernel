@@ -368,6 +368,7 @@ impl Inode for Socket {
             size: 0,
             nlink: 0,
             mtime_ns: 0,
+            rdev: 0,
             permissions: Permissions::root(0o600),
         }
     }

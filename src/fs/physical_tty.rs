@@ -1,5 +1,6 @@
 //! Physical terminal endpoints, shared by devfs opens and the input drivers.
 
+use super::inode::device_number;
 use super::pty::{ReadTimer, TermiosSettings};
 use super::readiness::{POLLHUP, POLLIN, POLLOUT};
 use super::terminal::{ControllingTty, Sessions, Terminal, TerminalLock, TerminalState};
@@ -409,6 +410,16 @@ impl PhysicalTty {
         })
     }
 
+    /// The number of `tty1` and so on, `ttyS0`, or the console if it is the
+    /// only terminal.
+    pub(super) fn device_number(&self) -> u64 {
+        match self.backend {
+            Backend::Display(vt) => device_number(4, vt as u64 + 1),
+            Backend::Serial => device_number(4, 64),
+            Backend::Shared => device_number(5, 1),
+        }
+    }
+
     pub(super) fn open_controlling(self: &Arc<Self>) -> Arc<dyn Inode> {
         let stat = Stat {
             ino: (1u64 << 33) + 7,
@@ -417,6 +428,7 @@ impl PhysicalTty {
             size: 0,
             nlink: 1,
             mtime_ns: 0,
+            rdev: device_number(5, 0),
             permissions: Permissions::root(0o666),
         };
         ConsoleFile::open(self, stat)

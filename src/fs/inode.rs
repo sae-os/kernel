@@ -55,7 +55,14 @@ pub struct Stat {
     pub nlink: u32,
     /// Nanoseconds since the Unix epoch. Zero means unavailable.
     pub mtime_ns: u64,
+    /// The device number of a device node (`device_number`), 0 if it has none.
+    pub rdev: u64,
     pub permissions: Permissions,
+}
+
+/// `makedev`: a device number as in `st_rdev`, with the numbers of Linux.
+pub const fn device_number(major: u64, minor: u64) -> u64 {
+    minor & 0xff | major << 8 | (minor & !0xff) << 12
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1465,3 +1465,22 @@ fn setuid_bit_and_credentials_transitions() {
     );
     assert_eq!(creds.set_uid(0), Err(Errno::EPERM));
 }
+
+#[test]
+fn device_nodes_have_the_numbers_of_linux() {
+    let vfs = Vfs::new();
+    vfs.mount("/", RamFs::new()).unwrap();
+    vfs.mkdir("/dev").unwrap();
+    vfs.mount("/dev", DevFs::new()).unwrap();
+    for (path, major, minor) in [
+        ("/dev/null", 1, 3),
+        ("/dev/zero", 1, 5),
+        ("/dev/tty", 5, 0),
+        ("/dev/console", 5, 1),
+        ("/dev/ptmx", 5, 2),
+    ] {
+        assert_eq!(vfs.stat(path).unwrap().rdev, major << 8 | minor, "{path}");
+    }
+    assert_eq!(vfs.stat("/dev").unwrap().rdev, 0);
+    assert_eq!(super::fs::inode::device_number(136, 300), 0x0010_882c);
+}

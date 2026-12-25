@@ -89,6 +89,7 @@ pub fn encode_stat(stat: &Stat) -> [u8; STAT_SIZE] {
     put(24, &mode.to_le_bytes()); // st_mode
     put(28, &stat.permissions.uid.to_le_bytes()); // st_uid
     put(32, &stat.permissions.gid.to_le_bytes()); // st_gid
+    put(40, &stat.rdev.to_le_bytes()); // st_rdev
     put(48, &stat.size.to_le_bytes()); // st_size
     put(56, &4096u64.to_le_bytes()); // st_blksize
     put(64, &stat.size.div_ceil(512).to_le_bytes()); // st_blocks

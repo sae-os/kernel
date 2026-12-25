@@ -170,6 +170,7 @@ impl ProcFs {
                 size: 0,
                 nlink: if directory { 2 } else { 1 },
                 mtime_ns: 0,
+                rdev: 0,
                 permissions: Permissions::root(if directory {
                     0o755
                 } else if let Entry::Custom { mode, .. } = &entry {
