@@ -265,6 +265,7 @@ impl Inode for RamFile {
             size,
             nlink: 1,
             mtime_ns,
+            rdev: 0,
             permissions: self.permissions(),
         }
     }
@@ -414,6 +415,7 @@ impl RamDir {
                 size: 0,
                 nlink: 1,
                 mtime_ns,
+                rdev: 0,
                 permissions,
             },
         );
@@ -439,6 +441,7 @@ impl Inode for RamDir {
             size: 0,
             nlink: 2 + subdirectories,
             mtime_ns,
+            rdev: 0,
             permissions: self.permissions(),
         }
     }
@@ -691,6 +694,7 @@ impl Inode for RamSymlink {
             size: self.target.len() as u64,
             nlink: 1,
             mtime_ns: self.mtime_ns,
+            rdev: 0,
             permissions: self.permissions(),
         }
     }

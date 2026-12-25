@@ -8,7 +8,7 @@ use super::block::{BlockDevice, registered_devices};
 use super::credentials::{Credentials, Permissions};
 use super::errno::{Errno, FsResult};
 use super::file::OpenFlags;
-use super::inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, new_fs_id};
+use super::inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, device_number, new_fs_id};
 use super::lock::Mutex;
 pub use super::physical_tty::ConsoleFile;
 use super::physical_tty::{PhysicalTty, PhysicalTtys};
@@ -27,8 +27,10 @@ enum Device {
     Zero,
     /// Reads bytes from the kernel CSPRNG; writes are rejected.
     Urandom,
-    /// A physical terminal or the system console alias.
+    /// The system console, an alias of a physical terminal.
     Console,
+    /// A physical terminal: `ttyS0` or a virtual one.
+    Terminal,
     /// Per-session controlling terminal alias (`/dev/tty`).
     ControllingTty,
     /// The kernel log (`fs/kmsg.rs`).
@@ -65,6 +67,25 @@ struct DeviceNode {
     sessions: Option<Arc<Sessions>>,
 }
 
+impl DeviceNode {
+    /// 0 for the devices Linux does not have in this form.
+    fn device_number(&self) -> u64 {
+        match self.device {
+            Device::Null => device_number(1, 3),
+            Device::Zero => device_number(1, 5),
+            Device::Urandom => device_number(1, 9),
+            Device::Kmsg => device_number(1, 11),
+            Device::ControllingTty => device_number(5, 0),
+            Device::Console => device_number(5, 1),
+            Device::Terminal => self
+                .console
+                .as_ref()
+                .map_or(0, |terminal| terminal.device_number()),
+            _ => 0,
+        }
+    }
+}
+
 impl Inode for DeviceNode {
     fn stat(&self) -> Stat {
         Stat {
@@ -74,6 +95,7 @@ impl Inode for DeviceNode {
             size: 0,
             nlink: 1,
             mtime_ns: 0,
+            rdev: self.device_number(),
             permissions: self.permissions(),
         }
     }
@@ -104,6 +126,7 @@ impl Inode for DeviceNode {
             #[cfg(not(host_model))]
             Device::Display(_) | Device::Gpu(_) | Device::Vfio => Err(Errno::EINVAL),
             Device::Console
+            | Device::Terminal
             | Device::ControllingTty
             | Device::Kmsg
             | Device::Dsp
@@ -123,7 +146,10 @@ impl Inode for DeviceNode {
     }
 
     fn is_terminal(&self) -> bool {
-        matches!(self.device, Device::Console | Device::ControllingTty)
+        matches!(
+            self.device,
+            Device::Console | Device::Terminal | Device::ControllingTty
+        )
     }
 
     fn open(
@@ -185,6 +211,7 @@ impl Inode for DeviceDirectory {
             size: 0,
             nlink: 2,
             mtime_ns: 0,
+            rdev: 0,
             permissions: Permissions::root(0o755),
         }
     }
@@ -264,7 +291,7 @@ impl DevFs {
                     Device::Kmsg => 0o644,
                     #[cfg(not(host_model))]
                     Device::Display(_) | Device::Gpu(_) | Device::Vfio => 0o600,
-                    Device::Console | Device::Dsp | Device::Fb(_) => 0o600,
+                    Device::Console | Device::Terminal | Device::Dsp | Device::Fb(_) => 0o600,
                 };
                 let permissions = Mutex::new(Permissions::root(mode));
                 (
@@ -361,7 +388,7 @@ impl DevFs {
                 Arc::new(DeviceNode {
                     ino: 1u64 << 33,
                     fs_id,
-                    device: Device::Console,
+                    device: Device::Terminal,
                     permissions: Mutex::new(Permissions::root(0o600)),
                     console: Some(serial.clone()),
                     sessions: None,
@@ -375,7 +402,7 @@ impl DevFs {
                     Arc::new(DeviceNode {
                         ino: (1u64 << 33) + 1 + vt as u64,
                         fs_id,
-                        device: Device::Console,
+                        device: Device::Terminal,
                         permissions: Mutex::new(Permissions::root(0o600)),
                         console: Some(terminal.clone()),
                         sessions: None,
@@ -436,6 +463,7 @@ impl Inode for BlockDeviceNode {
             size: self.device.capacity_bytes(),
             nlink: 1,
             mtime_ns: 0,
+            rdev: 0,
             permissions: self.permissions(),
         }
     }

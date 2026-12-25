@@ -1,7 +1,7 @@
 use super::{
-    AddressSpaceId, BlockReason, EevdfEntity, ExitStatus, FpuState, KernelStack, Nanos, ProcessId,
-    ResumeKind, StackStorage, SwitchTarget, TaskEntry, TaskId, TaskState, VirtualTime,
-    VoluntaryContext,
+    AddressSpaceId, BlockReason, CpuTime, EevdfEntity, ExitStatus, FpuState, KernelStack,
+    ModeTicks, Nanos, ProcessId, ResumeKind, StackStorage, SwitchTarget, TaskEntry, TaskId,
+    TaskState, VirtualTime, VoluntaryContext,
 };
 use core::sync::atomic::AtomicBool;
 
@@ -18,6 +18,7 @@ pub enum SchedulerError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskSnapshot {
     pub task_id: TaskId,
+    pub number: u64,
     pub name: &'static str,
     pub process_id: Option<ProcessId>,
     pub state: TaskState,
@@ -48,6 +49,9 @@ pub struct SchedulerStats {
 
 pub struct TaskControlBlock {
     pub task_id: TaskId,
+    /// What userspace calls this thread (`gettid`); 0 for idle tasks. See
+    /// [`crate::pid`].
+    pub number: u64,
     pub process_id: Option<ProcessId>,
     pub(super) state: TaskState,
     pub block_reason: Option<BlockReason>,
@@ -66,6 +70,11 @@ pub struct TaskControlBlock {
     pub dispatched_at: Nanos,
     /// When the task was last dispatched (round-robin slices).
     pub slice_start: Nanos,
+    /// When the task was created, in time since boot.
+    pub started_at: Nanos,
+    pub mode_ticks: ModeTicks,
+    /// The last result of [`cpu_time`](Self::cpu_time).
+    reported_time: CpuTime,
     pub is_idle: bool,
     pub name: &'static str,
     /// x87/SSE registers while the task is not running.
@@ -93,6 +102,14 @@ pub struct TaskControlBlock {
     pub last_cpu: usize,
 }
 
+/// Now, for the start time of a task or process.
+pub(crate) fn boot_time() -> Nanos {
+    #[cfg(not(host_model))]
+    return crate::time::now_ns();
+    #[cfg(host_model)]
+    0
+}
+
 impl TaskControlBlock {
     pub fn cpu_time_ns(&self, now: Nanos) -> Nanos {
         let running = if self.state == TaskState::Running {
@@ -102,12 +119,19 @@ impl TaskControlBlock {
         };
         self.scheduler_entity.exec_runtime.saturating_add(running)
     }
+
+    /// The same time, split into user and system time.
+    pub fn cpu_time(&mut self, now: Nanos) -> CpuTime {
+        let runtime = self.cpu_time_ns(now);
+        self.mode_ticks.split(runtime, &mut self.reported_time)
+    }
 }
 
 impl TaskControlBlock {
     pub fn new(task_id: TaskId, kernel_stack: KernelStack, name: &'static str) -> Self {
         Self {
             task_id,
+            number: 0,
             process_id: None,
             state: TaskState::New,
             block_reason: None,
@@ -123,6 +147,9 @@ impl TaskControlBlock {
             scheduler_entity: EevdfEntity::default(),
             dispatched_at: 0,
             slice_start: 0,
+            started_at: boot_time(),
+            mode_ticks: ModeTicks::default(),
+            reported_time: CpuTime::default(),
             is_idle: false,
             name,
             fpu: FpuState::INITIAL,
@@ -139,6 +166,12 @@ impl TaskControlBlock {
         }
     }
 
+    /// Make this task the first thread of `process`, with the same number.
+    pub fn lead(&mut self, process: ProcessId) {
+        self.process_id = Some(process);
+        self.number = process.0;
+    }
+
     /// Pointer to this task's `on_cpu` flag, stored in `PerCpu.pending_on_cpu_release`
     /// (`gs:[24]`) so assembly `finish_task_switch` can clear it after switching stacks.
     #[inline]
@@ -150,6 +183,7 @@ impl TaskControlBlock {
     pub fn switch_target(&self) -> SwitchTarget {
         SwitchTarget {
             task: self.task_id,
+            number: self.number,
             address_space: self.address_space,
             kernel_stack_top: self.kernel_stack.top,
             fpu: &self.fpu,

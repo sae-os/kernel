@@ -12,6 +12,7 @@
 
 use crate::fs::{Errno, inode::DeviceMapping};
 use crate::mm::address_space::{self, OwnedSpace, UserPageAccess};
+use crate::mm::image::ImageFile;
 use crate::mm::paging::{AddressSpace, MappingOwnership, PageFlags};
 use crate::mm::uaccess::check_range;
 use crate::mm::vma::{BrkChange, PAGE_SIZE, Protection, RegionKind, Span};
@@ -160,12 +161,13 @@ pub fn mmap_file(
     length: u64,
     protection: Protection,
     fixed: bool,
-    inode: Arc<dyn crate::fs::Inode>,
+    file: ImageFile,
     offset: u64,
     shared: bool,
 ) -> Result<u64, Errno> {
     use crate::exec::elf::{LoadPlan, Segment, SegmentFlags};
     use crate::mm::image::{Image, ImageSource};
+    let inode = file.inode.clone();
     let (source, file_len) =
         if let Some(ram) = inode.as_any().downcast_ref::<crate::fs::ramfs::RamFile>() {
             if shared {
@@ -205,6 +207,7 @@ pub fn mmap_file(
             },
         };
         let image = Arc::try_new(Image {
+            file,
             source,
             plan: LoadPlan {
                 entry: 0,

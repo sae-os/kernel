@@ -127,6 +127,7 @@ impl Entry {
             size: 0,
             nlink,
             mtime_ns: 0,
+            rdev: 0,
             permissions: Permissions::root(mode),
         };
 

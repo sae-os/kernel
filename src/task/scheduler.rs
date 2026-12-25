@@ -85,6 +85,8 @@ pub struct Scheduler {
     clock: Nanos,
     policy: PolicyKind,
     stats: SchedulerStats,
+    cpu_ticks: [CpuTicks; MAX_SCHED_CPUS],
+    pub load: LoadAverage,
 }
 
 /// Selects the run-queue ordering strategy. EEVDF is the production default;
@@ -123,6 +125,13 @@ impl Scheduler {
             deferred_on_cpu_release: !cfg!(host_model),
             clock: 0,
             policy: PolicyKind::Eevdf,
+            cpu_ticks: [CpuTicks {
+                user: 0,
+                nice: 0,
+                system: 0,
+                idle: 0,
+            }; MAX_SCHED_CPUS],
+            load: LoadAverage::new(),
             stats: SchedulerStats {
                 context_switches: 0,
                 timer_preemptions: 0,
@@ -415,6 +424,7 @@ impl Scheduler {
             .flatten()
             .map(|task| TaskSnapshot {
                 task_id: task.task_id,
+                number: task.number,
                 name: task.name,
                 process_id: task.process_id,
                 state: task.state,
@@ -436,6 +446,37 @@ impl Scheduler {
                 },
             })
             .collect()
+    }
+
+    /// Note the mode the timer interrupted on `cpu`.
+    pub fn sample_mode(&mut self, cpu: usize, user: bool) {
+        let mut nice = 0;
+        if let Some(task) = self.current[cpu].and_then(|task| self.task_mut(task)) {
+            task.mode_ticks.count(user);
+            nice = task.scheduler_entity.nice;
+        }
+        let idle = self.current[cpu] == self.idle[cpu];
+        let ticks = &mut self.cpu_ticks[cpu];
+        *match (idle, user) {
+            (true, _) => &mut ticks.idle,
+            (false, true) if nice > 0 => &mut ticks.nice,
+            (false, true) => &mut ticks.user,
+            (false, false) => &mut ticks.system,
+        } += 1;
+    }
+
+    pub fn cpu_ticks(&self) -> &[CpuTicks] {
+        &self.cpu_ticks[..self.cpu_count]
+    }
+
+    /// All tasks there are, except for the idle tasks.
+    pub fn task_count(&self) -> usize {
+        self.index.len() - self.idle.iter().flatten().count()
+    }
+
+    /// All tasks there ever were.
+    pub fn created_count(&self) -> u64 {
+        self.next_task_id - 1
     }
 
     /// Timer hook for the current CPU.

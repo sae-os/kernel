@@ -154,6 +154,24 @@ impl Signals {
         mask
     }
 
+    /// The signals set to `SIG_IGN`, and those with a handler.
+    pub fn dispositions(&self) -> (u64, u64) {
+        let (mut ignored, mut caught) = (0, 0);
+        for signal in ALL_CATCHABLE {
+            match self.action(signal).handler {
+                0 => {}
+                1 => ignored |= bit(signal),
+                _ => caught |= bit(signal),
+            }
+        }
+        (ignored, caught)
+    }
+
+    /// Queued for the whole process.
+    pub fn pending(&self) -> u64 {
+        self.pending
+    }
+
     /// Next unmasked, non-ignored pending signal considering both a thread's
     /// directed `thread_pending` mask and the process's shared `pending` mask
     /// against `blocked`. `SIGKILL` always takes priority over lower signals.

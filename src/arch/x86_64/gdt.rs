@@ -85,13 +85,20 @@ pub fn set_kernel_stack(top: u64) {
 }
 
 pub fn kernel_stack() -> u64 {
+    // The caller must not move to another CPU before the read.
+    let enabled = super::cpu::interrupts_enabled();
+    super::cpu::cli();
     let cpu = percpu::current();
-    unsafe {
+    let top = unsafe {
         let tss = cpu.tss.get();
         (&raw const (*tss).privilege_stack_table)
             .cast::<u64>()
             .read_unaligned()
+    };
+    if enabled {
+        super::cpu::sti();
     }
+    top
 }
 
 /// The live GDT entries and task register, read back from the CPU.

@@ -56,8 +56,10 @@ pub(super) fn fcntl<M: UserMemory>(
             .set_close_on_exec(number, value & 1 != 0)
             .map(|()| 0),
         3 => {
-            let file = ctx.files.get(number)?;
-            let mut flags = if file.flags.contains(OpenFlags::READ_WRITE) {
+            let file = ctx.files.get_any(number)?;
+            let mut flags = if file.flags.contains(OpenFlags::PATH) {
+                abi::O_PATH
+            } else if file.flags.contains(OpenFlags::READ_WRITE) {
                 abi::O_RDWR
             } else if file.flags.contains(OpenFlags::WRITE) {
                 abi::O_WRONLY

@@ -101,6 +101,8 @@ mod task;
 pub use task::*;
 #[path = "../src/scheduler/futex.rs"]
 pub mod futex;
+#[path = "../src/pid.rs"]
+pub mod pid;
 #[path = "../src/process.rs"]
 mod process;
 pub use process::*;

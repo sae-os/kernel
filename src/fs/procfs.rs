@@ -25,6 +25,13 @@ pub enum Entry {
     Directory(Vec<(&'static str, Entry)>),
 }
 
+/// Entries that come and go, after the registered ones.
+pub trait Dynamic: Send + Sync {
+    fn lookup(&self, fs_id: u64, name: &str) -> FsResult<Arc<dyn Inode>>;
+    /// Sorted by a number each entry keeps for as long as it exists.
+    fn entries(&self) -> Vec<(u64, DirEntry)>;
+}
+
 struct ProcFile {
     stat: Stat,
     generate: Generator,
@@ -102,17 +109,19 @@ impl Inode for ProcFile {
 struct ProcDirectory {
     stat: Stat,
     files: Vec<(&'static str, Arc<dyn Inode>)>,
+    dynamic: Option<&'static dyn Dynamic>,
 }
 impl Inode for ProcDirectory {
     fn stat(&self) -> Stat {
         self.stat
     }
     fn lookup(&self, name: &str) -> FsResult<Arc<dyn Inode>> {
-        self.files
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, f)| f.clone())
-            .ok_or(Errno::ENOENT)
+        if let Some((_, file)) = self.files.iter().find(|(n, _)| *n == name) {
+            return Ok(file.clone());
+        }
+        self.dynamic
+            .ok_or(Errno::ENOENT)?
+            .lookup(self.stat.fs_id, name)
     }
     fn create(&self, _: &str, _: InodeKind, _: Permissions) -> FsResult<Arc<dyn Inode>> {
         Err(Errno::EROFS)
@@ -137,6 +146,19 @@ impl Inode for ProcDirectory {
             })
             .collect())
     }
+    fn entries_from(&self, position: u64) -> FsResult<Vec<(u64, DirEntry)>> {
+        let registered = self.files.len() as u64;
+        let dynamic = self.dynamic.map(Dynamic::entries).unwrap_or_default();
+        Ok((1..)
+            .zip(self.entries()?)
+            .chain(
+                dynamic
+                    .into_iter()
+                    .map(|(key, entry)| (registered + key + 1, entry)),
+            )
+            .filter(|(next, _)| *next > position)
+            .collect())
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -154,7 +176,19 @@ impl ProcFs {
         )
     }
     pub fn with_entries(entries: Vec<(&'static str, Entry)>) -> Arc<Self> {
-        fn node(entry: Entry, fs_id: u64, next: &mut u64) -> Arc<dyn Inode> {
+        Self::with_dynamic(entries, None)
+    }
+    /// `dynamic` adds entries to the root directory.
+    pub fn with_dynamic(
+        entries: Vec<(&'static str, Entry)>,
+        dynamic: Option<&'static dyn Dynamic>,
+    ) -> Arc<Self> {
+        fn node(
+            entry: Entry,
+            fs_id: u64,
+            next: &mut u64,
+            dynamic: Option<&'static dyn Dynamic>,
+        ) -> Arc<dyn Inode> {
             let ino = *next;
             *next += 1;
             let directory = matches!(&entry, Entry::Directory(_));
@@ -170,6 +204,7 @@ impl ProcFs {
                 size: 0,
                 nlink: if directory { 2 } else { 1 },
                 mtime_ns: 0,
+                rdev: 0,
                 permissions: Permissions::root(if directory {
                     0o755
                 } else if let Entry::Custom { mode, .. } = &entry {
@@ -185,8 +220,9 @@ impl ProcFs {
                     stat,
                     files: children
                         .into_iter()
-                        .map(|(n, e)| (n, node(e, fs_id, next)))
+                        .map(|(n, e)| (n, node(e, fs_id, next, None)))
                         .collect(),
+                    dynamic,
                 });
             }
             let (generate, setter, snapshot_on_open) = match entry {
@@ -205,7 +241,8 @@ impl ProcFs {
             })
         }
         Arc::new(Self {
-            root: node(Entry::Directory(entries), new_fs_id(), &mut 1),
+            // The inode numbers 1 and 2 are for the links in `dynamic`.
+            root: node(Entry::Directory(entries), new_fs_id(), &mut 3, dynamic),
         })
     }
 }

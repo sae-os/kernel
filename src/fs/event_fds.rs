@@ -75,6 +75,7 @@ fn anon_stat() -> Stat {
         size: 0,
         nlink: 0,
         mtime_ns: 0,
+        rdev: 0,
         permissions: Permissions::root(0o600),
     }
 }
@@ -204,6 +205,9 @@ impl EpollInode {
 }
 
 impl Inode for EpollInode {
+    fn label(&self) -> alloc::string::String {
+        "anon_inode:[eventpoll]".into()
+    }
     fn stat(&self) -> Stat {
         anon_stat()
     }
@@ -337,6 +341,9 @@ impl TimerFdInode {
 }
 
 impl Inode for TimerFdInode {
+    fn label(&self) -> alloc::string::String {
+        "anon_inode:[timerfd]".into()
+    }
     fn stat(&self) -> Stat {
         anon_stat()
     }
@@ -420,6 +427,9 @@ impl EventFdInode {
 }
 
 impl Inode for EventFdInode {
+    fn label(&self) -> alloc::string::String {
+        "anon_inode:[eventfd]".into()
+    }
     fn stat(&self) -> Stat {
         anon_stat()
     }
@@ -571,6 +581,9 @@ impl SignalFdInode {
 }
 
 impl Inode for SignalFdInode {
+    fn label(&self) -> alloc::string::String {
+        "anon_inode:[signalfd]".into()
+    }
     fn stat(&self) -> Stat {
         anon_stat()
     }

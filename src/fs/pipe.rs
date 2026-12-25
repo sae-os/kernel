@@ -10,15 +10,10 @@ use super::{Errno, FsResult};
 #[cfg(not(host_model))]
 use crate::sync::IrqSpinMutex as Mutex;
 use alloc::{collections::VecDeque, sync::Arc};
-use core::{
-    any::Any,
-    ops::ControlFlow,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{any::Any, ops::ControlFlow};
 
 const CAPACITY: usize = 64 * 1024;
 const ATOMIC_WRITE: usize = 4096;
-static NEXT_INODE: AtomicU64 = AtomicU64::new(1);
 
 struct State {
     bytes: VecDeque<u8>,
@@ -43,7 +38,7 @@ pub(crate) fn open(flags: OpenFlags, permissions: Permissions) -> FsResult<[Arc<
         reader: true,
         writer: true,
     }));
-    let ino = NEXT_INODE.fetch_add(1, Ordering::Relaxed);
+    let ino = super::inode::anonymous_ino();
     Ok([true, false].map(|read| {
         let end = Arc::new(End {
             state: state.clone(),
@@ -110,6 +105,7 @@ impl Inode for End {
             size: 0,
             nlink: 1,
             mtime_ns: 0,
+            rdev: 0,
             permissions: self.permissions,
         }
     }

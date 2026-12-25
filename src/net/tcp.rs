@@ -39,6 +39,7 @@ impl Inode for Socket {
             size: 0,
             nlink: 1,
             mtime_ns: 0,
+            rdev: 0,
             permissions: crate::fs::credentials::Permissions::root(0o666),
         }
     }
@@ -621,7 +622,6 @@ impl Connection {
 pub struct Tcp {
     handles: Vec<Handle>,
     connections: Vec<Connection>,
-    next_id: u64,
     readiness_generation: u64,
 }
 
@@ -655,10 +655,9 @@ impl Tcp {
         self.readiness_generation
     }
 
-    fn new_handle(&mut self) -> Arc<Socket> {
-        self.next_id += 1;
+    fn new_handle(&self) -> Arc<Socket> {
         Arc::new(Socket(
-            self.next_id,
+            crate::fs::inode::anonymous_ino(),
             core::sync::atomic::AtomicBool::new(false),
         ))
     }

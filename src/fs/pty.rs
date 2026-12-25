@@ -2,6 +2,7 @@
 
 use super::credentials::{Credentials, Permissions};
 use super::file::OpenFlags;
+use super::inode::device_number;
 use super::readiness::*;
 use crate::syscall::abi::{TERMIOS_SIZE, WINSIZE_SIZE, terminal_window_size};
 use core::ops::ControlFlow;
@@ -30,6 +31,26 @@ static MOUNTED_PTS: TerminalLock<Option<Arc<PtyDirectory>>> = TerminalLock::new(
 fn wake_io() {
     #[cfg(not(host_model))]
     crate::scheduler::wake_io();
+}
+
+/// The device number of a session's controlling terminal, and the foreground
+/// process group there.
+#[cfg(not(host_model))]
+pub(crate) fn controlling_terminal(session: ProcessId) -> Option<(u64, Option<ProcessId>)> {
+    // The directory has the sessions of all terminals, not just of PTYs.
+    let directory = MOUNTED_PTS.lock().clone()?;
+    let (number, foreground) = match directory.sessions.lookup(session)? {
+        ControllingTty::Physical(tty) => {
+            let tty = tty.upgrade()?;
+            (tty.device_number(), tty.foreground())
+        }
+        ControllingTty::Pty(pair) => {
+            let pair = pair.upgrade()?;
+            let foreground = pair.state.lock().terminal.foreground;
+            (pair.device_number(), foreground)
+        }
+    };
+    Some((number, foreground.map(|job| job.group)))
 }
 
 #[cfg(not(host_model))]
@@ -138,6 +159,7 @@ impl Inode for PtyDirectory {
             size: 0,
             nlink: 2,
             mtime_ns: 0,
+            rdev: 0,
             permissions: Permissions::root(0o755),
         }
     }
@@ -208,7 +230,13 @@ impl PtyMux {
 
 impl Inode for PtyMux {
     fn stat(&self) -> Stat {
-        character_stat(self.directory.fs_id, 8, *self.permissions.lock(), 1)
+        character_stat(
+            self.directory.fs_id,
+            8,
+            *self.permissions.lock(),
+            1,
+            device_number(5, 2),
+        )
     }
 
     fn update_permissions(
@@ -238,7 +266,7 @@ impl Inode for PtyMux {
     }
 }
 
-fn character_stat(fs_id: u64, ino: u64, permissions: Permissions, nlink: u32) -> Stat {
+fn character_stat(fs_id: u64, ino: u64, permissions: Permissions, nlink: u32, rdev: u64) -> Stat {
     Stat {
         ino,
         fs_id,
@@ -246,6 +274,7 @@ fn character_stat(fs_id: u64, ino: u64, permissions: Permissions, nlink: u32) ->
         size: 0,
         nlink,
         mtime_ns: 0,
+        rdev,
         permissions,
     }
 }
@@ -271,6 +300,12 @@ impl PtyPair {
         Ok(Arc::new(PtySlave(self.clone())))
     }
 
+    /// Unix98 slaves have majors 136 to 143, with 256 numbers each.
+    pub(super) fn device_number(&self) -> u64 {
+        let number = u64::from(self.number);
+        device_number(136 + number / 256, number % 256)
+    }
+
     fn slave_stat(&self) -> Stat {
         let state = self.state.lock();
         character_stat(
@@ -278,6 +313,7 @@ impl PtyPair {
             self.ino,
             state.permissions,
             u32::from(state.master_open),
+            self.device_number(),
         )
     }
 

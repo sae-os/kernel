@@ -87,12 +87,13 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         if let Some(process) = pid {
             // A zombie retains its exit status, but must not retain open files.
             // Endpoint drops can signal other processes and wake their waits.
-            let files = PROCESSES
+            let held = PROCESSES
                 .lock()
-                .process(process)
-                .map(|record| record.files.clone());
-            if let Some(files) = files {
+                .process_mut(process)
+                .map(|record| (record.files.clone(), record.program.take()));
+            if let Some((files, program)) = held {
                 let _ = files.close_range(0, u32::MAX);
+                drop(program);
             }
             crate::fs::physical_tty::detach_session(process);
             crate::fs::pty::detach_session(process);
@@ -243,6 +244,15 @@ pub fn terminate_siblings_for_exec() -> Result<(), crate::fs::Errno> {
         if let Some(task) = scheduler.task_mut(current) {
             task.clear_child_tid = None;
             task.signal_frames.clear();
+            // The process keeps its number, so its only thread takes it.
+            if let Some(process) = PROCESSES.lock().process_mut(pid) {
+                process.make_leader(current);
+                task.started_at = process.started_at;
+            }
+            task.lead(pid);
+            crate::arch::x86_64::percpu::current()
+                .current_number
+                .store(pid.0, core::sync::atomic::Ordering::Relaxed);
         }
     });
     Ok(())
@@ -296,7 +306,7 @@ pub fn release_reaped_spaces() {
 }
 
 /// The current task's process.
-fn current_process() -> Option<ProcessId> {
+pub fn current_process() -> Option<ProcessId> {
     with_scheduler(|scheduler| {
         scheduler
             .current()
@@ -360,8 +370,10 @@ pub fn set_clear_child_tid(uaddr: Option<u64>) -> u64 {
         };
         if let Some(task) = scheduler.task_mut(current) {
             task.clear_child_tid = uaddr;
+            task.number
+        } else {
+            0
         }
-        current.0
     })
 }
 
@@ -621,7 +633,7 @@ pub fn terminate_child(caller: ProcessId, pid: ProcessId) -> Result<(), crate::f
 }
 
 /// Send `signal` directly to thread `tid` within thread group `tgid`.
-pub fn tgkill(tgid: ProcessId, tid: TaskId, signal: i32) -> Result<(), crate::fs::Errno> {
+pub fn tgkill(tgid: ProcessId, tid: u64, signal: i32) -> Result<(), crate::fs::Errno> {
     use crate::fs::Errno;
     use crate::process::signals::{SIGKILL, bit, supported};
     use crate::task::TaskState;
@@ -647,9 +659,10 @@ pub fn tgkill(tgid: ProcessId, tid: TaskId, signal: i32) -> Result<(), crate::fs
         if caller_uid != 0 && caller_uid != target_proc.credentials.uid {
             return Err(Errno::EPERM);
         }
-        if target_proc.exit_status.is_some() || !target_proc.threads.contains(&tid) {
+        if target_proc.exit_status.is_some() {
             return Err(Errno::ESRCH);
         }
+        let tid = target_proc.thread(tid).ok_or(Errno::ESRCH)?;
         if scheduler
             .task(tid)
             .is_none_or(|task| task.state() == TaskState::Exited)
@@ -936,14 +949,14 @@ pub fn spawn_in_new_process(
         let process = match parent {
             Some(parent) => processes
                 .create_child(parent, Some(space), task)
-                .expect("parent process exists"),
-            None => processes.create(Some(space), task),
+                .expect("the parent exists and a PID is free"),
+            None => processes.create(Some(space), task).expect("a PID is free"),
         };
         drop(processes);
         let record = scheduler
             .task_mut(task)
             .expect("task spawned under this lock");
-        record.process_id = Some(process);
+        record.lead(process);
         record.address_space = Some(space);
         (task, process)
     })
@@ -957,11 +970,14 @@ pub fn spawn_kernel_task(entry: TaskEntry, name: &'static str) -> TaskId {
     with_scheduler(|scheduler| {
         let task = scheduler.spawn_kernel_task(entry, name, false, stack);
         // Lock order: scheduler, then the process table.
-        let process = PROCESSES.lock().create(None, task);
+        let process = PROCESSES
+            .lock()
+            .create(None, task)
+            .expect("a PID is free for a kernel task");
         scheduler
             .task_mut(task)
             .expect("task spawned under this lock")
-            .process_id = Some(process);
+            .lead(process);
         task
     })
 }
@@ -1121,13 +1137,16 @@ pub fn spawn_forked(
                 return Err((Errno::EINTR, stack));
             }
         }
-        let task = scheduler.spawn_kernel_task(forked_task_entry, name, false, stack);
-        let process = match parent {
-            Some(parent) => processes
-                .create_child(parent, Some(space), task)
-                .expect("parent process exists"),
+        let task = scheduler.reserve_task_id();
+        let created = match parent {
+            Some(parent) => processes.create_child(parent, Some(space), task),
             None => processes.create(Some(space), task),
         };
+        // The parent exists, so only a PID can be missing.
+        let Ok(process) = created else {
+            return Err((Errno::EAGAIN, stack));
+        };
+        scheduler.spawn_kernel_task_with_id(task, forked_task_entry, name, stack);
         let record = processes.process_mut(process).expect("just created");
         record.files = alloc::sync::Arc::new(files);
         record.cwd = cwd;
@@ -1135,7 +1154,7 @@ pub fn spawn_forked(
         let task = scheduler
             .task_mut(task)
             .expect("task spawned under this lock");
-        task.process_id = Some(process);
+        task.lead(process);
         task.address_space = Some(space);
         task.fpu = fpu;
         task.fs_base = fs_base;
@@ -1158,7 +1177,7 @@ pub fn spawn_forked(
 /// Spawn a new thread sharing the calling process's address space, file table,
 /// cwd, credentials, and signal dispositions, with its own kernel stack,
 /// user `UserFrame` (already carrying `child_stack`), FPU state, `FS` base,
-/// `clear_child_tid`, and inherited signal mask.
+/// `clear_child_tid`, and inherited signal mask. Returns its number.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_thread(
     name: &'static str,
@@ -1168,7 +1187,7 @@ pub fn spawn_thread(
     parent_tidptr: Option<u64>,
     child_tidptr: Option<u64>,
     clear_child_tid: Option<u64>,
-) -> Result<TaskId, crate::fs::Errno> {
+) -> Result<u64, crate::fs::Errno> {
     use crate::fs::Errno;
 
     // Validate both TID user pointers before reserving a TID or mutating user memory.
@@ -1179,38 +1198,34 @@ pub fn spawn_thread(
         crate::mm::uaccess::check_range(addr, 4).map_err(|_| Errno::EFAULT)?;
     }
 
-    let (tid, pid, space, signal_mask) = with_scheduler(|scheduler| -> Result<_, Errno> {
+    let (tid, number, pid, space, signal_mask) = with_scheduler(|scheduler| -> Result<_, Errno> {
         let current = scheduler.current().ok_or(Errno::ESRCH)?;
         let task = scheduler.task(current).ok_or(Errno::ESRCH)?;
         let pid = task.process_id.ok_or(Errno::ESRCH)?;
         let space = task.address_space.ok_or(Errno::EINVAL)?;
         let signal_mask = task.signal_mask;
+        let mut processes = PROCESSES.lock();
+        let process = processes.process(pid).ok_or(Errno::ESRCH)?;
+        if process.exit_status.is_some()
+            || process.group_exit_status.is_some()
+            || process.exec_leader.is_some()
         {
-            let processes = PROCESSES.lock();
-            let process = processes.process(pid).ok_or(Errno::ESRCH)?;
-            if process.exit_status.is_some()
-                || process.group_exit_status.is_some()
-                || process.exec_leader.is_some()
-            {
-                return Err(Errno::EINTR);
-            }
+            return Err(Errno::EINTR);
         }
+        let number = processes.reserve_number().ok_or(Errno::EAGAIN)?;
         let tid = scheduler.reserve_task_id();
-        if tid.0 == 0 || tid.0 > i32::MAX as u64 {
-            return Err(Errno::EAGAIN);
-        }
-        Ok((tid, pid, space, signal_mask))
+        Ok((tid, number, pid, space, signal_mask))
     })?;
 
     // Write TID pointers with zero locks held and BEFORE the child becomes
     // runnable, preventing both `#PF`-under-spinlock and a race with a fast
     // child exiting and zeroing `*clear_child_tid`.
-    let tid_bytes = (tid.0 as u32).to_le_bytes();
-    if let Some(addr) = parent_tidptr {
-        crate::mm::uaccess::copy_to_user(addr, &tid_bytes).map_err(|_| Errno::EFAULT)?;
-    }
-    if let Some(addr) = child_tidptr {
-        crate::mm::uaccess::copy_to_user(addr, &tid_bytes).map_err(|_| Errno::EFAULT)?;
+    let tid_bytes = (number as u32).to_le_bytes();
+    for addr in [parent_tidptr, child_tidptr].into_iter().flatten() {
+        if crate::mm::uaccess::copy_to_user(addr, &tid_bytes).is_err() {
+            PROCESSES.lock().release_number(number);
+            return Err(Errno::EFAULT);
+        }
     }
 
     let stack = new_kernel_stack(name);
@@ -1233,7 +1248,7 @@ pub fn spawn_thread(
         {
             return Err((Errno::EINTR, stack));
         }
-        if processes.add_thread(pid, tid).is_err() {
+        if processes.add_thread(pid, tid, number).is_err() {
             return Err((Errno::ESRCH, stack));
         }
         drop(processes);
@@ -1242,6 +1257,7 @@ pub fn spawn_thread(
             .task_mut(spawned)
             .expect("thread spawned under this lock");
         task.process_id = Some(pid);
+        task.number = number;
         task.address_space = Some(space);
         task.fpu = fpu;
         task.fs_base = fs_base;
@@ -1249,11 +1265,12 @@ pub fn spawn_thread(
         task.signal_mask = signal_mask;
         task.resume_kind = crate::task::ResumeKind::Interrupt;
         task.interrupt_stack_pointer = frame_address;
-        Ok(spawned)
+        Ok(number)
     });
     match result {
-        Ok(tid) => Ok(tid),
+        Ok(number) => Ok(number),
         Err((err, stack)) => {
+            PROCESSES.lock().release_number(number);
             drop(stack);
             Err(err)
         }

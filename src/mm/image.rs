@@ -5,7 +5,7 @@ use crate::exec::elf::{LoadPlan, PAGE_SIZE};
 use crate::fs::{Errno, Inode, ext2::Ext2Inode, ramfs::FileSnapshot};
 use crate::perf;
 use crate::sync::IrqSpinMutex;
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering::Relaxed;
 
 const MAX_FRAMES: usize = (128 * 1024 * 1024) / PAGE_SIZE as usize;
@@ -179,7 +179,15 @@ pub enum ImageSource {
     Inode(Arc<dyn Inode>),
 }
 
+/// The file an image is from, for `/proc/<pid>/maps`.
+pub struct ImageFile {
+    pub inode: Arc<dyn Inode>,
+    /// `None` if it never had one (`memfd_create`).
+    pub path: Option<String>,
+}
+
 pub struct Image {
+    pub file: ImageFile,
     pub source: ImageSource,
     /// The ELF load plan (or single-segment mmap plan) validated against this source.
     pub plan: LoadPlan,
@@ -189,6 +197,18 @@ pub struct Image {
 }
 
 impl Image {
+    /// Where the page at `address` starts in the file. `None` if it is not
+    /// from the file, but part of the zeroed memory behind it.
+    pub fn file_offset(&self, address: u64) -> Option<u64> {
+        let segment = self
+            .plan
+            .segments
+            .iter()
+            .find(|segment| (segment.start..segment.end).contains(&address))?;
+        (segment.file_size != 0 && address < segment.vaddr + segment.file_size)
+            .then(|| (segment.file_offset & !(PAGE_SIZE - 1)) + (address - segment.start))
+    }
+
     /// Return one owned frame reference for an aligned image address. The
     /// flag indicates that a writable mapping must use copy-on-write.
     pub fn page(&self, address: u64) -> Result<(PhysFrame, bool), Errno> {
@@ -337,6 +357,10 @@ pub(crate) fn cache_test() -> bool {
     let generation = source.id();
     let base = 0x400000;
     let image = Image {
+        file: ImageFile {
+            inode: inode.clone(),
+            path: None,
+        },
         source: ImageSource::RamSnapshot(source),
         shared: false,
         plan: LoadPlan {

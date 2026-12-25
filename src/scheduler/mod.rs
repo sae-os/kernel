@@ -32,7 +32,7 @@ pub use lifecycle::{
     terminate_siblings_for_exec, wait_child, wait_for_child, wait_for_child_options,
 };
 pub use lifecycle::{
-    current_address_space, current_job, current_signal_mask, exit_if_termination_pending,
+    current_address_space, current_job, current_process, current_signal_mask, exit_if_termination_pending,
     hangup_terminal, interrupt_group, is_orphaned_group, kill_process_group, prepare_user_return,
     resize_group, return_from_signal, saeos_prepare_user_return, set_clear_child_tid,
     set_current_signal_mask, set_signal_action, set_wait_signal_mask, sigint_ignored, signal_group,
@@ -96,6 +96,16 @@ pub fn try_task_on_stack(base: u64) -> Option<(TaskId, &'static str)> {
 
 pub fn current() -> Option<TaskId> {
     SCHEDULER.lock().current()
+}
+
+/// `gettid` of the current task.
+pub fn current_number() -> u64 {
+    with_scheduler(|scheduler| {
+        scheduler
+            .current()
+            .and_then(|task| scheduler.task(task))
+            .map_or(0, |task| task.number)
+    })
 }
 
 pub fn snapshots() -> Vec<TaskSnapshot> {
@@ -205,12 +215,11 @@ pub fn init() {
     let shell_stack = new_kernel_stack("shell");
     let reaper_stack = new_kernel_stack("reaper");
 
-    let (idles, shell, reaper) = with_scheduler(|scheduler| {
+    let (shell, reaper) = with_scheduler(|scheduler| {
         scheduler.set_cpu_count(online_cpus);
-        let mut idles = Vec::with_capacity(online_cpus);
         for (cpu_idx, stack) in idle_stacks.into_iter().enumerate() {
-            let idle = scheduler.spawn_idle_task_for_cpu(cpu_idx, idle_task, "idle", stack);
-            idles.push(idle);
+            // Not a process, and number 0, like the idle tasks of Linux.
+            scheduler.spawn_idle_task_for_cpu(cpu_idx, idle_task, "idle", stack);
         }
         // PID 1: the unattended boot test, or kernel_init, which starts the
         // userspace init program (or the kernel shell with saeos.kshell).
@@ -220,13 +229,10 @@ pub fn init() {
         let (shell_entry, shell_name): (TaskEntry, _) = (crate::init::kernel_init, "init");
         let shell = scheduler.spawn_kernel_task(shell_entry, shell_name, false, shell_stack);
         let reaper = scheduler.spawn_kernel_task(reaper_task, "reaper", false, reaper_stack);
-        (idles, shell, reaper)
+        (shell, reaper)
     });
     attach_task_to_init_process(shell);
     attach_task_to_new_process(reaper);
-    for idle in idles {
-        attach_task_to_new_process(idle);
-    }
     #[cfg(any(
         feature = "mm-guard-test",
         feature = "fault-test",
@@ -251,23 +257,24 @@ fn attach_task_to_init_process(task: TaskId) {
         .lock()
         .create_init(task)
         .expect("PID 1 is created once");
-    with_scheduler(|scheduler| {
-        scheduler
-            .task_mut(task)
-            .expect("new task disappeared before process attachment")
-            .process_id = Some(process);
-    });
+    attach_task(task, process);
 }
 
-fn attach_task_to_new_process(task: TaskId) -> ProcessId {
-    let process = PROCESSES.lock().create(None, task);
+fn attach_task_to_new_process(task: TaskId) {
+    let process = PROCESSES
+        .lock()
+        .create(None, task)
+        .expect("a free PID at boot");
+    attach_task(task, process);
+}
+
+fn attach_task(task: TaskId, process: ProcessId) {
     with_scheduler(|scheduler| {
         scheduler
             .task_mut(task)
             .expect("new task disappeared before process attachment")
-            .process_id = Some(process);
+            .lead(process);
     });
-    process
 }
 
 pub fn start_first_task() -> ! {
@@ -370,9 +377,7 @@ pub fn reaper_task() -> ! {
             if let Some(pid) = task.process_id
                 && let Some(process) = PROCESSES.lock().process_mut(pid)
             {
-                process.retired_cpu_ns = process
-                    .retired_cpu_ns
-                    .saturating_add(task.scheduler_entity.exec_runtime);
+                process.retire(task.scheduler_entity.exec_runtime, task.mode_ticks);
             }
             Some(task)
         }) {

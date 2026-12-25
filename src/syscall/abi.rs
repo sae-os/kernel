@@ -17,11 +17,18 @@ pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 pub const O_DIRECTORY: u64 = 0o200000;
 pub const O_NOFOLLOW: u64 = 0o400000;
+pub const O_PATH: u64 = 0o10000000;
 
 /// Translate Linux `open` flags. Flags such as `O_NOCTTY` and `O_LARGEFILE`
 /// are accepted for callers that pass them.
-pub fn open_flags(flags: u64) -> Result<OpenFlags, Errno> {
+pub fn open_flags(mut flags: u64) -> Result<OpenFlags, Errno> {
+    let path = flags & O_PATH != 0;
+    if path {
+        // Everything else is ignored.
+        flags &= O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    }
     let mut result = match flags & O_ACCMODE {
+        _ if path => OpenFlags::PATH,
         O_RDONLY => OpenFlags::READ,
         O_WRONLY => OpenFlags::WRITE,
         O_RDWR => OpenFlags::READ_WRITE,
@@ -89,6 +96,7 @@ pub fn encode_stat(stat: &Stat) -> [u8; STAT_SIZE] {
     put(24, &mode.to_le_bytes()); // st_mode
     put(28, &stat.permissions.uid.to_le_bytes()); // st_uid
     put(32, &stat.permissions.gid.to_le_bytes()); // st_gid
+    put(40, &stat.rdev.to_le_bytes()); // st_rdev
     put(48, &stat.size.to_le_bytes()); // st_size
     put(56, &4096u64.to_le_bytes()); // st_blksize
     put(64, &stat.size.div_ceil(512).to_le_bytes()); // st_blocks

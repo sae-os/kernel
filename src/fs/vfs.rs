@@ -62,6 +62,11 @@ fn join(parent: &str, name: &str) -> String {
     }
 }
 
+fn same(a: &dyn Inode, b: &dyn Inode) -> bool {
+    let (a, b) = (a.stat(), b.stat());
+    (a.fs_id, a.ino) == (b.fs_id, b.ino)
+}
+
 impl Vfs {
     pub const fn new() -> Self {
         Self {
@@ -266,15 +271,7 @@ impl Vfs {
                     if name.len() > NAME_MAX {
                         return Err(Errno::ENAMETOOLONG);
                     }
-                    let child_path = join(current_path, name);
-                    let child = match self.mounted_root(&child_path) {
-                        Some(mounted) => {
-                            // The mount point must still exist underneath.
-                            self.lookup_child(current, name)?;
-                            mounted
-                        }
-                        None => self.lookup_child(current, name)?,
-                    };
+                    let (child_path, child) = self.step(current_path, current, name)?;
                     let is_last = pending.is_empty();
                     if child.kind() == InodeKind::Symlink
                         && (!is_last || follow_final || trailing_slash)
@@ -283,7 +280,22 @@ impl Vfs {
                         if symlinks_followed > SYMLINK_MAX {
                             return Err(Errno::ELOOP);
                         }
-                        let target = child.readlink()?;
+                        if let Some((inode, path)) = child.follow(credentials)? {
+                            let place = path.unwrap_or_default();
+                            if inode.kind() != InodeKind::Directory {
+                                stack.push((place, inode));
+                                continue;
+                            }
+                            // For "..": the real parents, if it is still there.
+                            stack = match self.descend(&place) {
+                                Ok(steps) if same(&*steps[steps.len() - 1].1, &*inode) => steps,
+                                _ => {
+                                    alloc::vec![(String::from("/"), root.clone()), (place, inode),]
+                                }
+                            };
+                            continue;
+                        }
+                        let target = child.readlink_as(credentials)?;
                         if target.is_empty() {
                             return Err(Errno::ENOENT);
                         }
@@ -404,7 +416,48 @@ impl Vfs {
 
     pub fn readlink_as(&self, path: &str, credentials: &Credentials) -> FsResult<String> {
         let (inode, _) = self.walk_nofollow(path, credentials)?;
-        inode.readlink()
+        inode.readlink_as(credentials)
+    }
+
+    /// The entry `name` of the directory at `path`, or what is mounted there.
+    fn step(
+        &self,
+        path: &str,
+        directory: &Arc<dyn Inode>,
+        name: &str,
+    ) -> FsResult<(String, Arc<dyn Inode>)> {
+        let child_path = join(path, name);
+        // A mount point must still exist underneath.
+        let child = self.lookup_child(directory, name)?;
+        let child = self.mounted_root(&child_path).unwrap_or(child);
+        Ok((child_path, child))
+    }
+
+    /// The directories down to a normalized `path`, and what is there. For
+    /// paths the kernel remembers: checks no permissions and follows no links.
+    fn descend(&self, path: &str) -> FsResult<Vec<(String, Arc<dyn Inode>)>> {
+        let root = self.mounted_root("/").ok_or(Errno::ENOENT)?;
+        let mut steps = alloc::vec![(String::from("/"), root)];
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            let (parent, directory) = &steps[steps.len() - 1];
+            if directory.kind() != InodeKind::Directory {
+                return Err(Errno::ENOTDIR);
+            }
+            let next = self.step(parent, directory, name)?;
+            steps.push(next);
+        }
+        Ok(steps)
+    }
+
+    /// What is at a normalized `path`, without checking permissions.
+    pub fn at(&self, path: &str) -> FsResult<Arc<dyn Inode>> {
+        let (_, inode) = self.descend(path)?.pop().ok_or(Errno::ENOENT)?;
+        Ok(inode)
+    }
+
+    /// Whether `inode` is still what is at the normalized `path`.
+    pub fn is_at(&self, inode: &dyn Inode, path: &str) -> bool {
+        self.at(path).is_ok_and(|found| same(&*found, inode))
     }
 
     pub fn link(&self, oldpath: &str, newpath: &str) -> FsResult<()> {
@@ -608,6 +661,9 @@ impl Vfs {
         mode: u16,
         credentials: &Credentials,
     ) -> FsResult<Fd> {
+        if flags.contains(OpenFlags::PATH) {
+            return self.open_path(files, path, flags, credentials);
+        }
         if !flags.contains(OpenFlags::READ) && !flags.contains(OpenFlags::WRITE) {
             return Err(Errno::EINVAL);
         }
@@ -679,12 +735,40 @@ impl Vfs {
                     inode.truncate(0)?;
                 }
             }
+            // Reached through `/proc/<pid>/fd`, and not a file of its own.
+            InodeKind::CharDevice if normalized.is_empty() => return Err(Errno::ENXIO),
             InodeKind::CharDevice | InodeKind::BlockDevice => {}
             InodeKind::Symlink => return Err(Errno::ELOOP),
-            InodeKind::Socket | InodeKind::Pipe => return Err(Errno::EOPNOTSUPP),
+            InodeKind::Socket | InodeKind::Pipe => return Err(Errno::ENXIO),
         }
         let session = inode.open(flags, credentials)?;
-        files.insert(OpenFile::from_open(inode, session, flags, Some(normalized)))
+        files.insert(OpenFile::from_open(
+            inode,
+            session,
+            flags,
+            (!normalized.is_empty()).then_some(normalized),
+        ))
+    }
+
+    /// `O_PATH`: needs no permissions for the object itself, and does not
+    /// open it, so devices do not notice.
+    fn open_path(
+        &self,
+        files: &FileTable,
+        path: &str,
+        flags: OpenFlags,
+        credentials: &Credentials,
+    ) -> FsResult<Fd> {
+        let (inode, normalized) = if flags.contains(OpenFlags::NOFOLLOW) {
+            self.walk_nofollow(path, credentials)?
+        } else {
+            self.walk(path, credentials)?
+        };
+        if flags.contains(OpenFlags::DIRECTORY) && inode.kind() != InodeKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        let path = (!normalized.is_empty()).then_some(normalized);
+        files.insert(OpenFile::from_open(inode, None, flags, path))
     }
 
     pub fn close(&self, files: &FileTable, fd: Fd) -> FsResult<()> {
@@ -825,7 +909,7 @@ impl Vfs {
     }
 
     pub fn fstat(&self, files: &FileTable, fd: Fd) -> FsResult<Stat> {
-        Ok(files.get(fd)?.stat())
+        Ok(files.get_any(fd)?.stat())
     }
 
     pub fn ftruncate(&self, files: &FileTable, fd: Fd, size: u64) -> FsResult<()> {
@@ -852,14 +936,15 @@ impl Vfs {
             return Err(Errno::ENOTDIR);
         }
         let mut position = file.offset.lock();
-        let entries = file.inode.entries()?;
-        let remaining: Vec<DirEntry> = entries.into_iter().skip(*position as usize).collect();
-        *position += remaining.len() as u64;
-        Ok(remaining)
+        let entries = file.inode.entries_from(*position)?;
+        if let Some((next, _)) = entries.last() {
+            *position = *next;
+        }
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
     }
 
-    /// Like [`Self::readdir`], but offers entries one at a time, with each
-    /// entry's position, and advances only past those `take` accepts. The
+    /// Like [`Self::readdir`], but offers entries one at a time, with the
+    /// position after each entry, and advances only past those `take` accepts. The
     /// first entry it refuses (say, because a `getdents` buffer is full)
     /// stays next.
     pub fn readdir_with(
@@ -873,11 +958,11 @@ impl Vfs {
             return Err(Errno::ENOTDIR);
         }
         let mut position = file.offset.lock();
-        for entry in file.inode.entries()?.iter().skip(*position as usize) {
-            if !take(*position, entry) {
+        for (next, entry) in file.inode.entries_from(*position)? {
+            if !take(next, &entry) {
                 break;
             }
-            *position += 1;
+            *position = next;
         }
         Ok(())
     }
@@ -995,8 +1080,12 @@ impl Vfs {
             .ok_or(Errno::ECONNREFUSED)
     }
 
-    pub fn executable(&self, path: &str, credentials: &Credentials) -> FsResult<Arc<dyn Inode>> {
-        let (inode, _) = self.walk(path, credentials)?;
+    pub fn executable(
+        &self,
+        path: &str,
+        credentials: &Credentials,
+    ) -> FsResult<(Arc<dyn Inode>, String)> {
+        let (inode, path) = self.walk(path, credentials)?;
         let permissions = inode.permissions();
         if inode.kind() != InodeKind::File
             || (credentials.uid == 0 && permissions.mode & 0o111 == 0)
@@ -1004,6 +1093,6 @@ impl Vfs {
             return Err(Errno::EACCES);
         }
         permissions.check(credentials, EXECUTE)?;
-        Ok(inode)
+        Ok((inode, path))
     }
 }

@@ -50,7 +50,7 @@ pub extern "sysv64" fn saeos_timer_interrupt_rust(stack_pointer: u64) -> TimerDi
         crate::klog::on_timer_tick();
     }
     let ticks = crate::time::ticks();
-    preempt_from_irq(cpu_idx, stack_pointer, now, Some(ticks))
+    preempt_from_irq(cpu_idx, stack_pointer, now, Some((ticks, from_user)))
 }
 
 /// Reschedule IPI (`0xF0`) entry. Wakes idle APs immediately when work enters
@@ -77,12 +77,15 @@ fn preempt_from_irq(
     cpu_idx: usize,
     stack_pointer: u64,
     now: u64,
-    timer_ticks: Option<u64>,
+    timer: Option<(u64, bool)>,
 ) -> TimerDispatch {
     let selected = with_scheduler(|scheduler| {
-        if let Some(ticks) = timer_ticks {
+        if let Some((ticks, from_user)) = timer {
+            scheduler.sample_mode(cpu_idx, from_user);
             if cpu_idx == 0 {
                 scheduler.wake_expired(ticks);
+                let runnable = scheduler.runnable_count();
+                scheduler.load.tick(ticks, || runnable);
             }
             // Always consume an explicit request, even when the tick alone
             // already asks for a switch.
@@ -205,7 +208,7 @@ pub(super) unsafe fn prepare_switch(
     let cpu = crate::arch::x86_64::percpu::current();
     cpu.pending_on_cpu_release
         .store(outgoing_on_cpu as u64, Ordering::Relaxed);
-    cpu.current_task.store(target.task.0, Ordering::Relaxed);
+    cpu.current_number.store(target.number, Ordering::Relaxed);
     crate::mm::address_space::activate_if_changed(target.address_space)
         .expect("selected address space is not registered");
     crate::arch::x86_64::gdt::set_kernel_stack(target.kernel_stack_top);

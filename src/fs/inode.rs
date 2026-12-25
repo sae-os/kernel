@@ -55,7 +55,14 @@ pub struct Stat {
     pub nlink: u32,
     /// Nanoseconds since the Unix epoch. Zero means unavailable.
     pub mtime_ns: u64,
+    /// The device number of a device node (`device_number`), 0 if it has none.
+    pub rdev: u64,
     pub permissions: Permissions,
+}
+
+/// `makedev`: a device number as in `st_rdev`, with the numbers of Linux.
+pub const fn device_number(major: u64, minor: u64) -> u64 {
+    minor & 0xff | major << 8 | (minor & !0xff) << 12
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +71,9 @@ pub struct DirEntry {
     pub ino: u64,
     pub kind: InodeKind,
 }
+
+/// An object, and the path it was opened with, if any.
+pub type NamedInode = (Arc<dyn Inode>, Option<String>);
 
 pub trait Inode: Send + Sync + Any {
     fn stat(&self) -> Stat;
@@ -136,6 +146,13 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::ENOTDIR)
     }
 
+    /// The entries from `position` on, each with the position after it. A
+    /// directory whose entries come and go must not derive positions from the
+    /// number of entries, or a reader would miss some.
+    fn entries_from(&self, position: u64) -> FsResult<Vec<(u64, DirEntry)>> {
+        Ok((1..).zip(self.entries()?).skip(position as usize).collect())
+    }
+
     /// Create a symbolic link named `name` pointing to `target`.
     fn symlink(
         &self,
@@ -149,6 +166,26 @@ pub trait Inode: Send + Sync + Any {
     /// Read the target path of a symbolic link.
     fn readlink(&self) -> FsResult<String> {
         Err(Errno::EINVAL)
+    }
+
+    /// Like [`Self::readlink`], for a link that not everyone may read.
+    fn readlink_as(&self, _reader: &Credentials) -> FsResult<String> {
+        self.readlink()
+    }
+
+    /// For a link that leads to an object rather than to a path.
+    fn follow(&self, _reader: &Credentials) -> FsResult<Option<NamedInode>> {
+        Ok(None)
+    }
+
+    /// How `/proc/<pid>/fd` names an open file that has no path.
+    fn label(&self) -> String {
+        let ino = self.stat().ino;
+        match self.kind() {
+            InodeKind::Pipe => alloc::format!("pipe:[{ino}]"),
+            InodeKind::Socket => alloc::format!("socket:[{ino}]"),
+            _ => String::from("anon_inode:[device]"),
+        }
     }
 
     /// Create a hard link named `name` in this directory pointing to `target`
@@ -342,6 +379,13 @@ pub fn check_name(name: &str) -> FsResult<()> {
     } else {
         Ok(())
     }
+}
+
+static NEXT_ANONYMOUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// A fresh inode number for a pipe or socket, which have the `fs_id` 0.
+pub fn anonymous_ino() -> u64 {
+    NEXT_ANONYMOUS.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 static NEXT_FS_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);

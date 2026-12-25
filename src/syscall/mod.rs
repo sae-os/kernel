@@ -149,7 +149,7 @@ pub trait ProcessOps {
         _length: u64,
         _protection: Protection,
         _fixed: bool,
-        _inode: alloc::sync::Arc<dyn crate::fs::Inode>,
+        _file: &crate::fs::file::OpenFile,
         _offset: u64,
         _shared: bool,
     ) -> Result<u64, Errno> {
@@ -657,7 +657,7 @@ fn path_at<M: UserMemory>(
     if dirfd == AT_FDCWD {
         return Ok(crate::fs::path::resolve(&context.process.cwd(), &raw));
     }
-    let dir_file = context.files.get(fd(dirfd_raw)?)?;
+    let dir_file = context.files.get_any(fd(dirfd_raw)?)?;
     if dir_file.inode.kind() != crate::fs::InodeKind::Directory {
         return Err(Errno::ENOTDIR);
     }
@@ -1584,7 +1584,7 @@ fn chdir<M: UserMemory>(context: &Context<M>, path_address: u64) -> Result<u64, 
 }
 
 fn fchdir<M: UserMemory>(context: &Context<M>, dirfd_raw: u64) -> Result<u64, Errno> {
-    let dir_file = context.files.get(fd(dirfd_raw)?)?;
+    let dir_file = context.files.get_any(fd(dirfd_raw)?)?;
     if dir_file.inode.kind() != crate::fs::InodeKind::Directory {
         return Err(Errno::ENOTDIR);
     }
@@ -1912,16 +1912,14 @@ fn getdents64<M: UserMemory>(
     let mut too_small = false;
     // Take entries only while they fit, so the next call resumes after the
     // last one returned.
-    context
-        .vfs
-        .readdir_with(context.files, fd, |position, entry| {
-            if encoded.len() + abi::dirent_size(&entry.name) > count {
-                too_small = encoded.is_empty();
-                return false;
-            }
-            abi::encode_dirent(&mut encoded, entry, position + 1);
-            true
-        })?;
+    context.vfs.readdir_with(context.files, fd, |next, entry| {
+        if encoded.len() + abi::dirent_size(&entry.name) > count {
+            too_small = encoded.is_empty();
+            return false;
+        }
+        abi::encode_dirent(&mut encoded, entry, next);
+        true
+    })?;
     if too_small {
         return Err(Errno::EINVAL);
     }
@@ -2083,7 +2081,12 @@ mod kernel {
         fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno> {
             let pid = current_process().ok_or(Errno::ENOSYS)?;
             let mut processes = crate::scheduler::PROCESSES.lock();
-            change.apply(&mut processes.process_mut(pid).ok_or(Errno::ENOSYS)?.credentials)
+            let process = processes.process_mut(pid).ok_or(Errno::ENOSYS)?;
+            let effective = (process.credentials.uid, process.credentials.gid);
+            change.apply(&mut process.credentials)?;
+            // Memory and files may still be from before the change.
+            process.private |= effective != (process.credentials.uid, process.credentials.gid);
+            Ok(())
         }
 
         fn wait(&self, pid: Option<u64>, no_hang: bool) -> Result<Option<(u64, i32)>, Errno> {
@@ -2188,6 +2191,7 @@ mod kernel {
                 let process = processes.process_mut(pid).expect("current process exists");
                 process.has_execed = true;
                 process.credentials.apply_setuid(image.setuid);
+                process.private |= process.credentials.uid != process.credentials.real_uid;
                 process.signals.reset_for_exec();
                 (process.files.clone(), process.signals.ignored_mask())
             };
@@ -2256,7 +2260,7 @@ mod kernel {
             length: u64,
             protection: Protection,
             fixed: bool,
-            inode: alloc::sync::Arc<dyn crate::fs::Inode>,
+            file: &crate::fs::file::OpenFile,
             offset: u64,
             shared: bool,
         ) -> Result<u64, Errno> {
@@ -2266,7 +2270,10 @@ mod kernel {
                 length,
                 protection,
                 fixed,
-                inode,
+                crate::mm::image::ImageFile {
+                    inode: file.inode.clone(),
+                    path: file.path.clone(),
+                },
                 offset,
                 shared,
             )
@@ -2379,7 +2386,7 @@ mod kernel {
         }
 
         fn gettid(&self) -> u64 {
-            crate::scheduler::current().map_or(0, |tid| tid.0)
+            crate::scheduler::current_number()
         }
 
         fn sched_yield(&self) {
@@ -2457,10 +2464,9 @@ mod kernel {
             let clear_tid =
                 (flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0).then_some(child_tidptr);
 
-            let tid = crate::scheduler::spawn_thread(
+            crate::scheduler::spawn_thread(
                 name, frame, fpu, fs_base, parent_tid, child_tid, clear_tid,
-            )?;
-            Ok(tid.0)
+            )
         }
 
         fn futex_wait(
@@ -2479,7 +2485,7 @@ mod kernel {
         }
 
         fn tgkill(&self, tgid: u64, tid: u64, signal: i32) -> Result<(), Errno> {
-            crate::scheduler::tgkill(ProcessId(tgid), crate::task::TaskId(tid), signal)
+            crate::scheduler::tgkill(ProcessId(tgid), tid, signal)
         }
     }
 
