@@ -852,14 +852,15 @@ impl Vfs {
             return Err(Errno::ENOTDIR);
         }
         let mut position = file.offset.lock();
-        let entries = file.inode.entries()?;
-        let remaining: Vec<DirEntry> = entries.into_iter().skip(*position as usize).collect();
-        *position += remaining.len() as u64;
-        Ok(remaining)
+        let entries = file.inode.entries_from(*position)?;
+        if let Some((next, _)) = entries.last() {
+            *position = *next;
+        }
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
     }
 
-    /// Like [`Self::readdir`], but offers entries one at a time, with each
-    /// entry's position, and advances only past those `take` accepts. The
+    /// Like [`Self::readdir`], but offers entries one at a time, with the
+    /// position after each entry, and advances only past those `take` accepts. The
     /// first entry it refuses (say, because a `getdents` buffer is full)
     /// stays next.
     pub fn readdir_with(
@@ -873,11 +874,11 @@ impl Vfs {
             return Err(Errno::ENOTDIR);
         }
         let mut position = file.offset.lock();
-        for entry in file.inode.entries()?.iter().skip(*position as usize) {
-            if !take(*position, entry) {
+        for (next, entry) in file.inode.entries_from(*position)? {
+            if !take(next, &entry) {
                 break;
             }
-            *position += 1;
+            *position = next;
         }
         Ok(())
     }

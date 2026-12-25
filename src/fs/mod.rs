@@ -49,6 +49,7 @@ pub mod lock;
 pub mod path;
 pub(crate) mod physical_tty;
 pub(crate) mod pipe;
+pub mod proc_pid;
 pub mod procfs;
 pub(crate) mod pty;
 pub mod ramfs;

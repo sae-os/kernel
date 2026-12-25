@@ -143,6 +143,13 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::ENOTDIR)
     }
 
+    /// The entries from `position` on, each with the position after it. A
+    /// directory whose entries come and go must not derive positions from the
+    /// number of entries, or a reader would miss some.
+    fn entries_from(&self, position: u64) -> FsResult<Vec<(u64, DirEntry)>> {
+        Ok((1..).zip(self.entries()?).skip(position as usize).collect())
+    }
+
     /// Create a symbolic link named `name` pointing to `target`.
     fn symlink(
         &self,

@@ -1912,16 +1912,14 @@ fn getdents64<M: UserMemory>(
     let mut too_small = false;
     // Take entries only while they fit, so the next call resumes after the
     // last one returned.
-    context
-        .vfs
-        .readdir_with(context.files, fd, |position, entry| {
-            if encoded.len() + abi::dirent_size(&entry.name) > count {
-                too_small = encoded.is_empty();
-                return false;
-            }
-            abi::encode_dirent(&mut encoded, entry, position + 1);
-            true
-        })?;
+    context.vfs.readdir_with(context.files, fd, |next, entry| {
+        if encoded.len() + abi::dirent_size(&entry.name) > count {
+            too_small = encoded.is_empty();
+            return false;
+        }
+        abi::encode_dirent(&mut encoded, entry, next);
+        true
+    })?;
     if too_small {
         return Err(Errno::EINVAL);
     }

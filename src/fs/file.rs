@@ -443,6 +443,11 @@ impl FileTable {
         drop(removed);
     }
 
+    /// How many descriptors fit without growing, in the steps of Linux.
+    pub fn capacity(&self) -> usize {
+        self.slots.lock().len().max(64).next_power_of_two()
+    }
+
     pub fn open_count(&self) -> usize {
         self.slots.lock().iter().flatten().count()
     }

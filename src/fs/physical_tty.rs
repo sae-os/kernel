@@ -420,6 +420,11 @@ impl PhysicalTty {
         }
     }
 
+    #[cfg(not(host_model))]
+    pub(super) fn foreground(&self) -> Option<Job> {
+        self.state.lock().terminal.foreground
+    }
+
     pub(super) fn open_controlling(self: &Arc<Self>) -> Arc<dyn Inode> {
         let stat = Stat {
             ino: (1u64 << 33) + 7,

@@ -306,7 +306,7 @@ pub fn release_reaped_spaces() {
 }
 
 /// The current task's process.
-fn current_process() -> Option<ProcessId> {
+pub fn current_process() -> Option<ProcessId> {
     with_scheduler(|scheduler| {
         scheduler
             .current()

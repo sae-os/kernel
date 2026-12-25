@@ -119,63 +119,66 @@ pub fn mount_devices(boot_info: &BootInfo) {
     #[cfg(feature = "procfs")]
     mount_pseudo(
         "/proc",
-        ProcFs::with_entries({
-            let files: Vec<(&'static str, Generator)> = alloc::vec![
-                ("cmdline", generator(proc_cmdline)),
-                ("cpuinfo", generator(crate::arch::x86_64::smp::proc_text)),
-                (
-                    "interrupts",
-                    generator(crate::arch::x86_64::vectors::proc_text)
-                ),
-                ("meminfo", generator(proc_meminfo)),
-                #[cfg(feature = "user-test")]
-                (
-                    "dynamic-stats",
-                    generator(crate::mm::address_space::dynamic_stats)
-                ),
-                ("mounts", generator(proc_mounts)),
-                ("fb", generator(crate::drivers::fb::proc_text)),
-                #[cfg(feature = "iommu")]
-                ("iommu", generator(crate::arch::x86_64::iommu::proc_text)),
-                ("pci", generator(crate::drivers::pci::proc_text)),
-                (
-                    "pci-drivers",
-                    generator(crate::drivers::pci::proc_text_with_drivers),
-                ),
-                ("sound", generator(crate::sound::proc_text)),
-                #[cfg(feature = "net")]
-                ("netcfg", generator(crate::net::status)),
-            ];
-            let entries: Vec<_> = files
-                .into_iter()
-                .map(|(name, read)| (name, super::procfs::Entry::File(read)))
-                .chain(core::iter::once((
-                    "kmsg",
-                    super::procfs::Entry::Custom {
-                        mode: 0o400,
-                        create: |stat| Arc::new(super::kmsg::ProcKmsg(stat)),
-                    },
-                )))
-                .collect();
-            #[cfg(feature = "sysctl")]
-            let mut settings = crate::sysctl::Registry::default();
-            #[cfg(feature = "sysctl")]
+        ProcFs::with_dynamic(
             {
-                crate::klog::register_settings(&mut settings);
-                crate::pid::register_settings(&mut settings);
-            }
-            #[cfg(feature = "crypto-user-api")]
-            let entries = entries
-                .into_iter()
-                .chain(crate::crypto::global().proc_entries_with(settings))
-                .collect();
-            #[cfg(all(feature = "sysctl", not(feature = "crypto-user-api")))]
-            let entries = entries
-                .into_iter()
-                .chain(core::iter::once(("sys", settings.into_entry())))
-                .collect();
-            entries
-        }),
+                let files: Vec<(&'static str, Generator)> = alloc::vec![
+                    ("cmdline", generator(proc_cmdline)),
+                    ("cpuinfo", generator(crate::arch::x86_64::smp::proc_text)),
+                    (
+                        "interrupts",
+                        generator(crate::arch::x86_64::vectors::proc_text)
+                    ),
+                    ("meminfo", generator(proc_meminfo)),
+                    #[cfg(feature = "user-test")]
+                    (
+                        "dynamic-stats",
+                        generator(crate::mm::address_space::dynamic_stats)
+                    ),
+                    ("mounts", generator(proc_mounts)),
+                    ("fb", generator(crate::drivers::fb::proc_text)),
+                    #[cfg(feature = "iommu")]
+                    ("iommu", generator(crate::arch::x86_64::iommu::proc_text)),
+                    ("pci", generator(crate::drivers::pci::proc_text)),
+                    (
+                        "pci-drivers",
+                        generator(crate::drivers::pci::proc_text_with_drivers),
+                    ),
+                    ("sound", generator(crate::sound::proc_text)),
+                    #[cfg(feature = "net")]
+                    ("netcfg", generator(crate::net::status)),
+                ];
+                let entries: Vec<_> = files
+                    .into_iter()
+                    .map(|(name, read)| (name, super::procfs::Entry::File(read)))
+                    .chain(core::iter::once((
+                        "kmsg",
+                        super::procfs::Entry::Custom {
+                            mode: 0o400,
+                            create: |stat| Arc::new(super::kmsg::ProcKmsg(stat)),
+                        },
+                    )))
+                    .collect();
+                #[cfg(feature = "sysctl")]
+                let mut settings = crate::sysctl::Registry::default();
+                #[cfg(feature = "sysctl")]
+                {
+                    crate::klog::register_settings(&mut settings);
+                    crate::pid::register_settings(&mut settings);
+                }
+                #[cfg(feature = "crypto-user-api")]
+                let entries = entries
+                    .into_iter()
+                    .chain(crate::crypto::global().proc_entries_with(settings))
+                    .collect();
+                #[cfg(all(feature = "sysctl", not(feature = "crypto-user-api")))]
+                let entries = entries
+                    .into_iter()
+                    .chain(core::iter::once(("sys", settings.into_entry())))
+                    .collect();
+                entries
+            },
+            Some(&super::proc_pid::Processes),
+        ),
     );
 }
 

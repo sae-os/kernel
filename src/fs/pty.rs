@@ -33,6 +33,26 @@ fn wake_io() {
     crate::scheduler::wake_io();
 }
 
+/// The device number of a session's controlling terminal, and the foreground
+/// process group there.
+#[cfg(not(host_model))]
+pub(crate) fn controlling_terminal(session: ProcessId) -> Option<(u64, Option<ProcessId>)> {
+    // The directory has the sessions of all terminals, not just of PTYs.
+    let directory = MOUNTED_PTS.lock().clone()?;
+    let (number, foreground) = match directory.sessions.lookup(session)? {
+        ControllingTty::Physical(tty) => {
+            let tty = tty.upgrade()?;
+            (tty.device_number(), tty.foreground())
+        }
+        ControllingTty::Pty(pair) => {
+            let pair = pair.upgrade()?;
+            let foreground = pair.state.lock().terminal.foreground;
+            (pair.device_number(), foreground)
+        }
+    };
+    Some((number, foreground.map(|job| job.group)))
+}
+
 #[cfg(not(host_model))]
 pub(crate) fn detach_session(session: ProcessId) {
     let Some(directory) = MOUNTED_PTS.lock().clone() else {

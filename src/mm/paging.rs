@@ -970,6 +970,31 @@ impl AddressSpace {
         Ok(frame)
     }
 
+    /// How many pages between `start` and `end` are mapped. Skips what a
+    /// missing table would cover, so large unused ranges cost nothing.
+    pub fn resident_pages(&self, start: u64, end: u64) -> u64 {
+        let _guard = self.state.lock();
+        let mut resident = 0;
+        let mut address = start;
+        while address < end.min(FOUR_LEVEL_LIMIT) {
+            let (entries, depth) = walk_entries(self.root, VirtAddr(address));
+            if depth < 4 {
+                let covered = 1u64 << (12 + 9 * (4 - depth));
+                address = (address & !(covered - 1)) + covered;
+                continue;
+            }
+            let table = unsafe { &*table_ptr(PhysFrame(entries[2] & ADDRESS_MASK)) };
+            let first = ((address >> 12) & 0x1ff) as usize;
+            let count = ((end - address) / PAGE_SIZE).min((512 - first) as u64);
+            resident += table.0[first..first + count as usize]
+                .iter()
+                .filter(|&&entry| entry & PRESENT != 0)
+                .count() as u64;
+            address += count * PAGE_SIZE;
+        }
+        resident
+    }
+
     pub fn query(&self, virtual_address: VirtAddr) -> Result<u64, AddressSpaceError> {
         let _guard = self.state.lock();
         self.page_entry_inner(virtual_address)

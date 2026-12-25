@@ -86,6 +86,8 @@ pub fn program_name(path: &str) -> &str {
 #[derive(Debug)]
 pub struct ProcessControlBlock {
     pub id: ProcessId,
+    /// The task that was its first thread. Unlike `id`, never used again.
+    pub serial: TaskId,
     pub parent: Option<ProcessId>,
     pub address_space: Option<AddressSpaceId>,
     pub children: Vec<ProcessId>,
@@ -155,6 +157,7 @@ impl ProcessControlBlock {
     ) -> Self {
         Self {
             id,
+            serial: thread,
             parent,
             address_space,
             children: Vec::new(),
@@ -193,6 +196,10 @@ impl ProcessControlBlock {
     pub fn thread(&self, number: u64) -> Option<TaskId> {
         let index = self.numbers.iter().position(|&own| own == number)?;
         Some(self.threads[index])
+    }
+
+    pub fn thread_numbers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.numbers.iter().copied()
     }
 
     /// Give `thread`, the only one left, the number of the process, as
