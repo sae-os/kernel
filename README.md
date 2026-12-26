@@ -27,8 +27,13 @@ Run Cargo from this directory to load the firmware flags. The kernel and
 three Kani packages share a lockfile. The ELF, ABI and crypto dependencies
 are sibling checkouts under the distribution root.
 
-Run `reuse lint` here. Create your branch and pull request in this repository.
-For linked changes, test the combined workspace and reference the related pull requests.
+Run `reuse lint` here. Send patches to saeos-devel@googlegroups.com as the
+[development guide](https://github.com/sae-os/distribution/blob/main/docs/development.md)
+describes, or open a pull request in this repository. For linked changes, test
+the combined workspace and name the related series or pull requests.
+
+The [MAINTAINERS](https://github.com/sae-os/distribution/blob/main/MAINTAINERS)
+file of the distribution lists who looks after each part of the kernel.
 
 ## Licensing
 
