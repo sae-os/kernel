@@ -432,6 +432,16 @@ mod kernel {
             }
         }
 
+        /// A strict caller must check the allocation itself. The ordinary
+        /// device-aware allocator may legitimately use direct physical DMA.
+        #[cfg(feature = "amdgpu")]
+        pub fn is_translated(&self) -> bool {
+            #[cfg(feature = "iommu")]
+            { self.iommu_mapping.is_some() }
+            #[cfg(not(feature = "iommu"))]
+            { false }
+        }
+
         /// Where the device reads or writes it (IOVA under strict IOMMU, else physical).
         pub fn device_address(&self) -> DmaAddress {
             self.device_addr

@@ -1,14 +1,14 @@
-//! A single boot-time device aperture. Installation precedes user address spaces.
+//! One boot-time device claim with up to two disjoint apertures. Installation precedes user address spaces.
 //! Lock order: KERNEL_MAP_LOCK, then WINDOW. Never allocate heap memory under either.
 use super::*;
 use core::ops::Range;
 use core::sync::atomic::AtomicUsize;
 
-static WINDOW: IrqSpinMutex<Option<Range<u64>>> = IrqSpinMutex::new(None);
+static WINDOW: IrqSpinMutex<[Option<Range<u64>>; 2]> = IrqSpinMutex::new([None, None]);
 pub(super) static ROOTS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn conflicts(va: VirtAddr, pa: Option<u64>) -> bool {
-    WINDOW.lock().as_ref().is_some_and(|r| {
+    WINDOW.lock().iter().flatten().any(|r| {
         r.contains(&va.0.wrapping_sub(KERNEL_VIRT_BASE))
             || pa.is_some_and(|p| r.contains(&(p & ADDRESS_MASK)))
     })
@@ -40,7 +40,12 @@ impl Drop for MmioWindow {
         {
             let _lock = KERNEL_MAP_LOCK.lock();
             restore(self.start, &self.saved);
-            *WINDOW.lock() = None;
+            let mut slots = WINDOW.lock();
+            let slot = slots
+                .iter_mut()
+                .find(|r| r.as_ref().is_some_and(|span| span.start == self.start))
+                .expect("lost protected window");
+            *slot = None;
         }
         perform_kernel_flush(KernelTlbFlush::All);
     }
@@ -131,6 +136,28 @@ pub unsafe fn map_read_write_mmio(base: PhysAddr, len: u64) -> Result<ReadWriteM
     install(pages, PageFlags::MMIO).map(ReadWriteMmio)
 }
 
+/// Atomically protect a register BAR and a bounded slice of device memory.
+/// Dropping either guard keeps the other protected.
+///
+/// # Safety
+/// Both ranges must be exclusively owned, page-aligned device memory with
+/// no live accessors. The caller must enforce device-specific write ordering.
+pub unsafe fn map_mmio_pair(
+    registers: PhysAddr,
+    register_bytes: u64,
+    memory: PhysAddr,
+    memory_bytes: u64,
+) -> Result<(ReadWriteMmio, ReadWriteMmio), &'static str> {
+    let [regs, data] = install_set(
+        [
+            validate_mmio_span(registers, register_bytes)?,
+            validate_mmio_span(memory, memory_bytes)?,
+        ],
+        PageFlags::MMIO,
+    )?;
+    Ok((ReadWriteMmio(regs), ReadWriteMmio(data)))
+}
+
 // Scan kernel leaves, including huge mappings. Only the matching direct-map
 // translation may already exist. Caller holds KERNEL_MAP_LOCK.
 fn alias(table: PhysFrame, shift: u32, prefix: u64, pages: &Range<u64>) -> bool {
@@ -177,6 +204,19 @@ fn previous(pa: u64, target: PageFlags) -> Result<Option<PageFlags>, &'static st
 }
 
 fn install(pages: Range<u64>, target: PageFlags) -> Result<MmioWindow, &'static str> {
+    let [window] = install_set([pages], target)?;
+    Ok(window)
+}
+
+fn install_set<const N: usize>(
+    ranges: [Range<u64>; N],
+    target: PageFlags,
+) -> Result<[MmioWindow; N], &'static str> {
+    if !(1..=2).contains(&N)
+        || (N == 2 && ranges[0].start < ranges[1].end && ranges[1].start < ranges[0].end)
+    {
+        return Err("invalid or overlapping MMIO windows");
+    }
     if !LOWER_HALF_DROPPED.load(Ordering::Acquire) {
         return Err("identity map still active");
     }
@@ -187,45 +227,54 @@ fn install(pages: Range<u64>, target: PageFlags) -> Result<MmioWindow, &'static 
     if cr0 & (1 << 16) == 0 {
         return Err("supervisor write protection disabled");
     }
-    let len = pages.end - pages.start;
-    let mut saved = Vec::new();
-    saved
-        .try_reserve_exact((len / PAGE_SIZE) as usize)
-        .map_err(|_| "cannot allocate MMIO undo log")?;
+    // Allocate every undo log before taking the map lock. No Drop guard
+    // exists until the entire transaction has committed.
+    let mut logs: [Vec<Option<PageFlags>>; N] = core::array::from_fn(|_| Vec::new());
+    for (pages, log) in ranges.iter().zip(&mut logs) {
+        log.try_reserve_exact(((pages.end - pages.start) / PAGE_SIZE) as usize)
+            .map_err(|_| "cannot allocate MMIO undo log")?;
+    }
     let result = {
         let _lock = KERNEL_MAP_LOCK.lock();
-        if ROOTS.load(Ordering::Acquire) != 0 || WINDOW.lock().is_some() {
+        if ROOTS.load(Ordering::Acquire) != 0 || WINDOW.lock().iter().any(Option::is_some) {
             return Err("protected MMIO requires exclusive early boot access");
         }
-        if alias(page_table_frame(), 39, 0xffff_0000_0000_0000, &pages) {
+        if ranges
+            .iter()
+            .any(|pages| alias(page_table_frame(), 39, 0xffff_0000_0000_0000, pages))
+        {
             return Err("device aperture already aliased");
         }
-        let result = pages
-            .clone()
-            .step_by(PAGE_SIZE as usize)
-            .try_for_each(|pa| {
+        let result = ranges.iter().zip(&mut logs).try_for_each(|(pages, saved)| {
+            for pa in pages.clone().step_by(PAGE_SIZE as usize) {
                 let old = previous(pa, target)?;
                 let phys = PhysAddr(pa);
                 unsafe { map_page_locked(phys_to_virt(phys), phys, target, Overwrite::Replace) }
                     .0?;
                 saved.push(old);
-                Ok(())
-            });
+            }
+            Ok::<(), &'static str>(())
+        });
         if result.is_err() {
-            restore(pages.start, &saved);
+            for (pages, log) in ranges.iter().zip(&logs).rev() {
+                restore(pages.start, log);
+            }
         } else {
-            *WINDOW.lock() = Some(pages.clone());
+            for (slot, pages) in WINDOW.lock().iter_mut().zip(&ranges) {
+                *slot = Some(pages.clone());
+            }
         }
         result
     };
     // Splitting a huge leaf can change translations even on allocation failure.
     perform_kernel_flush(KernelTlbFlush::All);
     result?;
-    Ok(MmioWindow {
+    let mut logs = logs.into_iter();
+    Ok(ranges.map(|pages| MmioWindow {
         start: pages.start,
-        len,
-        saved,
-    })
+        len: pages.end - pages.start,
+        saved: logs.next().unwrap(),
+    }))
 }
 
 // Existing 4 KiB slots cannot disappear while the window is held. Restoration
@@ -294,8 +343,24 @@ pub(crate) mod test {
         // An incompatible second translation forces rollback of the first.
         remap_page(second, third, PageFlags::WRITABLE).unwrap();
         assert!(install(pages.clone(), read_only).is_err());
+        let pair = [pa.0..pa.0 + PAGE_SIZE, pa.0 + PAGE_SIZE..third.0];
+        assert!(install_set(pair.clone(), read_only).is_err());
         assert!(previous(pa.0, read_only).unwrap().unwrap().is_writable());
         remap_page(second, PhysAddr(pa.0 + PAGE_SIZE), PageFlags::WRITABLE).unwrap();
+        assert!(install_set([pages.clone(), pair[1].clone()], read_only).is_err());
+        let space = AddressSpace::new().unwrap();
+        assert!(install_set(pair.clone(), read_only).is_err());
+        drop(space);
+        let [a, b] = install_set(pair, read_only).unwrap();
+        assert!(unmap_page(va).is_err());
+        assert!(unmap_page(second).is_err());
+        drop(a);
+        assert!(previous(pa.0, read_only).unwrap().unwrap().is_writable());
+        assert!(install(pa.0..pa.0 + PAGE_SIZE, read_only).is_err());
+        assert!(remap_page(va, PhysAddr(pa.0 + PAGE_SIZE), PageFlags::WRITABLE).is_err());
+        assert!(unmap_page(second).is_err());
+        drop(b);
+        crate::kinfo!("boot-test: paired MMIO rollback and independent release passed");
         let window = ReadOnlyMmio(install(pages.clone(), read_only).unwrap());
         assert_eq!(window.base().0, va.0);
         assert!(remap_page(va, third, PageFlags::WRITABLE).is_err());

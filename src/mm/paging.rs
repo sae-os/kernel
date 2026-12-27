@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "boot-test")]
 pub(crate) use protected::test as protection_test;
+pub use protected::map_mmio_pair;
 pub use protected::{ReadOnlyMmio, ReadWriteMmio, map_read_only_mmio, map_read_write_mmio};
 
 pub use super::mapping_model::{GIGABYTE, KERNEL_VIRT_BASE, TWO_MIB};

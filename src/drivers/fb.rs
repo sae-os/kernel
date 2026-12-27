@@ -269,6 +269,18 @@ static DISPLAYS: IrqSpinMutex<Registry> = IrqSpinMutex::new(Registry {
     finalized: false,
 });
 
+/// Early GPU diagnostics must never borrow storage from the boot console.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn console_outside(start: u64, end: u64) -> bool {
+    let registry = DISPLAYS.lock();
+    let Some(console) = registry.displays.iter().find(|d| d.shares_console) else {
+        return false;
+    };
+    let m = console.mode;
+    m.stride.checked_mul(m.height).and_then(|bytes| m.physical.checked_add(bytes as u64))
+        .is_some_and(|limit| limit > m.physical && (limit <= start || m.physical >= end))
+}
+
 /// Whether firmware already supplied the console's framebuffer.
 #[cfg(feature = "bochs-vbe")]
 pub fn boot_display() -> Option<&'static str> {
