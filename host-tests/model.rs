@@ -178,3 +178,6 @@ mod amdgpu_inventory;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/ucode.rs"]
 mod amdgpu_ucode;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/packets.rs"]
+mod amdgpu_packets;
