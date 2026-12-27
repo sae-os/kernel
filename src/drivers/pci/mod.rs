@@ -191,6 +191,7 @@ mod kernel {
     }
 
     #[cfg(any(
+        feature = "amdgpu",
         feature = "usb-keyboard",
         feature = "usb-mouse",
         feature = "virtio-gpu",
