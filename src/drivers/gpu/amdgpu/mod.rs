@@ -14,6 +14,7 @@
 //! - `irq` (Stage 4F): repeat using IH and remapped MSI.
 //! - `gfx-ring` (Stage 5A): GFX8 RLC/CP_RB0 PM4 ring scratch, write and EOP fence.
 //! - `gfx-irq` (Stage 5B): CP_RB0 EOP interrupts across ring wrap via Tonga IH.
+//! - `compute` (Stage 5C): live multi-workgroup GCN4 compute shader + SDMA interop.
 mod atom_exec;
 mod atombios;
 mod baco;
@@ -71,6 +72,8 @@ enum Mode {
     GfxRing,
     #[cfg(feature = "iommu")]
     GfxIrq,
+    #[cfg(feature = "iommu")]
+    Compute,
 }
 
 impl Mode {
@@ -78,7 +81,13 @@ impl Mode {
         match self {
             Self::Ucode => true,
             #[cfg(feature = "iommu")]
-            Self::Gart | Self::Ring | Self::Copy | Self::Irq | Self::GfxRing | Self::GfxIrq => true,
+            Self::Gart
+            | Self::Ring
+            | Self::Copy
+            | Self::Irq
+            | Self::GfxRing
+            | Self::GfxIrq
+            | Self::Compute => true,
             _ => false,
         }
     }
@@ -93,6 +102,8 @@ fn active_mode() -> Option<Mode> {
         Some("gfx-ring") => Some(Mode::GfxRing),
         #[cfg(feature = "iommu")]
         Some("gfx-irq") => Some(Mode::GfxIrq),
+        #[cfg(feature = "iommu")]
+        Some("compute") => Some(Mode::Compute),
         #[cfg(feature = "iommu")]
         Some("ring") => Some(Mode::Ring),
         #[cfg(feature = "iommu")]

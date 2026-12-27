@@ -2,9 +2,12 @@
 //! Register sequences: Linux v6.12 gfx_v8_0.c, gfx_8_0_{d,sh_mask,enum}.h, and
 //! amdgpu_rlc.c. Single producer, BAR5 WPTR (no doorbells), VMID0 only.
 use super::{
-    gart::{GFX_RING_OFF, Res, Session},
+    gart::{COMPUTE_DST, GFX_RING_OFF, INTERMEDIATE, Res, SHADER_OFF, Session},
     packets::*,
-    pm4::{CommandBuf, GFX_ALIGN_WORDS, GFX_RING_WORDS, NOP_PAD, padded_span},
+    pm4::{
+        COMPUTE_SHADER, CommandBuf, GFX_ALIGN_WORDS, GFX_RING_WORDS, MAX_COMPUTE_WORDS, NOP_PAD,
+        WORKGROUP_SIZE, compute_word, padded_span,
+    },
     *,
 };
 use crate::mm::dma::DmaBuffer;
@@ -164,8 +167,10 @@ fn init_golden_and_constants(s: &Session<'_>) -> Res<()> {
     s.write(SH_STATIC_MEM_CONFIG, 1 | (1 << 1) | (3 << 3))?;
     s.write(SRBM_GFX_CNTL, 0)?;
     // VMID0: MTYPE_UC (3) default & APE1, unaligned flat/shader memory mode (3).
+    // Place LDS/scratch apertures at 0x6000<<48 so 40-bit VRAM/GART addresses
+    // route to global GPUVM for FLAT load/store instructions.
     s.write(SH_MEM_CONFIG, (3 << 8) | (3 << 5) | (3 << 3))?;
-    s.write(SH_MEM_BASES, 0)?;
+    s.write(SH_MEM_BASES, 0x6000_6000)?;
     s.write(SH_MEM_APE1_BASE, 1)?;
     s.write(SH_MEM_APE1_LIMIT, 0)?;
 
@@ -349,11 +354,153 @@ impl GfxRing<'_, '_> {
         Ok(())
     }
 
+    fn stage_shader(&self) -> Res<u64> {
+        for (i, &word) in COMPUTE_SHADER.iter().enumerate() {
+            if !self.s.data.write32(SHADER_OFF + (i as u64) * 4, word) {
+                return Err("short compute shader VRAM window");
+            }
+        }
+        if !scratch::sync(&self.s.regs) {
+            return Err("compute shader publish failed");
+        }
+        for (i, &word) in COMPUTE_SHADER.iter().enumerate() {
+            if self.s.data.read32(SHADER_OFF + (i as u64) * 4) != Some(word) {
+                return Err("compute shader readback mismatch");
+            }
+        }
+        Ok(self.s.base + SHADER_OFF)
+    }
+
+    fn test_compute(&mut self) -> Res<()> {
+        let in_word = |i: u32| i.wrapping_mul(0x27d4_eb2d) ^ 0xa5a5_5a5a ^ (i << 13);
+        let shader_va = self.stage_shader()?;
+        let vram_a = self.s.base + INTERMEDIATE;
+        let vram_b = self.s.base + COMPUTE_DST;
+        self.handler = Some(ih::Handler::start_gfx(self.s)?);
+
+        // Pass 1: SDMA0 host SRC -> VRAM A -> GCN4 compute shader -> VRAM B -> SDMA0 host DST.
+        let vram_words = MAX_COMPUTE_WORDS;
+        let vram_groups = vram_words / WORKGROUP_SIZE;
+        let seed1 = 0x1357_9bdfu32;
+        self.s.src.sync_for_cpu();
+        self.s.dst.sync_for_cpu();
+        for (i, chunk) in self
+            .s
+            .src
+            .as_mut_slice()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            chunk.copy_from_slice(&in_word(i as u32).to_le_bytes());
+        }
+        self.s.dst.as_mut_slice().fill(0x6b);
+        for off in (0..65536u64).step_by(4) {
+            if !self.s.data.write32(INTERMEDIATE + off, 0xabab_abab)
+                || !self.s.data.write32(COMPUTE_DST + off, 0xcdcd_cdcd)
+            {
+                return Err("short compute VRAM buffer");
+            }
+        }
+        if !scratch::sync(&self.s.regs) {
+            return Err("compute VRAM poison flush failed");
+        }
+        self.s.src.sync_for_device();
+        self.s.dst.sync_for_device();
+
+        sdma::copy_polled(self.s, SRC, vram_a, 65536)?;
+        let mut cmd = CommandBuf::new();
+        cmd.dispatch_compute(shader_va, vram_a, vram_b, seed1, vram_words)?;
+        self.submit(&mut cmd, true)?;
+        wait_gfx_idle(self.s)?;
+        sdma::copy_polled(self.s, vram_b, DST, 65536)?;
+
+        self.s.dst.sync_for_cpu();
+        for (i, chunk) in self.s.dst.as_slice().as_chunks::<4>().0.iter().enumerate() {
+            let got = u32::from_le_bytes(*chunk);
+            let want = compute_word(in_word(i as u32), i as u32, seed1);
+            if got != want {
+                crate::kerror!(
+                    "amdgpu: compute vram mismatch word={} got={:#x} want={:#x}",
+                    i,
+                    got,
+                    want
+                );
+                return Err("compute VRAM verification failed");
+            }
+        }
+        crate::kinfo!(
+            "amdgpu: GFX0 compute pass=vram words={} groups={} seed={:#x} sdma=ok mismatches=0",
+            vram_words,
+            vram_groups,
+            seed1
+        );
+
+        // Pass 2: Direct VRAM A (+256) -> VT-d Host GART DST (+256) with 0x6b guard bands.
+        let guard_bytes = 256usize;
+        let guard_words = (guard_bytes / 4) as u32;
+        let gart_words = 16128u32;
+        let gart_groups = gart_words / WORKGROUP_SIZE;
+        let gart_bytes = (gart_words as usize) * 4;
+        let seed2 = 0x2468_ace1u32;
+        self.s.dst.sync_for_cpu();
+        self.s.dst.as_mut_slice().fill(0x6b);
+        self.s.dst.sync_for_device();
+
+        let mut cmd = CommandBuf::new();
+        cmd.dispatch_compute(
+            shader_va,
+            vram_a + guard_bytes as u64,
+            DST + guard_bytes as u64,
+            seed2,
+            gart_words,
+        )?;
+        self.submit(&mut cmd, true)?;
+        wait_gfx_idle(self.s)?;
+
+        self.s.dst.sync_for_cpu();
+        let dst = self.s.dst.as_slice();
+        if dst[..guard_bytes].iter().any(|&b| b != 0x6b)
+            || dst[guard_bytes + gart_bytes..].iter().any(|&b| b != 0x6b)
+        {
+            crate::kerror!("amdgpu: compute gart guard band corrupted");
+            return Err("compute GART guard verification failed");
+        }
+        for (i, chunk) in dst[guard_bytes..guard_bytes + gart_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let got = u32::from_le_bytes(*chunk);
+            let want = compute_word(in_word(guard_words + i as u32), i as u32, seed2);
+            if got != want {
+                crate::kerror!(
+                    "amdgpu: compute gart mismatch word={} got={:#x} want={:#x}",
+                    i,
+                    got,
+                    want
+                );
+                return Err("compute GART verification failed");
+            }
+        }
+        crate::kinfo!(
+            "amdgpu: GFX0 compute pass=gart words={} groups={} seed={:#x} guards=ok mismatches=0",
+            gart_words,
+            gart_groups,
+            seed2
+        );
+        Ok(())
+    }
+
     fn test(&mut self, mode: Mode) -> Res<()> {
         self.start()?;
         self.test_ring()?;
-        if mode == Mode::GfxIrq {
-            self.test_irq()?;
+        match mode {
+            Mode::GfxIrq => self.test_irq()?,
+            Mode::Compute => self.test_compute()?,
+            _ => {}
         }
         Ok(())
     }
@@ -367,13 +514,17 @@ pub(super) fn run(s: &mut Session<'_>, mode: Mode) -> Res<()> {
         handler: None,
     };
     let result = ring.test(mode);
-    let expected_traps = if mode == Mode::GfxIrq && result.is_ok() {
-        Some(IRQ_WRAP_SUBMISSIONS)
+    let expected_submissions = if result.is_ok() {
+        match mode {
+            Mode::GfxIrq => Some(IRQ_WRAP_SUBMISSIONS),
+            Mode::Compute => Some(2),
+            _ => None,
+        }
     } else {
         None
     };
     let s = ring.s;
-    let stopped = match (ring.handler, expected_traps) {
+    let stopped = match (ring.handler, expected_submissions) {
         (Some(h), Some(n)) => Some(h.stop_gfx(s, n)),
         (Some(_), None) => Some(ih::disable(s)),
         (None, _) => None,

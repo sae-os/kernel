@@ -387,7 +387,7 @@ impl CommandBuf {
         )?;
         self.set_sh_reg(
             COMPUTE_PGM_RSRC1_REG,
-            &[COMPUTE_PGM_RSRC1, COMPUTE_PGM_RSRC2],
+            &[COMPUTE_PGM_RSRC1, COMPUTE_PGM_RSRC2, 0],
             true,
         )?;
         self.set_sh_reg(

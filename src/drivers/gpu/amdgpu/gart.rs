@@ -7,7 +7,9 @@ use paging::ReadWriteMmio;
 
 const TABLE: u64 = 244 << 20;
 pub(super) const INTERMEDIATE: u64 = 0x10000;
+pub(super) const COMPUTE_DST: u64 = 0x20000;
 pub(super) const GFX_RING_OFF: u64 = 0x30000;
+pub(super) const SHADER_OFF: u64 = 0x40000;
 pub(super) struct Session<'a> {
     pub device: &'a PciDevice,
     pub regs: ReadWriteMmio,
@@ -239,8 +241,8 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) ->
         wb: buffer(device, 4096, DmaAccess::READ_WRITE)?,
         src: buffer(device, 65536, DmaAccess::READ_ONLY)?,
         dst: buffer(device, 65536, DmaAccess::WRITE_ONLY)?,
-        gfx_active: matches!(mode, Mode::GfxRing | Mode::GfxIrq),
-        ih: if matches!(mode, Mode::Irq | Mode::GfxIrq) {
+        gfx_active: matches!(mode, Mode::GfxRing | Mode::GfxIrq | Mode::Compute),
+        ih: if matches!(mode, Mode::Irq | Mode::GfxIrq | Mode::Compute) {
             Some(buffer(device, 8192, DmaAccess::READ_WRITE)?)
         } else {
             None
@@ -259,7 +261,7 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) ->
     let result = session.setup(layout).and_then(|()| match mode {
         Mode::Gart => Ok(()),
         Mode::Ring | Mode::Copy | Mode::Irq => sdma::run(&mut session, mode),
-        Mode::GfxRing | Mode::GfxIrq => gfx8::run(&mut session, mode),
+        Mode::GfxRing | Mode::GfxIrq | Mode::Compute => gfx8::run(&mut session, mode),
         _ => Err("unsupported queue mode"),
     });
     if let Err(reason) = session.shutdown() {

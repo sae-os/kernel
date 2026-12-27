@@ -224,6 +224,32 @@ impl Queue<'_, '_> {
         Ok(())
     }
 }
+fn halt(s: &Session<'_>) -> Res<()> {
+    s.change(0x3480, 1, 0)?;
+    s.change(0x348a, 1, 0)?;
+    s.change(0x3412, 0, 1)?;
+    s.wait(0x3412, 1, 1)?;
+    s.idle()
+}
+
+pub(super) fn copy_polled(s: &mut Session<'_>, src: u64, dst: u64, bytes: usize) -> Res<()> {
+    let packet = copy(src, dst, bytes)?;
+    s.wb.sync_for_cpu();
+    s.wb.as_mut_slice()[0..4].fill(0);
+    s.wb.as_mut_slice()[32..36].fill(0);
+    s.wb.sync_for_device();
+    let mut q = Queue {
+        s,
+        wptr: 0,
+        seq: 0,
+        handler: None,
+    };
+    let result = q.start().and_then(|()| q.submit(&packet));
+    let s = q.s;
+    halt(s)?;
+    result
+}
+
 pub(super) fn run(s: &mut Session<'_>, mode: Mode) -> Res<()> {
     let mut q = Queue {
         s,
@@ -236,11 +262,7 @@ pub(super) fn run(s: &mut Session<'_>, mode: Mode) -> Res<()> {
     // every mapping until both engines and the controller are idle.
     let s = q.s;
     let stopped = q.handler.map(|h| h.stop(s)).transpose();
-    s.change(0x3480, 1, 0)?;
-    s.change(0x348a, 1, 0)?;
-    s.change(0x3412, 0, 1)?;
-    s.wait(0x3412, 1, 1)?;
-    s.idle()?;
+    halt(s)?;
     stopped?;
     result
 }
