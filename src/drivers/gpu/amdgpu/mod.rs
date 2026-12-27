@@ -12,6 +12,8 @@
 //! - `ring` (Stage 4D): one polled SDMA write and fence.
 //! - `copy` (Stage 4E): polled VRAM round trips and ring wrap.
 //! - `irq` (Stage 4F): repeat using IH and remapped MSI.
+//! - `gfx-ring` (Stage 5A): GFX8 RLC/CP_RB0 PM4 ring scratch, write and EOP fence.
+//! - `gfx-irq` (Stage 5B): CP_RB0 EOP interrupts across ring wrap via Tonga IH.
 mod atom_exec;
 mod atombios;
 mod baco;
@@ -19,12 +21,16 @@ mod firmware;
 #[cfg(feature = "iommu")]
 mod gart;
 #[cfg(feature = "iommu")]
+mod gfx8;
+#[cfg(feature = "iommu")]
 mod ih;
 mod inventory;
 #[cfg(feature = "iommu")]
 mod packets;
 mod pci;
 mod pins;
+#[cfg(feature = "iommu")]
+mod pm4;
 mod registers;
 mod scratch;
 #[cfg(feature = "iommu")]
@@ -61,6 +67,10 @@ enum Mode {
     Copy,
     #[cfg(feature = "iommu")]
     Irq,
+    #[cfg(feature = "iommu")]
+    GfxRing,
+    #[cfg(feature = "iommu")]
+    GfxIrq,
 }
 
 impl Mode {
@@ -68,7 +78,7 @@ impl Mode {
         match self {
             Self::Ucode => true,
             #[cfg(feature = "iommu")]
-            Self::Gart | Self::Ring | Self::Copy | Self::Irq => true,
+            Self::Gart | Self::Ring | Self::Copy | Self::Irq | Self::GfxRing | Self::GfxIrq => true,
             _ => false,
         }
     }
@@ -79,6 +89,10 @@ fn active_mode() -> Option<Mode> {
         Some("probe") => Some(Mode::Probe),
         Some("discover") => Some(Mode::Discover),
         Some("vbios") => Some(Mode::Vbios),
+        #[cfg(feature = "iommu")]
+        Some("gfx-ring") => Some(Mode::GfxRing),
+        #[cfg(feature = "iommu")]
+        Some("gfx-irq") => Some(Mode::GfxIrq),
         #[cfg(feature = "iommu")]
         Some("ring") => Some(Mode::Ring),
         #[cfg(feature = "iommu")]

@@ -16,11 +16,15 @@ fn interrupt(_: u8) {
     DELIVERY.fetch_add(1, Ordering::Release);
 }
 
+const CP_INT_CNTL_RING0: u64 = 0x306a;
+const TIME_STAMP_INT_ENABLE: u32 = 1 << 26;
+
 // tonga_ih_disable_interrupts clears both pointers after masking the ring.
 // Disabling only RB_ENABLE and ENABLE_INTR left IH_BUSY asserted on this board.
 // Keep all mappings live until both the hardware drain and idle checks pass.
 pub(super) fn disable(s: &Session<'_>) -> Res<()> {
     s.change(0x3404, 1, 0)?;
+    s.change(CP_INT_CNTL_RING0, TIME_STAMP_INT_ENABLE, 0)?;
     s.change(0xe30, 0x20001, 0)?;
     s.write(0xe32, 0)?;
     s.write(0xe33, 0)?;
@@ -32,10 +36,12 @@ pub(super) fn disable(s: &Session<'_>) -> Res<()> {
 pub(super) struct Handler {
     msi: Msi,
     consumed: u32,
+    rptr: u32,
+    iv_count: u32,
 }
 
 impl Handler {
-    pub fn start(s: &Session<'_>) -> Res<Self> {
+    fn arm(s: &Session<'_>) -> Res<Self> {
         let buf = s.ih.as_ref().ok_or("missing IH allocation")?;
         if crate::arch::x86_64::percpu::online_count() < 2 {
             return Err("IH requires an online AP");
@@ -61,9 +67,23 @@ impl Handler {
         let control = 0x80200100 | (10 << 1);
         s.write(0xe30, control)?;
         s.write(0xe30, control | 0x20001)?;
-        s.change(0x3404, 0, 1)?;
         crate::kinfo!("amdgpu: IH vector={} remapped=1 target=1", msi.vector());
-        Ok(Self { msi, consumed: 0 })
+        Ok(Self {
+            msi,
+            consumed: 0,
+            rptr: 0,
+            iv_count: 0,
+        })
+    }
+    pub fn start(s: &Session<'_>) -> Res<Self> {
+        let h = Self::arm(s)?;
+        s.change(0x3404, 0, 1)?;
+        Ok(h)
+    }
+    pub fn start_gfx(s: &Session<'_>) -> Res<Self> {
+        let h = Self::arm(s)?;
+        s.change(CP_INT_CNTL_RING0, 0, TIME_STAMP_INT_ENABLE)?;
+        Ok(h)
     }
     pub fn wait(&mut self, s: &Session<'_>, seq: u32) -> Res<()> {
         let buf = s.ih.as_ref().ok_or("missing IH ring")?;
@@ -91,6 +111,8 @@ impl Handler {
                     return Err("unexpected interrupt vector");
                 }
                 self.consumed = count;
+                self.rptr = next;
+                self.iv_count += 1;
                 buf.sync_for_device();
                 s.write(0xe32, next)?;
                 return Ok(());
@@ -103,6 +125,69 @@ impl Handler {
             s.read(0xe33)?,
             s.read(0xe32)?,
             sdma::observe(&s.wb, 32)
+        );
+        Err("GPU interrupt timeout")
+    }
+    fn drain_gfx_ivs(&mut self, s: &Session<'_>) -> Res<u32> {
+        let buf = s.ih.as_ref().ok_or("missing IH ring")?;
+        buf.sync_for_cpu();
+        let wptr = sdma::observe(buf, 4096);
+        if wptr >= 4096 || (wptr & 15) != 0 {
+            crate::kerror!("amdgpu: invalid IH wptr={:#x}", wptr);
+            return Err("invalid IH write pointer");
+        }
+        let mut drained = 0u32;
+        while self.rptr != wptr {
+            let off = self.rptr as usize;
+            let source = sdma::observe(buf, off) & 255;
+            let context = sdma::observe(buf, off + 4) & 0xfffffff;
+            let ring = sdma::observe(buf, off + 8) & 255;
+            if source != 181 || context != 0 || ring != 0 {
+                crate::kerror!(
+                    "amdgpu: unexpected GFX IV rptr={:#x} wptr={:#x} src={} context={} ring={}",
+                    self.rptr,
+                    wptr,
+                    source,
+                    context,
+                    ring
+                );
+                return Err("unexpected interrupt vector");
+            }
+            self.rptr = (self.rptr + 16) & 4095;
+            self.iv_count += 1;
+            drained += 1;
+        }
+        if drained > 0 {
+            buf.sync_for_device();
+            s.write(0xe32, self.rptr)?;
+        }
+        Ok(drained)
+    }
+    pub fn wait_gfx_eop(&mut self, s: &Session<'_>, seq: u64) -> Res<()> {
+        let start_delivery = DELIVERY.load(Ordering::Acquire);
+        let mut got_iv = false;
+        for _ in 0..40000 {
+            let delivered = DELIVERY.load(Ordering::Acquire) > start_delivery;
+            if delivered && self.drain_gfx_ivs(s)? > 0 {
+                got_iv = true;
+            }
+            let fence = u64::from(sdma::observe(&s.wb, packets::GFX_FENCE_OFF))
+                | (u64::from(sdma::observe(&s.wb, packets::GFX_FENCE_OFF + 4)) << 32);
+            if got_iv && fence == seq {
+                // Drain any trailing EOP IV written concurrently with the final fence store.
+                let _ = self.drain_gfx_ivs(s)?;
+                self.consumed = DELIVERY.load(Ordering::Acquire);
+                return Ok(());
+            }
+            tsc::delay_us(5);
+        }
+        crate::kerror!(
+            "amdgpu: GFX IH timeout seq={} deliv={} ivs={} wptr={:#x} rptr={:#x}",
+            seq,
+            DELIVERY.load(Ordering::Acquire),
+            self.iv_count,
+            s.read(0xe33)?,
+            s.read(0xe32)?
         );
         Err("GPU interrupt timeout")
     }
@@ -126,6 +211,37 @@ impl Handler {
         crate::kinfo!(
             "amdgpu: IH traps={} source=224 ring=0 ack=ok msi=off",
             self.consumed
+        );
+        Ok(())
+    }
+    pub fn stop_gfx(mut self, s: &Session<'_>, expected_submissions: u32) -> Res<()> {
+        s.change(CP_INT_CNTL_RING0, TIME_STAMP_INT_ENABLE, 0)?;
+        s.wait(0x2004, 1 << 31, 0)?;
+        s.idle()?;
+        let _ = self.drain_gfx_ivs(s)?;
+        let final_ptr = self.rptr;
+        s.wait(0xe32, 0x3fffc, final_ptr)?;
+        s.wait(0xe33, 0x3fffd, final_ptr)?;
+        let msis_before = DELIVERY.load(Ordering::Acquire);
+        crate::kinfo!(
+            "amdgpu: IH drained traps={} msis={} rptr={} wptr={}",
+            self.iv_count,
+            msis_before,
+            final_ptr,
+            final_ptr
+        );
+        disable(s)?;
+        self.msi.quiesce();
+        let msis_after = DELIVERY.load(Ordering::Acquire);
+        if msis_after != msis_before
+            || msis_after < expected_submissions
+            || self.iv_count < expected_submissions
+        {
+            return Err("IH completion count mismatch");
+        }
+        crate::kinfo!(
+            "amdgpu: IH traps={} source=181 ring=0 ack=ok msi=off",
+            self.iv_count
         );
         Ok(())
     }

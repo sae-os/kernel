@@ -6,6 +6,10 @@ pub(super) const WB: u64 = GART + 4096;
 pub(super) const SRC: u64 = GART + 0x10000;
 pub(super) const DST: u64 = GART + 0x20000;
 pub(super) const RING_WORDS: usize = 1024;
+pub(super) const GFX_RPTR_OFF: usize = 0x40;
+pub(super) const GFX_WPTR_POLL_OFF: usize = 0x48;
+pub(super) const GFX_MARKER_OFF: usize = 0x50;
+pub(super) const GFX_FENCE_OFF: usize = 0x60;
 
 pub(super) fn pte(iova: u64, read: bool, write: bool) -> Result<u64, &'static str> {
     if (!read && !write) || iova >= 1 << 39 || iova & 4095 != 0 {
