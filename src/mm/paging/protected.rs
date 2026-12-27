@@ -14,23 +14,92 @@ pub(super) fn conflicts(va: VirtAddr, pa: Option<u64>) -> bool {
     })
 }
 
-#[must_use]
-pub struct ReadOnlyMmio {
+struct MmioWindow {
     start: u64,
+    len: u64,
     // Previous translations normalized to 4 KiB leaves. Splits remain on release.
     saved: Vec<Option<PageFlags>>,
 }
 
-impl ReadOnlyMmio {
-    pub fn base(&self) -> VirtAddr {
+impl MmioWindow {
+    fn base(&self) -> VirtAddr {
         phys_to_virt(PhysAddr(self.start))
+    }
+
+    fn read32(&self, offset: u64) -> Option<u32> {
+        if offset & 3 != 0 || offset.checked_add(4)? > self.len {
+            return None;
+        }
+        // SAFETY: the window exclusively owns `[start, start + len)` for its lifetime.
+        Some(unsafe { core::ptr::read_volatile((self.base().0 + offset) as *const u32) })
     }
 }
 
-/// # Safety
-/// The caller must exclusively own a page-aligned device BAR with no active
-/// accessors. The mapping must outlive all register accesses.
-pub unsafe fn map_read_only_mmio(base: PhysAddr, len: u64) -> Result<ReadOnlyMmio, &'static str> {
+impl Drop for MmioWindow {
+    fn drop(&mut self) {
+        {
+            let _lock = KERNEL_MAP_LOCK.lock();
+            restore(self.start, &self.saved);
+            *WINDOW.lock() = None;
+        }
+        perform_kernel_flush(KernelTlbFlush::All);
+    }
+}
+
+#[must_use]
+pub struct ReadOnlyMmio(MmioWindow);
+
+impl ReadOnlyMmio {
+    pub fn base(&self) -> VirtAddr {
+        self.0.base()
+    }
+
+    pub fn len(&self) -> u64 {
+        self.0.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.len == 0
+    }
+
+    pub fn read32(&self, offset: u64) -> Option<u32> {
+        self.0.read32(offset)
+    }
+}
+
+#[must_use]
+pub struct ReadWriteMmio(MmioWindow);
+
+impl ReadWriteMmio {
+    pub fn base(&self) -> VirtAddr {
+        self.0.base()
+    }
+
+    pub fn len(&self) -> u64 {
+        self.0.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.len == 0
+    }
+
+    pub fn read32(&self, offset: u64) -> Option<u32> {
+        self.0.read32(offset)
+    }
+
+    pub fn write32(&self, offset: u64, value: u32) -> bool {
+        if offset & 3 != 0 || offset.checked_add(4).is_none_or(|end| end > self.0.len) {
+            return false;
+        }
+        // SAFETY: `ReadWriteMmio` maps `[start, start + len)` writable and uncacheable.
+        unsafe {
+            core::ptr::write_volatile((self.base().0 + offset) as *mut u32, value);
+        }
+        true
+    }
+}
+
+fn validate_mmio_span(base: PhysAddr, len: u64) -> Result<Range<u64>, &'static str> {
     let pages = mapping_model::mmio_pages(base.0, len, layout::DIRECT_MAP_LIMIT)?;
     if pages.start != base.0 || len != pages.end - pages.start || pages.start == 0 {
         return Err("expected whole device pages");
@@ -42,7 +111,24 @@ pub unsafe fn map_read_only_mmio(base: PhysAddr, len: u64) -> Result<ReadOnlyMmi
     }) {
         return Err("device aperture overlaps system memory");
     }
-    install(pages, PageFlags::MMIO_READ_ONLY)
+    Ok(pages)
+}
+
+/// # Safety
+/// The caller must exclusively own a page-aligned device BAR with no active
+/// accessors. The mapping must outlive all register accesses.
+pub unsafe fn map_read_only_mmio(base: PhysAddr, len: u64) -> Result<ReadOnlyMmio, &'static str> {
+    let pages = validate_mmio_span(base, len)?;
+    install(pages, PageFlags::MMIO_READ_ONLY).map(ReadOnlyMmio)
+}
+
+/// # Safety
+/// The caller must exclusively own a page-aligned device BAR with no active
+/// accessors and ensure writes target only reviewed registers. The mapping
+/// must outlive all register accesses.
+pub unsafe fn map_read_write_mmio(base: PhysAddr, len: u64) -> Result<ReadWriteMmio, &'static str> {
+    let pages = validate_mmio_span(base, len)?;
+    install(pages, PageFlags::MMIO).map(ReadWriteMmio)
 }
 
 // Scan kernel leaves, including huge mappings. Only the matching direct-map
@@ -90,7 +176,7 @@ fn previous(pa: u64, target: PageFlags) -> Result<Option<PageFlags>, &'static st
     Ok(Some(PageFlags(flags)))
 }
 
-fn install(pages: Range<u64>, target: PageFlags) -> Result<ReadOnlyMmio, &'static str> {
+fn install(pages: Range<u64>, target: PageFlags) -> Result<MmioWindow, &'static str> {
     if !LOWER_HALF_DROPPED.load(Ordering::Acquire) {
         return Err("identity map still active");
     }
@@ -101,9 +187,10 @@ fn install(pages: Range<u64>, target: PageFlags) -> Result<ReadOnlyMmio, &'stati
     if cr0 & (1 << 16) == 0 {
         return Err("supervisor write protection disabled");
     }
+    let len = pages.end - pages.start;
     let mut saved = Vec::new();
     saved
-        .try_reserve_exact(((pages.end - pages.start) / PAGE_SIZE) as usize)
+        .try_reserve_exact((len / PAGE_SIZE) as usize)
         .map_err(|_| "cannot allocate MMIO undo log")?;
     let result = {
         let _lock = KERNEL_MAP_LOCK.lock();
@@ -134,8 +221,9 @@ fn install(pages: Range<u64>, target: PageFlags) -> Result<ReadOnlyMmio, &'stati
     // Splitting a huge leaf can change translations even on allocation failure.
     perform_kernel_flush(KernelTlbFlush::All);
     result?;
-    Ok(ReadOnlyMmio {
+    Ok(MmioWindow {
         start: pages.start,
+        len,
         saved,
     })
 }
@@ -156,17 +244,6 @@ fn restore(start: u64, saved: &[Option<PageFlags>]) {
                 }
             }
         }
-    }
-}
-
-impl Drop for ReadOnlyMmio {
-    fn drop(&mut self) {
-        {
-            let _lock = KERNEL_MAP_LOCK.lock();
-            restore(self.start, &self.saved);
-            *WINDOW.lock() = None;
-        }
-        perform_kernel_flush(KernelTlbFlush::All);
     }
 }
 
@@ -219,7 +296,7 @@ pub(crate) mod test {
         assert!(install(pages.clone(), read_only).is_err());
         assert!(previous(pa.0, read_only).unwrap().unwrap().is_writable());
         remap_page(second, PhysAddr(pa.0 + PAGE_SIZE), PageFlags::WRITABLE).unwrap();
-        let window = install(pages, read_only).unwrap();
+        let window = ReadOnlyMmio(install(pages.clone(), read_only).unwrap());
         assert_eq!(window.base().0, va.0);
         assert!(remap_page(va, third, PageFlags::WRITABLE).is_err());
         assert!(remap_page(phys_to_virt(third), pa, PageFlags::WRITABLE).is_err());
@@ -236,9 +313,19 @@ pub(crate) mod test {
         SCRATCH.store(0, Ordering::Release);
         assert_eq!(unsafe { ptr.read_volatile() }, 17);
         drop(window);
+        // Exercise bounded read-write guard on the same disposable write-back pages.
+        let rw = ReadWriteMmio(install(pages, PageFlags::WRITABLE).unwrap());
+        assert_eq!(rw.len(), 2 * PAGE_SIZE);
+        assert!(rw.write32(0, 0x1234_5678));
+        assert_eq!(rw.read32(0), Some(0x1234_5678));
+        assert!(!rw.write32(2, 0));
+        assert!(!rw.write32(2 * PAGE_SIZE, 0));
+        assert!(remap_page(va, third, PageFlags::WRITABLE).is_err());
+        assert!(unmap_page(va).is_err());
+        drop(rw);
         unsafe { ptr.write_volatile(42) };
         assert_eq!(unsafe { ptr.read_volatile() }, 42);
         frame::release_contiguous(block, order);
-        crate::kinfo!("boot-test: MMIO write protection, aliases and rollback passed");
+        crate::kinfo!("boot-test: MMIO write protection, RW guard, aliases and rollback passed");
     }
 }
