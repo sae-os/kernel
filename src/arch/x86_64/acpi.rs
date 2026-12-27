@@ -3,6 +3,8 @@
 //! This module intentionally uses fixed-size arrays and raw physical pointers:
 //! APIC setup happens before the kernel heap is initialized.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
 const MAX_IOAPICS: usize = 8;
 const MAX_OVERRIDES: usize = 16;
@@ -10,6 +12,26 @@ const MAX_CPUS: usize = super::percpu::MAX_CPUS;
 
 const ACPI2_GUID: super::uefi::proto::EfiGuid = super::uefi::proto::EFI_ACPI_20_TABLE_GUID;
 const ACPI1_GUID: super::uefi::proto::EfiGuid = super::uefi::proto::EFI_ACPI_TABLE_GUID;
+
+static BOOT_RSDP: AtomicU64 = AtomicU64::new(0);
+
+/// Record the boot-discovered RSDP physical address for later driver lookups.
+pub fn set_rsdp(address: Option<u64>) {
+    BOOT_RSDP.store(address.unwrap_or(0), Ordering::Release);
+}
+
+/// Return the boot-discovered RSDP physical address, if present.
+pub fn rsdp_addr() -> Option<u64> {
+    let addr = BOOT_RSDP.load(Ordering::Acquire);
+    (addr != 0).then_some(addr)
+}
+
+/// Locate an ACPI table by 4-byte signature using the saved boot RSDP.
+pub fn find_boot_table(signature: &[u8; 4]) -> Option<alloc::vec::Vec<u8>> {
+    let rsdp = rsdp_addr()?;
+    // SAFETY: `BOOT_RSDP` is set once from firmware-supplied boot_info.rsdp_addr.
+    unsafe { find_table(rsdp, signature) }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CpuInfo {

@@ -3,8 +3,8 @@
 //! sizing works), empty slots read 0xFFFF, and decoding during a BAR write
 //! is recorded.
 
-use crate::pci::config::{Address, COMMAND_IO, COMMAND_MEMORY, ConfigSpace};
-use crate::pci::device::{Bar, read_device};
+use crate::pci::config::{Address, COMMAND_IO, COMMAND_MEMORY, ConfigSpace, EXPANSION_ROM_ENABLE};
+use crate::pci::device::{Bar, ExpansionRom, read_device, read_expansion_rom};
 use crate::pci::scan::scan;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -14,6 +14,8 @@ struct Function {
     config: [u32; 64],
     /// Writable bits of each BAR register (size masks).
     bar_masks: [u32; 6],
+    /// Writable address bits of the Expansion ROM BAR (offset 0x30).
+    rom_mask: u32,
 }
 
 #[derive(Default)]
@@ -52,6 +54,13 @@ impl ConfigSpace for FakeConfig {
             let mask = function.bar_masks[index - 4];
             // Read-only low bits (type) stay; only the mask is writable.
             function.config[index] = (function.config[index] & !mask) | (value & mask);
+        } else if index == 12 {
+            let command = function.config[1] as u16;
+            if command & (COMMAND_IO | COMMAND_MEMORY) != 0 {
+                self.decoded_while_sizing.set(true);
+            }
+            let writable = function.rom_mask | EXPANSION_ROM_ENABLE;
+            function.config[index] = value & writable;
         } else {
             function.config[index] = value;
         }
@@ -77,6 +86,7 @@ impl Builder {
             function: Function {
                 config,
                 bar_masks: [0; 6],
+                rom_mask: 0,
             },
         }
     }
@@ -409,4 +419,30 @@ fn polaris_discovery_requires_live_memory_decode_and_d0() {
     }
     dev.capabilities = vec![(1, 0xfc)];
     assert!(aperture(&dev, read).is_err());
+}
+
+#[test]
+fn expansion_rom_bar_sizing_preserves_state() {
+    let config = FakeConfig::default();
+    let addr = Address::new(1, 0, 0);
+    let mut card = Builder::new(0x1002, 0x67df, 3, 0);
+    card.function.rom_mask = !(128u32 << 10).wrapping_sub(1);
+    card.function.config[12] = 0x8126_0000;
+    config.add(addr, card);
+
+    assert_eq!(
+        read_expansion_rom(&config, addr),
+        Some(ExpansionRom {
+            address: 0x8126_0000,
+            size: 128 << 10,
+            enabled: false,
+        })
+    );
+    assert!(!config.decoded_while_sizing.get());
+    assert_eq!(config.read32(addr, 0x30), 0x8126_0000);
+    assert_eq!(config.read16(addr, 0x04), COMMAND_IO | COMMAND_MEMORY);
+
+    let no_rom = Address::new(1, 1, 0);
+    config.add(no_rom, Builder::new(0x1002, 0xaaf0, 4, 3));
+    assert_eq!(read_expansion_rom(&config, no_rom), None);
 }

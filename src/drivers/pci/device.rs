@@ -9,8 +9,9 @@
 
 use super::config::{
     Address, BAR0, CAPABILITIES, CLASS, COMMAND, COMMAND_IO, COMMAND_MEMORY, ConfigSpace,
-    DEVICE_ID, HEADER_TYPE, INTERRUPT_LINE, INTERRUPT_PIN, NO_DEVICE, PROG_IF, REVISION,
-    SECONDARY_BUS, STATUS, STATUS_CAPABILITIES, SUBCLASS, SUBORDINATE_BUS, VENDOR_ID,
+    DEVICE_ID, EXPANSION_ROM_ADDR_MASK, EXPANSION_ROM_BAR, EXPANSION_ROM_ENABLE, HEADER_TYPE,
+    INTERRUPT_LINE, INTERRUPT_PIN, NO_DEVICE, PROG_IF, REVISION, SECONDARY_BUS, STATUS,
+    STATUS_CAPABILITIES, SUBCLASS, SUBORDINATE_BUS, VENDOR_ID,
 };
 use alloc::vec::Vec;
 use core::fmt;
@@ -152,6 +153,41 @@ fn read_bars(config: &dyn ConfigSpace, address: Address, count: usize) -> [Optio
     }
     config.write16(address, COMMAND, command);
     bars
+}
+
+/// Decoded PCI Expansion ROM Base Address Register (offset 0x30 on type 0 headers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpansionRom {
+    pub address: u64,
+    pub size: u64,
+    pub enabled: bool,
+}
+
+/// Probe and size the Expansion ROM BAR for a type 0 PCI function without leaving
+/// decoding altered. Returns `None` if no ROM BAR is implemented.
+pub fn read_expansion_rom(config: &dyn ConfigSpace, address: Address) -> Option<ExpansionRom> {
+    if config.read8(address, HEADER_TYPE) & 0x7f != 0 {
+        return None;
+    }
+    let command = config.read16(address, COMMAND);
+    let original = config.read32(address, EXPANSION_ROM_BAR);
+    config.write16(address, COMMAND, command & !(COMMAND_IO | COMMAND_MEMORY));
+    config.write32(address, EXPANSION_ROM_BAR, EXPANSION_ROM_ADDR_MASK);
+    let mask = config.read32(address, EXPANSION_ROM_BAR) & EXPANSION_ROM_ADDR_MASK;
+    config.write32(address, EXPANSION_ROM_BAR, original);
+    config.write16(address, COMMAND, command);
+    if mask == 0 {
+        return None;
+    }
+    let size = u64::from((!mask).wrapping_add(1));
+    if size == 0 || !size.is_power_of_two() {
+        return None;
+    }
+    Some(ExpansionRom {
+        address: u64::from(original & EXPANSION_ROM_ADDR_MASK),
+        size,
+        enabled: original & EXPANSION_ROM_ENABLE != 0,
+    })
 }
 
 /// The capabilities list, guarded against loops and bad offsets.

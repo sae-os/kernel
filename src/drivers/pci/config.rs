@@ -145,6 +145,10 @@ pub const BAR0: u8 = 0x10;
 pub const SECONDARY_BUS: u8 = 0x19;
 /// Bridges (header type 1): highest bus number downstream of the bridge.
 pub const SUBORDINATE_BUS: u8 = 0x1a;
+/// Type 0 header: Expansion ROM Base Address Register.
+pub const EXPANSION_ROM_BAR: u8 = 0x30;
+pub const EXPANSION_ROM_ENABLE: u32 = 1 << 0;
+pub const EXPANSION_ROM_ADDR_MASK: u32 = !0x7ff;
 pub const CAPABILITIES: u8 = 0x34;
 pub const INTERRUPT_LINE: u8 = 0x3c;
 pub const INTERRUPT_PIN: u8 = 0x3d;

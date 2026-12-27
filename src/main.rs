@@ -215,6 +215,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     // First, so loglevel= applies to the rest of bring-up.
     cmdline::init(&boot_info.cmdline);
     mm::init_late(boot_info);
+    acpi::set_rsdp(boot_info.rsdp_addr);
 
     let acpi_topology = bios_acpi.or_else(|| match boot_info.rsdp_addr {
         Some(address) => match unsafe { acpi::parse_rsdp(address) } {
