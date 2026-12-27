@@ -5,12 +5,32 @@
 //! - `discover` (Stage 2): Stage 1 + 19-register read-only BAR5 snapshot.
 //! - `vbios`    (Stage 3 RO): Stage 2 + VBIOS acquisition + AtomBIOS parsing.
 //! - `post`     (Stage 3 RW): Stage 3 RO + BACO/PCI reset + live `ASIC_Init`.
+//! - `inventory` (Stage 4A): Stage 3 BACO POST + read-only VRAM inventory.
+//! - `scratch` (Stage 4A): inventory + reversible one-page VRAM test.
+//! - `ucode` (Stage 4B): VRAM-local MC and SMU7 firmware test.
+//! - `gart` (Stage 4C): strict DMA mappings with BM off.
+//! - `ring` (Stage 4D): one polled SDMA write and fence.
+//! - `copy` (Stage 4E): polled VRAM round trips and ring wrap.
+//! - `irq` (Stage 4F): repeat using IH and remapped MSI.
 mod atom_exec;
 mod atombios;
 mod baco;
 mod firmware;
+#[cfg(feature = "iommu")]
+mod gart;
+#[cfg(feature = "iommu")]
+mod ih;
+mod inventory;
+#[cfg(feature = "iommu")]
+mod packets;
 mod pci;
+mod pins;
 mod registers;
+mod scratch;
+#[cfg(feature = "iommu")]
+mod sdma;
+mod smu;
+mod ucode;
 mod vbios;
 use crate::arch::x86_64::acpi;
 use crate::drivers::pci::{
@@ -30,6 +50,28 @@ enum Mode {
     Discover,
     Vbios,
     Post,
+    Inventory,
+    Scratch,
+    Ucode,
+    #[cfg(feature = "iommu")]
+    Gart,
+    #[cfg(feature = "iommu")]
+    Ring,
+    #[cfg(feature = "iommu")]
+    Copy,
+    #[cfg(feature = "iommu")]
+    Irq,
+}
+
+impl Mode {
+    fn loads_firmware(self) -> bool {
+        match self {
+            Self::Ucode => true,
+            #[cfg(feature = "iommu")]
+            Self::Gart | Self::Ring | Self::Copy | Self::Irq => true,
+            _ => false,
+        }
+    }
 }
 
 fn active_mode() -> Option<Mode> {
@@ -37,6 +79,17 @@ fn active_mode() -> Option<Mode> {
         Some("probe") => Some(Mode::Probe),
         Some("discover") => Some(Mode::Discover),
         Some("vbios") => Some(Mode::Vbios),
+        #[cfg(feature = "iommu")]
+        Some("ring") => Some(Mode::Ring),
+        #[cfg(feature = "iommu")]
+        Some("irq") => Some(Mode::Irq),
+        #[cfg(feature = "iommu")]
+        Some("copy") => Some(Mode::Copy),
+        #[cfg(feature = "iommu")]
+        Some("gart") => Some(Mode::Gart),
+        Some("ucode") => Some(Mode::Ucode),
+        Some("scratch") => Some(Mode::Scratch),
+        Some("inventory") => Some(Mode::Inventory),
         Some("post") => Some(Mode::Post),
         _ => None,
     }
@@ -478,6 +531,105 @@ fn sdma(name: &str) -> Result<Firmware, &'static str> {
     Ok(fw)
 }
 
+fn inventory_profile(device: &PciDevice) -> Result<u64, &'static str> {
+    let cfg = config_space();
+    let addr = device.address;
+    if cfg.read32(addr, 0x2c) != 0x50311849 || device.has_capability(1).is_none() {
+        return Err("inventory requires ASRock RX 570 with PCI power management");
+    }
+    let Some(Bar::Memory { address, .. }) = device.bars[0] else {
+        return Err("missing VRAM BAR");
+    };
+    let live = (u64::from(cfg.read32(addr, 0x14)) << 32) | u64::from(cfg.read32(addr, 0x10));
+    if live != address | 0xc {
+        return Err("unexpected live VRAM BAR");
+    }
+    Ok(address)
+}
+
+fn report_inventory(
+    device: &PciDevice,
+    ro: &paging::ReadOnlyMmio,
+    atom: &atombios::AtomBios,
+) -> Result<inventory::Layout, &'static str> {
+    let addr = device.address;
+    let bar = inventory_profile(device)?;
+    // Linux v6.12 asic_reg/{gmc_8_1,oss_3_0,bif_5_0,dce_11_0}_d.h.
+    // Direct DWORD reads only. The POST guard has already been dropped.
+    let read = |index: u32| {
+        ro.read32(u64::from(index) * 4)
+            .filter(|v| *v != u32::MAX)
+            .ok_or("inventory register unavailable")
+    };
+    let fb = read(0x809)?;
+    let hdp = read(0xb01)?;
+    let bif = read(0x1524)?;
+    let vga = read(0xca)?;
+    crate::kinfo!(
+        "amdgpu: {} inventory bar0={:#x} fb={:#x} hdp={:#x} bif={:#x} vga={:#x}",
+        addr,
+        bar,
+        fb,
+        hdp,
+        bif,
+        vga
+    );
+    if read(registers::bif::CONFIG_MEMSIZE_INDEX)? != 8192 {
+        return Err("inventory requires 8192 MiB");
+    }
+    let usage = atom
+        .vram_usage
+        .filter(|u| (u.header.format_rev, u.header.content_rev) == (1, 5))
+        .ok_or("inventory requires VRAM usage v1.5")?;
+    crate::kinfo!(
+        "amdgpu: {} inventory atom_kib start={} fw={} drv={}",
+        addr,
+        usage.start_addr,
+        usage.firmware_kb,
+        usage.driver_kb
+    );
+    let layout = inventory::layout(
+        fb,
+        hdp,
+        usage.start_addr,
+        usage.firmware_kb,
+        usage.driver_kb,
+    )?;
+    crate::kinfo!(
+        "amdgpu: {} inventory gpu={:#x}..{:#x} visible={:#x}..{:#x}",
+        addr,
+        layout.gpu.start,
+        layout.gpu.end,
+        layout.visible.start,
+        layout.visible.end
+    );
+    let fw = layout.firmware.as_ref().map_or(0, |r| r.end);
+    crate::kinfo!(
+        "amdgpu: {} inventory shadow=0..0x10000 driver={:#x}..{:#x} fw_end={:#x} scanout=unverified scratch=blocked",
+        addr,
+        layout.driver.start,
+        layout.driver.end,
+        fw
+    );
+    #[cfg(feature = "iommu")]
+    let domain = if crate::arch::x86_64::iommu::translates_device(addr) {
+        "translated"
+    } else {
+        "untranslated"
+    };
+    #[cfg(not(feature = "iommu"))]
+    let domain = "disabled";
+    if config_space().read16(addr, COMMAND) & COMMAND_BUS_MASTER != 0 {
+        return Err("bus mastering changed during inventory");
+    }
+    crate::kinfo!(
+        "amdgpu: {} inventory domain={} mc=deferred smu=deferred sdma=validated-only bm=0",
+        addr,
+        domain
+    );
+    Ok(layout)
+}
+
 pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
     let mode = active_mode().ok_or("amdgpu driver disabled")?;
     let addr = device.address;
@@ -535,7 +687,10 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
             vbios_img = Some(img);
             atom_parsed = Some(atom);
         }
-        Mode::Post => {
+        _ => {
+            if mode != Mode::Post {
+                inventory_profile(device)?;
+            }
             let (bar5_addr, bar5_size) = pci::aperture(device, |offset| cfg.read32(addr, offset))?;
             // Read pre-POST BIOS_SCRATCH_7 under ReadOnlyMmio without failing if
             // CONFIG_MEMSIZE is 0 on a cold unposted card.
@@ -611,6 +766,9 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                         reset_mem
                     );
                 } else {
+                    if mode != Mode::Post {
+                        return Err("inventory requires BACO");
+                    }
                     let (reset_s7, reset_mem) = pci_config_reset(addr, &rw)?;
                     crate::kinfo!(
                         "amdgpu: {} PCI CONFIG reset complete (BIOS_SCRATCH_7={:#x}, CONFIG_MEMSIZE={:#x})",
@@ -639,7 +797,7 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
             };
 
             // Verify post-POST hardware state under ReadOnlyMmio and keep RO guard.
-            let (ro, post_scratch7) = discover_bar5(device, true)?;
+            let (mut ro, post_scratch7) = discover_bar5(device, true)?;
             let post_s7 = post_scratch7.unwrap_or(0);
             if post_s7 & registers::bif::ATOM_S7_ASIC_INIT_COMPLETE_MASK == 0 {
                 return Err("ASIC_Init did not set BIOS_SCRATCH_7 complete bit");
@@ -665,6 +823,53 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                 post_s7,
                 bm
             );
+            if mode != Mode::Post {
+                let layout = report_inventory(device, &ro, &atom)?;
+                if mode != Mode::Inventory {
+                    drop(ro);
+                    scratch::run(device, &layout)?;
+                    if mode.loads_firmware() {
+                        let mut recovery = atom_exec::AtomVm::new(&img.bytes, &atom)
+                            .map_err(|_| "cannot prepare recovery POST")?;
+                        let result = smu::run(device, &layout);
+                        #[cfg(feature = "iommu")]
+                        let result = result.and_then(|()| {
+                            if mode == Mode::Ucode {
+                                Ok(())
+                            } else {
+                                gart::run(device, &layout, mode)
+                            }
+                        });
+                        if let Err(reason) = result {
+                            crate::kerror!("amdgpu: firmware diagnostic failed: {}", reason);
+                        }
+                        if cfg.read16(addr, COMMAND) & COMMAND_BUS_MASTER != 0 {
+                            return Err("refusing reset with DMA enabled");
+                        }
+                        // SAFETY: both temporary mappings have been released.
+                        let rw =
+                            unsafe { paging::map_read_write_mmio(PhysAddr(bar5_addr), bar5_size)? };
+                        let mut io = Bar5AtomIo { window: &rw };
+                        baco::reset(&mut io)?;
+                        recovery
+                            .execute_asic_init(&mut io)
+                            .map_err(|_| "recovery POST failed")?;
+                        let scratch = rw
+                            .read32(u64::from(registers::bif::BIOS_SCRATCH_7_INDEX) * 4)
+                            .filter(|v| *v != u32::MAX)
+                            .ok_or("recovery scratch unavailable")?;
+                        if scratch & registers::bif::ATOM_S7_ASIC_INIT_COMPLETE_MASK == 0
+                            || cfg.read16(addr, COMMAND) & COMMAND_BUS_MASTER != 0
+                        {
+                            return Err("recovery POST not verified");
+                        }
+                        crate::kinfo!("amdgpu: {} recovery BACO POST verified bm=0", addr);
+                        result?;
+                    }
+                    // SAFETY: both temporary guards have been released.
+                    ro = unsafe { paging::map_read_only_mmio(PhysAddr(bar5_addr), bar5_size)? };
+                }
+            }
             window = Some(ro);
             vbios_img = Some(img);
             atom_parsed = Some(atom);
@@ -678,6 +883,10 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         _vbios: vbios_img,
         _atombios: atom_parsed,
     });
-    crate::kinfo!("amdgpu: {} discovery complete (no firmware upload)", addr);
+    if mode.loads_firmware() {
+        crate::kinfo!("amdgpu: {} discovery complete (firmware test reset)", addr);
+    } else {
+        crate::kinfo!("amdgpu: {} discovery complete (no firmware upload)", addr);
+    }
     Ok(())
 }
