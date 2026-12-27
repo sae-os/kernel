@@ -44,6 +44,32 @@ pub(super) mod bif {
     ) -> Result<u32, &'static str> {
         CONFIG_MEMSIZE.read(length, load)
     }
+
+    // bif_5_0_d.h: mmBIOS_SCRATCH_7 (0x5d0).
+    // atombios.h: ATOM_S7_ASIC_INIT_COMPLETE_MASK = 0x0000_0200.
+    pub(crate) const BIOS_SCRATCH_7_INDEX: u32 = 0x5d0;
+    pub(crate) const ATOM_S7_ASIC_INIT_COMPLETE_MASK: u32 = 0x0000_0200;
+
+    const BIOS_SCRATCH_7: Register<u32> = Register {
+        index: BIOS_SCRATCH_7_INDEX,
+        decode: Ok,
+    };
+
+    pub(crate) fn bios_scratch7(
+        length: u64,
+        load: impl FnOnce(u64) -> u32,
+    ) -> Result<u32, &'static str> {
+        BIOS_SCRATCH_7.read(length, load)
+    }
+}
+
+/// smu_7_1_3_d.h: indirect SMC registers used by Linux `vi_read_bios_from_rom`.
+#[allow(dead_code)]
+pub(super) mod smu {
+    pub(crate) const SMC_IND_INDEX_11: u32 = 0x1ac;
+    pub(crate) const SMC_IND_DATA_11: u32 = 0x1ad;
+    pub(crate) const IX_ROM_INDEX: u32 = 0xc060_0010;
+    pub(crate) const IX_ROM_DATA: u32 = 0xc060_0014;
 }
 
 // Source names below refer to AMD's ASIC register tables in Linux v6.12.

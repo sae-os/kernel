@@ -159,3 +159,9 @@ mod amdgpu_pci;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/registers.rs"]
 mod amdgpu_registers;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/vbios.rs"]
+mod amdgpu_vbios;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/atombios.rs"]
+mod amdgpu_atombios;

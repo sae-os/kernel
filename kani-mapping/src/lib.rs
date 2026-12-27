@@ -237,6 +237,9 @@ fn boot_usable_frame_membership_matches_full_page_containment() {
     );
 }
 
+#[path = "../../src/drivers/gpu/amdgpu/vbios.rs"]
+mod amdgpu_vbios;
+
 #[kani::proof]
 fn mmio_span_is_minimal_and_bounded() {
     let base: u64 = kani::any();
@@ -250,5 +253,30 @@ fn mmio_span_is_minimal_and_bounded() {
         assert!(span.end <= limit && span.start < span.end);
         assert_eq!((span.start | span.end) & (PAGE_SIZE - 1), 0);
         assert!(span.end >= base + length && span.end - (base + length) < PAGE_SIZE);
+    }
+}
+
+#[kani::proof]
+fn vbios_span_and_pci_rom_bounds_never_overflow() {
+    let offset: usize = kani::any();
+    let len: usize = kani::any();
+    let total: usize = kani::any();
+    let span = amdgpu_vbios::checked_span(offset, len, total);
+    let expected = offset.checked_add(len).is_some_and(|end| end <= total);
+    assert_eq!(span.is_some(), expected);
+    if let Some(r) = span {
+        assert_eq!(r.start, offset);
+        assert_eq!(r.end - r.start, len);
+        assert!(r.end <= total);
+    }
+
+    let addr: u64 = kani::any();
+    let size: u64 = kani::any();
+    if amdgpu_vbios::pci_rom_range_valid(addr, size) {
+        assert!(addr != 0 && addr % 4096 == 0);
+        assert!(size >= 4096 && size <= amdgpu_vbios::MAX_VBIOS_LEN as u64);
+        assert!(size.is_power_of_two());
+        assert_eq!(addr % size, 0);
+        assert!(addr.checked_add(size).is_some_and(|e| e <= 0xfec0_0000));
     }
 }
