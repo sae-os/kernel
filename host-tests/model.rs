@@ -175,3 +175,6 @@ mod amdgpu_baco;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/inventory.rs"]
 mod amdgpu_inventory;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/ucode.rs"]
+mod amdgpu_ucode;
