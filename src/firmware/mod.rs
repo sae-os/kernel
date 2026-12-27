@@ -3,6 +3,9 @@
 use crate::fs::{Errno, InodeKind, ramfs::RamFile, vfs::Vfs};
 use alloc::{format, sync::Arc, vec::Vec};
 
+mod cache;
+pub use cache::Pin;
+
 const MAX_FILE: usize = 2 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +17,7 @@ pub enum Error {
     TooLarge,
     ShortRead,
     NoMemory,
+    Budget,
     Io(Errno),
 }
 
@@ -113,7 +117,10 @@ fn load(vfs: &Vfs, root: &str, name: &str, early: bool) -> Result<Firmware, Erro
 
 #[cfg(not(host_model))]
 pub fn request(name: &str) -> Result<Firmware, Error> {
-    load(&crate::fs::VFS, "/lib/firmware", name, true)
+    static CACHE: cache::Cache = cache::Cache::new();
+    CACHE.get(name, || {
+        cache::providers(&crate::fs::VFS, name, crate::scheduler::current().is_some())
+    })
 }
 
 #[cfg(test)]

@@ -68,3 +68,88 @@ fn firmware_limits() {
         &[0, 1, 2, 3]
     );
 }
+
+#[test]
+fn shared_and_pinned() {
+    let c = cache::Cache::new();
+    let fw = c
+        .get("dev", || Ok(Firmware(Arc::new(vec![1; MAX_FILE]))))
+        .unwrap();
+    let first = fw.pin().unwrap();
+    let second = fw.pin().unwrap();
+    assert!(matches!(fw.pin(), Err(Error::Budget)));
+    drop(fw);
+    assert_eq!(
+        c.get("dev", || unreachable!()).unwrap().as_bytes().len(),
+        MAX_FILE
+    );
+    drop((first, second));
+    assert_eq!(
+        c.get("dev", || Err(Error::Missing)).unwrap_err(),
+        Error::Missing
+    );
+    assert_eq!(
+        c.get("dev", || Ok(Firmware(Arc::new(vec![7]))))
+            .unwrap()
+            .as_bytes(),
+        &[7]
+    );
+}
+
+#[test]
+fn firmware_fallback() {
+    let vfs = Vfs::new();
+    vfs.mount("/", RamFs::new()).unwrap();
+    for dir in [
+        "/usr",
+        "/usr/lib",
+        "/usr/lib/firmware",
+        "/lib",
+        "/lib/firmware",
+    ] {
+        vfs.mkdir(dir).unwrap();
+    }
+    let files = FileTable::new();
+    let fd = vfs
+        .open(
+            &files,
+            "/usr/lib/firmware/x",
+            OpenFlags::WRITE | OpenFlags::CREATE,
+        )
+        .unwrap();
+    vfs.write(&files, fd, b"ok").unwrap();
+    assert_eq!(
+        cache::providers(&vfs, "x", false).unwrap_err(),
+        Error::Missing
+    );
+    assert_eq!(cache::providers(&vfs, "x", true).unwrap().as_bytes(), b"ok");
+    vfs.symlink("/usr/lib/firmware/x", "/lib/firmware/x")
+        .unwrap();
+    assert_eq!(
+        cache::providers(&vfs, "x", true).unwrap_err(),
+        Error::Untrusted
+    );
+}
+
+#[test]
+fn firmware_concurrent() {
+    let cache = cache::Cache::new();
+    let calls = core::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    cache
+                        .get("same", || {
+                            calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            Ok(Firmware(Arc::new(vec![42])))
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        let handles: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(handles.iter().all(|fw| Arc::ptr_eq(&fw.0, &handles[0].0)));
+    });
+    assert_eq!(calls.into_inner(), 1);
+}
