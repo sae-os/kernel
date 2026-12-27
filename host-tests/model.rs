@@ -181,3 +181,6 @@ mod amdgpu_ucode;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/packets.rs"]
 mod amdgpu_packets;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/pm4.rs"]
+mod amdgpu_pm4;

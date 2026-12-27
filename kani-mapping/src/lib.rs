@@ -318,3 +318,48 @@ fn atom_exec_bit_mask_iio_and_merge_never_overflow() {
         assert_eq!(merged, val);
     }
 }
+
+#[path = "../../src/drivers/gpu/amdgpu/pm4.rs"]
+mod amdgpu_pm4;
+
+#[kani::proof]
+fn pm4_ring_span_and_dispatch_bounds_never_overflow() {
+    let wptr: usize = kani::any();
+    let words: usize = kani::any();
+    if let Ok((end, next)) = amdgpu_pm4::padded_span(
+        wptr,
+        words,
+        amdgpu_pm4::GFX_RING_WORDS,
+        amdgpu_pm4::GFX_ALIGN_WORDS,
+    ) {
+        assert!(wptr < amdgpu_pm4::GFX_RING_WORDS);
+        assert!(words > 0 && words <= amdgpu_pm4::GFX_RING_WORDS);
+        assert!(end >= wptr + words);
+        assert_eq!((end - wptr) % amdgpu_pm4::GFX_ALIGN_WORDS, 0);
+        assert!(end - wptr <= amdgpu_pm4::GFX_RING_WORDS);
+        assert!(next < amdgpu_pm4::GFX_RING_WORDS);
+        assert_eq!(next, end % amdgpu_pm4::GFX_RING_WORDS);
+    }
+
+    let shader_va: u64 = kani::any();
+    let src_va: u64 = kani::any();
+    let dst_va: u64 = kani::any();
+    let seed: u32 = kani::any();
+    let count: u32 = kani::any();
+    let mut cmd = amdgpu_pm4::CommandBuf::new();
+    if cmd
+        .dispatch_compute(shader_va, src_va, dst_va, seed, count)
+        .is_ok()
+    {
+        let bytes = u64::from(count) * 4;
+        assert!(count > 0 && count <= amdgpu_pm4::MAX_COMPUTE_WORDS);
+        assert_eq!(shader_va & 255, 0);
+        assert_eq!(src_va & 3, 0);
+        assert_eq!(dst_va & 3, 0);
+        assert!(shader_va + (amdgpu_pm4::COMPUTE_SHADER.len() * 4) as u64 <= 1u64 << 40);
+        assert!(src_va + bytes <= 1u64 << 40);
+        assert!(dst_va + bytes <= 1u64 << 40);
+        assert!(src_va.abs_diff(dst_va) >= bytes);
+        assert!(cmd.as_slice().len() <= amdgpu_pm4::GFX_ALIGN_WORDS);
+    }
+}
