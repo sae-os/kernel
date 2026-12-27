@@ -1,4 +1,5 @@
 //! Kernel-owned page tables. Table pages are ordinary physical frames.
+mod protected;
 use super::frame::{self, PAGE_SIZE, PhysAddr, PhysFrame, VirtAddr};
 use super::image::Image;
 use super::layout::{self, static_phys};
@@ -8,6 +9,9 @@ use crate::sync::IrqSpinMutex;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "boot-test")]
+pub(crate) use protected::test as protection_test;
+pub use protected::{ReadOnlyMmio, map_read_only_mmio};
 
 pub use super::mapping_model::{GIGABYTE, KERNEL_VIRT_BASE, TWO_MIB};
 pub const PRESENT: u64 = 1;
@@ -158,7 +162,9 @@ impl PageFlags {
     pub const WRITABLE: Self = Self(PRESENT | WRITABLE | NO_EXECUTE);
     /// Device registers: strong uncacheable (PAT index 3). Reads and
     /// writes have side effects and must never be cached or merged.
-    pub const MMIO: Self = Self(PRESENT | WRITABLE | NO_EXECUTE | PCD | PWT);
+    pub const MMIO: Self = Self(Self::MMIO_READ_ONLY.0 | WRITABLE);
+    /// Supervisor-only, UC and NX. Requires CR0.WP for supervisor write protection.
+    pub const MMIO_READ_ONLY: Self = Self(PRESENT | NO_EXECUTE | PCD | PWT);
     /// Framebuffers: write-combining (PAT index 1 in `PAT_LAYOUT`).
     pub const FRAMEBUFFER: Self = Self(PRESENT | WRITABLE | NO_EXECUTE | PWT);
     pub const USER_READ: Self = Self(PRESENT | USER | NO_EXECUTE);
@@ -330,6 +336,7 @@ impl Drop for AddressSpace {
         }
         drop(devices);
         frame::free_frame(self.root);
+        protected::ROOTS.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -337,6 +344,8 @@ impl AddressSpace {
     pub fn new() -> Result<Self, AddressSpaceError> {
         let root = alloc_table().ok_or(AddressSpaceError::OutOfFrames)?;
         unsafe {
+            let _guard = KERNEL_MAP_LOCK.lock();
+            protected::ROOTS.fetch_add(1, Ordering::Release);
             let new_root = &mut *table_ptr(root);
             let kernel_root = &raw const PML4;
             for index in 256..512 {
@@ -1185,6 +1194,9 @@ unsafe fn map_page_in_root(
     physical: PhysFrame,
     flags: u64,
 ) -> Result<(), AddressSpaceError> {
+    if protected::conflicts(virtual_address, Some(physical.0 | flags)) {
+        return Err(AddressSpaceError::InvalidFlags);
+    }
     let indices = table_indices(virtual_address.0);
     let mut table = table_ptr(root);
     for (level, &index) in indices.iter().enumerate() {
@@ -1650,20 +1662,13 @@ pub fn cache_type_of(virtual_address: VirtAddr) -> Option<CacheType> {
 /// return its direct-map address. Pages already mapped with other
 /// attributes are switched to UC.
 pub fn map_mmio(physical: PhysAddr, length: u64) -> Result<VirtAddr, &'static str> {
-    let start = physical.0 & !(PAGE_SIZE - 1);
-    let end = physical
-        .0
-        .checked_add(length.max(1))
-        .ok_or("MMIO range overflows")?
-        .next_multiple_of(PAGE_SIZE);
-    let mut page = start;
-    while page < end {
+    let pages = mapping_model::mmio_pages(physical.0, length.max(1), layout::DIRECT_MAP_LIMIT)?;
+    for page in pages.step_by(PAGE_SIZE as usize) {
         remap_page(
             phys_to_virt(PhysAddr(page)),
             PhysAddr(page),
             PageFlags::MMIO,
         )?;
-        page += PAGE_SIZE;
     }
     Ok(phys_to_virt(physical))
 }
@@ -1878,6 +1883,9 @@ pub fn map_page(
 ) -> Result<(), &'static str> {
     let (result, flush) = {
         let _guard = KERNEL_MAP_LOCK.lock();
+        if protected::conflicts(virtual_address, Some(physical.0 | flags.0)) {
+            return Err("protected MMIO window");
+        }
         unsafe { map_page_locked(virtual_address, physical, flags, Overwrite::Reject) }
     };
     perform_kernel_flush(flush);
@@ -1892,6 +1900,9 @@ pub fn remap_page(
 ) -> Result<(), &'static str> {
     let (result, flush) = {
         let _guard = KERNEL_MAP_LOCK.lock();
+        if protected::conflicts(virtual_address, Some(physical.0 | flags.0)) {
+            return Err("protected MMIO window");
+        }
         unsafe { map_page_locked(virtual_address, physical, flags, Overwrite::Replace) }
     };
     perform_kernel_flush(flush);
@@ -2039,6 +2050,9 @@ unsafe fn map_page_locked(
 pub fn unmap_page(virtual_address: VirtAddr) -> Result<PhysAddr, &'static str> {
     let physical = {
         let _guard = KERNEL_MAP_LOCK.lock();
+        if protected::conflicts(virtual_address, None) {
+            return Err("protected MMIO window");
+        }
         unsafe { unmap_kernel_leaf_locked(virtual_address) }?
     };
     perform_kernel_flush(KernelTlbFlush::Page(virtual_address));

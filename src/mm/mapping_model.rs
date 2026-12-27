@@ -13,6 +13,26 @@ pub const FOUR_LEVEL_LIMIT: u64 = 1 << 47;
 pub const KERNEL_VIRT_BASE: u64 = 0xffff_8000_0000_0000;
 pub const MAX_CHUNKS: usize = 4096;
 
+/// Validate the entire byte range before changing any page table entries.
+/// The direct map ends before the other kernel windows in the upper half.
+pub fn mmio_pages(
+    start: u64,
+    length: u64,
+    limit: u64,
+) -> Result<core::ops::Range<u64>, &'static str> {
+    if length == 0 {
+        return Err("empty MMIO range");
+    }
+    let end = start
+        .checked_add(length)
+        .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
+        .ok_or("MMIO range overflows")?;
+    if end > limit {
+        return Err("MMIO range outside direct map");
+    }
+    Ok((start & !(PAGE_SIZE - 1))..end)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MappingError {
     EmptyRange,
@@ -210,6 +230,36 @@ pub fn usable_region_contains(map: &PhysicalMemoryMap, frame: u64) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mmio_pages_cover_exactly_the_requested_pages() {
+        let limit = 1 << 46;
+        assert_eq!(mmio_pages(4095, 2, limit), Ok(0..8192));
+        assert_eq!(
+            mmio_pages(limit - 1, 1, limit),
+            Ok(limit - PAGE_SIZE..limit)
+        );
+        let bar = 0xf000_0000;
+        assert_eq!(
+            mmio_pages(bar, 256 << 10, limit),
+            Ok(bar..bar + 64 * PAGE_SIZE)
+        );
+    }
+
+    #[test]
+    fn mmio_pages_reject_invalid_spans_before_mapping() {
+        let limit = 1 << 46;
+        for (base, len) in [
+            (0, 0),
+            (limit, 1),
+            (limit - 1, 2),
+            (u64::MAX, 1),
+            (u64::MAX - 1, 1),
+        ] {
+            assert!(mmio_pages(base, len, limit).is_err());
+        }
+    }
+
     use crate::boot::boot_info::{PhysicalMemoryKind, PhysicalMemoryRegion};
 
     fn region(start: u64, length: u64, kind: PhysicalMemoryKind) -> PhysicalMemoryRegion {

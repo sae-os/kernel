@@ -458,6 +458,15 @@ extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
     let fixup = uaccess::fixup_for(frame.instruction_pointer, address);
     let from_copy = !from_user && uaccess::is_copy_instruction(frame.instruction_pointer);
     let code = frame.error_code;
+    #[cfg(feature = "boot-test")]
+    if !from_user
+        && code == (PRESENT | WRITE)
+        && let Some(ip) =
+            crate::mm::paging::protection_test::fixup(frame.instruction_pointer, address)
+    {
+        frame.instruction_pointer = ip;
+        return;
+    }
     crate::perf::FAULTS.add(1);
 
     if address < uaccess::USER_TOP && code & RESERVED == 0 {

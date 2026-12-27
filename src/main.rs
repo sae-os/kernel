@@ -285,6 +285,8 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     arch::x86_64::iommu::init(boot_info.rsdp_addr, &drivers::pci::devices());
     let online_cpus = arch::x86_64::smp::init(acpi_topology.as_ref());
     vdso::init(online_cpus);
+    #[cfg(feature = "boot-test")]
+    mm::paging::protection_test::run();
     drivers::pci::probe_drivers();
     drivers::fb::finalize(cmdline::params().get("saeos.fb"));
     fs::mount_devices(boot_info);

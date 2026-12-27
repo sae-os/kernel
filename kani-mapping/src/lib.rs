@@ -236,3 +236,19 @@ fn boot_usable_frame_membership_matches_full_page_containment() {
         expected
     );
 }
+
+#[kani::proof]
+fn mmio_span_is_minimal_and_bounded() {
+    let base: u64 = kani::any();
+    let length: u64 = kani::any();
+    let limit = 1u64 << 46;
+    let end = u128::from(base) + u128::from(length);
+    let result = mapping_model::mmio_pages(base, length, limit);
+    assert_eq!(result.is_ok(), length != 0 && end <= u128::from(limit));
+    if let Ok(span) = result {
+        assert!(span.start <= base && base - span.start < PAGE_SIZE);
+        assert!(span.end <= limit && span.start < span.end);
+        assert_eq!((span.start | span.end) & (PAGE_SIZE - 1), 0);
+        assert!(span.end >= base + length && span.end - (base + length) < PAGE_SIZE);
+    }
+}
