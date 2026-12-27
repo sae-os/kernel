@@ -28,7 +28,7 @@ impl Firmware {
     pub fn pin(&self) -> Result<Pin, Error> {
         let size = self.as_bytes().len();
         PINNED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 n.checked_add(size).filter(|total| *total <= MAX_PINNED)
             })
             .map_err(|_| Error::Budget)?;

@@ -14,7 +14,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(host_model)"] }
 
 [features]
 default = []
-firmware-test = []
+firmware-test = ["qemu-exit", "serial"]
 sysctl = ["procfs"]
 crypto-user-api = ["sysctl"]
 serial = []

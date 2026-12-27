@@ -4,7 +4,11 @@ use crate::fs::{Errno, InodeKind, ramfs::RamFile, vfs::Vfs};
 use alloc::{format, sync::Arc, vec::Vec};
 
 mod cache;
+mod worker;
 pub use cache::Pin;
+#[cfg(not(host_model))]
+pub(crate) use worker::start;
+pub use worker::{Ticket, request_async};
 
 const MAX_FILE: usize = 2 << 20;
 
@@ -18,6 +22,8 @@ pub enum Error {
     ShortRead,
     NoMemory,
     Budget,
+    QueueFull,
+    Cancelled,
     Io(Errno),
 }
 
@@ -131,4 +137,16 @@ pub fn early_test() {
     let fw = request("test/early.bin").expect("early firmware");
     assert_eq!(fw.as_bytes(), b"saeos-fw-test");
     crate::kinfo!("firmware: early fixture PASS");
+    let ticket = request_async("test/early.bin", |result| {
+        assert!(matches!(result, Err(Error::Cancelled)));
+        crate::kinfo!("firmware: cancellation PASS");
+    })
+    .unwrap();
+    assert!(ticket.cancel());
+    request_async("test/early.bin", move |result| {
+        assert!(Arc::ptr_eq(&fw.0, &result.unwrap().0));
+        crate::kinfo!("firmware: deferred fixture PASS");
+        crate::arch::x86_64::qemu::exit(true);
+    })
+    .unwrap();
 }
