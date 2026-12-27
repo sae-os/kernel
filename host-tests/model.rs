@@ -168,3 +168,6 @@ mod amdgpu_atombios;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/atom_exec.rs"]
 mod amdgpu_atom_exec;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/baco.rs"]
+mod amdgpu_baco;

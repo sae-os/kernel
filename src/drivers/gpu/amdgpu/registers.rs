@@ -30,8 +30,10 @@ pub(super) mod bif {
         decode: |raw| Ok((raw >> 28) as u8),
     };
 
+    pub(crate) const CONFIG_MEMSIZE_INDEX: u32 = 0x150a;
+
     const CONFIG_MEMSIZE: Register<u32> = Register {
-        index: 0x150a,
+        index: CONFIG_MEMSIZE_INDEX,
         decode: |raw| match raw {
             4096 | 8192 => Ok(raw),
             _ => Err("unexpected RX 570 CONFIG_MEMSIZE"),
@@ -45,10 +47,16 @@ pub(super) mod bif {
         CONFIG_MEMSIZE.read(length, load)
     }
 
-    // bif_5_0_d.h: mmBIOS_SCRATCH_7 (0x5d0).
-    // atombios.h: ATOM_S7_ASIC_INIT_COMPLETE_MASK = 0x0000_0200.
+    // bif_5_0_d.h: mmBIOS_SCRATCH_3 (0x5cc), mmBIOS_SCRATCH_7 (0x5d0).
+    // atombios.h: ATOM_S3_ASIC_GUI_ENGINE_HUNG = 0x2000_0000,
+    //             ATOM_S7_ASIC_INIT_COMPLETE_MASK = 0x0000_0200.
+    // amdgpu.h / amdgpu_device.c: PCI config reset register 0x7c, magic 0x39d5_e86b.
+    pub(crate) const BIOS_SCRATCH_3_INDEX: u32 = 0x5cc;
+    pub(crate) const ATOM_S3_ASIC_GUI_ENGINE_HUNG: u32 = 0x2000_0000;
     pub(crate) const BIOS_SCRATCH_7_INDEX: u32 = 0x5d0;
     pub(crate) const ATOM_S7_ASIC_INIT_COMPLETE_MASK: u32 = 0x0000_0200;
+    pub(crate) const PCI_CONFIG_RESET_OFFSET: u8 = 0x7c;
+    pub(crate) const ASIC_RESET_DATA: u32 = 0x39d5_e86b;
 
     const BIOS_SCRATCH_7: Register<u32> = Register {
         index: BIOS_SCRATCH_7_INDEX,
@@ -64,7 +72,6 @@ pub(super) mod bif {
 }
 
 /// smu_7_1_3_d.h: indirect SMC registers used by Linux `vi_read_bios_from_rom`.
-#[allow(dead_code)]
 pub(super) mod smu {
     pub(crate) const SMC_IND_INDEX_11: u32 = 0x1ac;
     pub(crate) const SMC_IND_DATA_11: u32 = 0x1ad;

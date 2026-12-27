@@ -4,19 +4,24 @@
 //! - `probe`    (Stage 1): PCI identity + SDMA firmware validation.
 //! - `discover` (Stage 2): Stage 1 + 19-register read-only BAR5 snapshot.
 //! - `vbios`    (Stage 3 RO): Stage 2 + VBIOS acquisition + AtomBIOS parsing.
+//! - `post`     (Stage 3 RW): Stage 3 RO + BACO/PCI reset + live `ASIC_Init`.
+mod atom_exec;
 mod atombios;
+mod baco;
 mod firmware;
 mod pci;
 mod registers;
 mod vbios;
 use crate::arch::x86_64::acpi;
 use crate::drivers::pci::{
-    config::{Address, ConfigSpace, EXPANSION_ROM_BAR, EXPANSION_ROM_ENABLE},
+    config::{
+        Address, COMMAND, COMMAND_BUS_MASTER, ConfigSpace, EXPANSION_ROM_BAR, EXPANSION_ROM_ENABLE,
+    },
     config_space,
     device::{Bar, PciDevice, read_expansion_rom},
 };
 use crate::mm::{PhysAddr, paging};
-use crate::{firmware::Firmware, sync::SpinMutex};
+use crate::{firmware::Firmware, sync::SpinMutex, time::tsc};
 use alloc::vec::Vec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +29,7 @@ enum Mode {
     Probe,
     Discover,
     Vbios,
+    Post,
 }
 
 fn active_mode() -> Option<Mode> {
@@ -31,6 +37,7 @@ fn active_mode() -> Option<Mode> {
         Some("probe") => Some(Mode::Probe),
         Some("discover") => Some(Mode::Discover),
         Some("vbios") => Some(Mode::Vbios),
+        Some("post") => Some(Mode::Post),
         _ => None,
     }
 }
@@ -64,12 +71,48 @@ fn map_and_copy_ro(base: u64, size: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-struct ReadOnlyVbiosBackend<'a> {
-    device: &'a PciDevice,
-    posted: bool,
+fn read_smc_rom_aperture(bar5_addr: u64, bar5_size: u64) -> Option<Vec<u8>> {
+    // SAFETY: serialized boot probe, verified BAR5, no other aperture active.
+    let window = unsafe { paging::map_read_write_mmio(PhysAddr(bar5_addr), bar5_size).ok()? };
+    let idx_off = u64::from(registers::smu::SMC_IND_INDEX_11) * 4;
+    let data_off = u64::from(registers::smu::SMC_IND_DATA_11) * 4;
+    if !window.write32(idx_off, registers::smu::IX_ROM_INDEX)
+        || !window.write32(data_off, 0)
+        || !window.write32(idx_off, registers::smu::IX_ROM_DATA)
+    {
+        return None;
+    }
+
+    // Read the first 8 bytes to inspect the ROM magic and declared 512-byte length.
+    let mut header = [0u8; 8];
+    let w0 = window.read32(data_off)?;
+    let w1 = window.read32(data_off)?;
+    header[0..4].copy_from_slice(&w0.to_le_bytes());
+    header[4..8].copy_from_slice(&w1.to_le_bytes());
+    if header[0] != 0x55 || header[1] != 0xaa || header[2] == 0 {
+        return None;
+    }
+    let declared = (usize::from(header[2]) * 512).min(vbios::MAX_VBIOS_LEN);
+    let mut out = Vec::new();
+    out.try_reserve_exact(declared).ok()?;
+    out.extend_from_slice(&header);
+    let remaining_dwords = (declared - 8).div_ceil(4);
+    for _ in 0..remaining_dwords {
+        let word = window.read32(data_off)?;
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.truncate(declared);
+    drop(window);
+    Some(out)
 }
 
-impl vbios::VbiosBackend for ReadOnlyVbiosBackend<'_> {
+struct KernelVbiosBackend<'a> {
+    device: &'a PciDevice,
+    posted: bool,
+    bar5: Option<(u64, u64)>,
+}
+
+impl vbios::VbiosBackend for KernelVbiosBackend<'_> {
     fn acpi_vfct(&mut self) -> Option<Vec<u8>> {
         acpi::find_boot_table(b"VFCT")
     }
@@ -103,12 +146,127 @@ impl vbios::VbiosBackend for ReadOnlyVbiosBackend<'_> {
     }
 
     fn allow_smc_rom_aperture(&self) -> bool {
-        false
+        self.bar5.is_some()
     }
 
     fn read_smc_rom(&mut self) -> Option<Vec<u8>> {
-        None
+        let (addr, size) = self.bar5?;
+        read_smc_rom_aperture(addr, size)
     }
+}
+
+/// Audited BAR5 MMIO backend for AtomBIOS `ASIC_Init` execution.
+struct Bar5AtomIo<'a> {
+    window: &'a paging::ReadWriteMmio,
+}
+
+impl Bar5AtomIo<'_> {
+    fn rreg32(&self, reg: u32) -> Result<u32, &'static str> {
+        let byte_off = u64::from(reg) * 4;
+        if byte_off + 4 <= self.window.len() {
+            self.window
+                .read32(byte_off)
+                .ok_or("BAR5 direct read out of range")
+        } else {
+            if !self.window.write32(0, reg.wrapping_shl(2)) {
+                return Err("BAR5 MM_INDEX write failed");
+            }
+            self.window.read32(4).ok_or("BAR5 MM_DATA read failed")
+        }
+    }
+
+    fn wreg32(&self, reg: u32, val: u32) -> Result<(), &'static str> {
+        let byte_off = u64::from(reg) * 4;
+        if byte_off + 4 <= self.window.len() {
+            if self.window.write32(byte_off, val) {
+                Ok(())
+            } else {
+                Err("BAR5 direct write out of range")
+            }
+        } else {
+            if !self.window.write32(0, reg.wrapping_shl(2)) {
+                return Err("BAR5 MM_INDEX write failed");
+            }
+            if self.window.write32(4, val) {
+                Ok(())
+            } else {
+                Err("BAR5 MM_DATA write failed")
+            }
+        }
+    }
+}
+
+impl atom_exec::AtomIo for Bar5AtomIo<'_> {
+    fn reg_read(&mut self, reg: u32) -> Result<u32, &'static str> {
+        self.rreg32(reg)
+    }
+
+    fn reg_write(&mut self, reg: u32, val: u32) -> Result<(), &'static str> {
+        self.wreg32(reg, val)
+    }
+
+    fn delay_us(&mut self, micros: u32) {
+        tsc::delay_us(u64::from(micros));
+    }
+
+    fn delay_ms(&mut self, millis: u32) {
+        tsc::delay_us(u64::from(millis).saturating_mul(1000));
+    }
+}
+
+/// Perform Polaris PCI CONFIG soft reset matching Linux `vi_asic_pci_config_reset`,
+/// keeping PCI bus mastering disabled throughout Stage 3.
+fn pci_config_reset(
+    addr: Address,
+    window: &paging::ReadWriteMmio,
+) -> Result<(u32, u32), &'static str> {
+    let cfg = config_space();
+    let scratch3_off = u64::from(registers::bif::BIOS_SCRATCH_3_INDEX) * 4;
+    let scratch7_off = u64::from(registers::bif::BIOS_SCRATCH_7_INDEX) * 4;
+    let memsize_off = u64::from(registers::bif::CONFIG_MEMSIZE_INDEX) * 4;
+
+    if let Some(s3) = window.read32(scratch3_off) {
+        let _ = window.write32(
+            scratch3_off,
+            s3 | registers::bif::ATOM_S3_ASIC_GUI_ENGINE_HUNG,
+        );
+    }
+
+    let cmd = cfg.read16(addr, COMMAND);
+    if cmd & COMMAND_BUS_MASTER != 0 {
+        cfg.write16(addr, COMMAND, cmd & !COMMAND_BUS_MASTER);
+    }
+
+    cfg.write32(
+        addr,
+        registers::bif::PCI_CONFIG_RESET_OFFSET,
+        registers::bif::ASIC_RESET_DATA,
+    );
+    tsc::delay_us(100);
+
+    let mut recovered = false;
+    for _ in 0..100_000u32 {
+        if window.read32(memsize_off).is_some_and(|v| v != u32::MAX) {
+            recovered = true;
+            break;
+        }
+        tsc::delay_us(1);
+    }
+
+    if let Some(s3) = window.read32(scratch3_off) {
+        let _ = window.write32(
+            scratch3_off,
+            s3 & !registers::bif::ATOM_S3_ASIC_GUI_ENGINE_HUNG,
+        );
+    }
+
+    if !recovered {
+        return Err("Polaris PCI CONFIG reset timed out");
+    }
+
+    let post_reset_s7 = window.read32(scratch7_off).unwrap_or(0);
+    let post_reset_mem = window.read32(memsize_off).unwrap_or(0);
+    Ok((post_reset_s7, post_reset_mem))
 }
 
 fn discover_bar5(
@@ -355,7 +513,11 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
             let posted = scratch7
                 .map(|v| v & registers::bif::ATOM_S7_ASIC_INIT_COMPLETE_MASK != 0)
                 .unwrap_or(false);
-            let mut backend = ReadOnlyVbiosBackend { device, posted };
+            let mut backend = KernelVbiosBackend {
+                device,
+                posted,
+                bar5: None,
+            };
             let target = vbios::PciRomIdentity {
                 bus: addr.bus,
                 device: addr.device,
@@ -370,6 +532,140 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
             let (bar5_addr, bar5_size) = pci::aperture(device, |offset| cfg.read32(addr, offset))?;
             // SAFETY: serialized boot probe, verified BAR5, no other aperture active.
             window = Some(unsafe { paging::map_read_only_mmio(PhysAddr(bar5_addr), bar5_size)? });
+            vbios_img = Some(img);
+            atom_parsed = Some(atom);
+        }
+        Mode::Post => {
+            let (bar5_addr, bar5_size) = pci::aperture(device, |offset| cfg.read32(addr, offset))?;
+            // Read pre-POST BIOS_SCRATCH_7 under ReadOnlyMmio without failing if
+            // CONFIG_MEMSIZE is 0 on a cold unposted card.
+            let pre_scratch7 = {
+                // SAFETY: serialized boot probe, verified BAR5, no other aperture active.
+                let ro = unsafe { paging::map_read_only_mmio(PhysAddr(bar5_addr), bar5_size)? };
+                ro.read32(u64::from(registers::bif::BIOS_SCRATCH_7_INDEX) * 4)
+            };
+            let posted = pre_scratch7
+                .map(|v| v & registers::bif::ATOM_S7_ASIC_INIT_COMPLETE_MASK != 0)
+                .unwrap_or(false);
+            let mut backend = KernelVbiosBackend {
+                device,
+                posted,
+                bar5: Some((bar5_addr, bar5_size)),
+            };
+            let target = vbios::PciRomIdentity {
+                bus: addr.bus,
+                device: addr.device,
+                function: addr.function,
+                vendor: device.vendor,
+                device_id: device.device_id,
+            };
+            let img = vbios::acquire(&mut backend, target)?;
+            let atom = atombios::parse(&img.bytes)?;
+            report_atombios(&img, &atom, pre_scratch7);
+
+            // Construct and validate the AtomBIOS VM before mapping writable MMIO.
+            let mut vm = atom_exec::AtomVm::new(&img.bytes, &atom).map_err(|e| {
+                crate::kerror!("amdgpu: AtomVM init failed: {:?}", e);
+                "AtomBIOS VM initialization failed"
+            })?;
+            crate::kinfo!(
+                "amdgpu: {} AtomVM ready (iio={} methods, scratch={} bytes)",
+                addr,
+                vm.iio_count(),
+                vm.scratch_len_bytes()
+            );
+
+            // Bounded writable BAR5 window strictly for BACO/PCI reset + ASIC_Init.
+            let stats = {
+                // SAFETY: serialized boot probe, verified BAR5, no other aperture active.
+                let rw = unsafe { paging::map_read_write_mmio(PhysAddr(bar5_addr), bar5_size)? };
+                let mut bar5_io = Bar5AtomIo { window: &rw };
+                if baco::is_capable(&mut bar5_io)? {
+                    let scratch3_off = u64::from(registers::bif::BIOS_SCRATCH_3_INDEX) * 4;
+                    let scratch7_off = u64::from(registers::bif::BIOS_SCRATCH_7_INDEX) * 4;
+                    let memsize_off = u64::from(registers::bif::CONFIG_MEMSIZE_INDEX) * 4;
+                    if let Some(s3) = rw.read32(scratch3_off) {
+                        let _ = rw.write32(
+                            scratch3_off,
+                            s3 | registers::bif::ATOM_S3_ASIC_GUI_ENGINE_HUNG,
+                        );
+                    }
+                    let cmd = cfg.read16(addr, COMMAND);
+                    if cmd & COMMAND_BUS_MASTER != 0 {
+                        cfg.write16(addr, COMMAND, cmd & !COMMAND_BUS_MASTER);
+                    }
+                    let baco_res = baco::reset(&mut bar5_io);
+                    if let Some(s3) = rw.read32(scratch3_off) {
+                        let _ = rw.write32(
+                            scratch3_off,
+                            s3 & !registers::bif::ATOM_S3_ASIC_GUI_ENGINE_HUNG,
+                        );
+                    }
+                    baco_res?;
+                    let reset_s7 = rw.read32(scratch7_off).unwrap_or(0);
+                    let reset_mem = rw.read32(memsize_off).unwrap_or(0);
+                    crate::kinfo!(
+                        "amdgpu: {} BACO reset complete (BIOS_SCRATCH_7={:#x}, CONFIG_MEMSIZE={:#x})",
+                        addr,
+                        reset_s7,
+                        reset_mem
+                    );
+                } else {
+                    let (reset_s7, reset_mem) = pci_config_reset(addr, &rw)?;
+                    crate::kinfo!(
+                        "amdgpu: {} PCI CONFIG reset complete (BIOS_SCRATCH_7={:#x}, CONFIG_MEMSIZE={:#x})",
+                        addr,
+                        reset_s7,
+                        reset_mem
+                    );
+                }
+                let res = vm.execute_asic_init(&mut bar5_io);
+                match res {
+                    Ok(stats) => stats,
+                    Err(e) => {
+                        let s = vm.stats();
+                        crate::kerror!(
+                            "amdgpu: {} ASIC_Init failed: {:?} (tables={}, ops={}, reads={}, writes={})",
+                            addr,
+                            e,
+                            s.tables_called,
+                            s.opcodes_executed,
+                            s.reg_reads,
+                            s.reg_writes
+                        );
+                        return Err("AtomBIOS ASIC_Init execution failed");
+                    }
+                }
+            };
+
+            // Verify post-POST hardware state under ReadOnlyMmio and keep RO guard.
+            let (ro, post_scratch7) = discover_bar5(device, true)?;
+            let post_s7 = post_scratch7.unwrap_or(0);
+            if post_s7 & registers::bif::ATOM_S7_ASIC_INIT_COMPLETE_MASK == 0 {
+                return Err("ASIC_Init did not set BIOS_SCRATCH_7 complete bit");
+            }
+            let bm = u8::from(cfg.read16(addr, COMMAND) & COMMAND_BUS_MASTER != 0);
+            if bm != 0 {
+                return Err("PCI bus master unexpectedly enabled after POST");
+            }
+            let total_delay_us = stats
+                .delays_us
+                .saturating_add(stats.delays_ms.saturating_mul(1000));
+            crate::kinfo!(
+                "amdgpu: {} ASIC_Init POST complete (tables={}, depth={}, ops={}, reads={}, writes={}, iio={}/{}, delay={}us, BIOS_SCRATCH_7={:#x}, bm={})",
+                addr,
+                stats.tables_called,
+                stats.max_depth,
+                stats.opcodes_executed,
+                stats.reg_reads,
+                stats.reg_writes,
+                stats.iio_reads,
+                stats.iio_writes,
+                total_delay_us,
+                post_s7,
+                bm
+            );
+            window = Some(ro);
             vbios_img = Some(img);
             atom_parsed = Some(atom);
         }

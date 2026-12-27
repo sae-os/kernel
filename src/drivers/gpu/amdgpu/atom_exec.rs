@@ -335,6 +335,7 @@ impl<'a> AtomVm<'a> {
         })
     }
 
+    #[cfg(any(test, host_model))]
     pub fn set_max_steps(&mut self, max_steps: usize) {
         self.max_steps = max_steps;
     }
