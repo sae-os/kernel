@@ -42,3 +42,11 @@ type = "bool"
 default = false
 feature = "qemu-exit"
 help = "Let the kernel exit QEMU through isa-debug-exit (port 0xf4). The tests above turn this on themselves."
+
+[[option]]
+id = "firmware_test"
+name = "Firmware loader boot test"
+type = "bool"
+default = false
+feature = "firmware-test"
+help = "Require the synthetic firmware-test image and exit QEMU after testing early loading, cancellation and deferred completion."

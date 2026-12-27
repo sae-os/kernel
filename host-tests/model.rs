@@ -33,6 +33,8 @@ mod exec_tests;
 mod fake_user;
 #[path = "../src/fs/mod.rs"]
 pub mod fs;
+#[path = "../src/firmware/mod.rs"]
+pub mod firmware;
 #[cfg(test)]
 mod fs_model;
 #[cfg(test)]

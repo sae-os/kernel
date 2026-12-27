@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod drivers;
 pub mod exec;
 pub mod fatal;
+pub mod firmware;
 pub mod fs;
 pub mod init;
 #[cfg(feature = "sysctl")]
@@ -273,6 +274,8 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     // After finish_boot: large files need the page heap (the static heap
     // is 10 MiB).
     fs::init(boot_info);
+    #[cfg(feature = "firmware-test")]
+    firmware::early_test();
     // Enable ACPI MCFG ECAM (if present) and scan PCI buses first so IOMMU
     // discovery sees the full bridge topology before enabling DMA remapping
     // and before any PCI driver probes.
