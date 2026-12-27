@@ -113,4 +113,4 @@ name = "AMD Polaris discovery"
 type = "bool"
 default = false
 feature = "amdgpu"
-help = "With saeos.amdgpu=probe, validate RX 570 PCI resources and SDMA files. No GPU execution or display support."
+help = "With saeos.amdgpu=probe, validate RX 570 PCI resources and SDMA files. Use saeos.amdgpu=discover to also read VRAM capacity through protected MMIO. No GPU execution or display support."

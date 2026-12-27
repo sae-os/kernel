@@ -156,3 +156,6 @@ mod amdgpu_firmware;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/pci.rs"]
 mod amdgpu_pci;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/registers.rs"]
+mod amdgpu_registers;

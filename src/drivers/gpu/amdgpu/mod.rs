@@ -1,16 +1,51 @@
-//! Discovery only. Do not enable bus mastering, map registers or submit work.
+//! Discovery only. Do not enable bus mastering, write registers or submit work.
 mod firmware;
 mod pci;
+mod registers;
+use crate::drivers::pci::device::Bar;
 use crate::drivers::pci::{config::ConfigSpace, config_space, device::PciDevice};
+use crate::mm::{PhysAddr, paging};
 use crate::{firmware::Firmware, sync::SpinMutex};
 use alloc::vec::Vec;
 
 // Keep successful probe state for the life of the PCI claim.
-static DEVICES: SpinMutex<Vec<(crate::drivers::pci::config::Address, [Firmware; 2])>> =
-    SpinMutex::new(Vec::new());
+struct Claim {
+    _address: crate::drivers::pci::config::Address,
+    _images: [Firmware; 2],
+    _window: Option<paging::ReadOnlyMmio>,
+}
+
+static DEVICES: SpinMutex<Vec<Claim>> = SpinMutex::new(Vec::new());
 
 pub fn matches(device: &PciDevice) -> bool {
-    crate::cmdline::params().get("saeos.amdgpu") == Some("probe") && pci::supported(device)
+    matches!(
+        crate::cmdline::params().get("saeos.amdgpu"),
+        Some("probe" | "discover")
+    ) && pci::supported(device)
+}
+
+fn discover(device: &PciDevice) -> Result<paging::ReadOnlyMmio, &'static str> {
+    let cfg = config_space();
+    let addr = device.address;
+    let Some(Bar::Memory { address, size, .. }) = device.bars[5] else {
+        return Err("missing register BAR");
+    };
+    let command = cfg.read16(addr, 4);
+    if command == u16::MAX || command & 2 == 0 {
+        return Err("PCI memory decoding unavailable");
+    }
+    if cfg.read32(addr, 0) != 0x67df1002 || u64::from(cfg.read32(addr, 0x24) & !15) != address {
+        return Err("PCI identity or BAR5 changed");
+    }
+    // SAFETY: serialized boot probe, matching 32-bit non-prefetchable BAR5
+    // checked by pci::check. Keep the guard alive through all volatile reads.
+    let window = unsafe { paging::map_read_only_mmio(PhysAddr(address), size)? };
+    let mib = registers::bif::vram_mib(size, |offset| {
+        // SAFETY: the register descriptor bounds the aligned DWORD inside BAR5.
+        unsafe { core::ptr::read_volatile((window.base().0 + offset) as *const u32) }
+    })?;
+    crate::kinfo!("amdgpu: {} CONFIG_MEMSIZE reports {} MiB VRAM", addr, mib);
+    Ok(window)
 }
 
 fn sdma(name: &str) -> Result<Firmware, &'static str> {
@@ -46,7 +81,16 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         sdma("amdgpu/polaris10_sdma.bin")?,
         sdma("amdgpu/polaris10_sdma1.bin")?,
     ];
-    DEVICES.lock().push((addr, images));
+    let window = if crate::cmdline::params().get("saeos.amdgpu") == Some("discover") {
+        Some(discover(device)?)
+    } else {
+        None
+    };
+    DEVICES.lock().push(Claim {
+        _address: addr,
+        _images: images,
+        _window: window,
+    });
     crate::kinfo!("amdgpu: {} discovery complete (no firmware upload)", addr);
     Ok(())
 }
