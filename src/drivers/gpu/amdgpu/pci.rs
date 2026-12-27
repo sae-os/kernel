@@ -49,3 +49,31 @@ pub fn check(bars: &[Option<Bar>; 6]) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// Recheck the live endpoint before BAR5 access. Never change PCI power or decode.
+pub fn aperture(dev: &PciDevice, read: impl Fn(u8) -> u32) -> Result<(u64, u64), &'static str> {
+    if !supported(dev) || read(0) != 0x67df1002 || read(8) != 0x030000ef {
+        return Err("unexpected live Polaris identity");
+    }
+    check(&dev.bars)?;
+    let Some(Bar::Memory { address, size, .. }) = dev.bars[5] else {
+        return Err("missing register BAR");
+    };
+    if u64::from(read(0x24)) != address {
+        return Err("BAR5 changed since enumeration");
+    }
+    let command = read(4) as u16;
+    if command == u16::MAX || command & 2 == 0 {
+        return Err("PCI memory decoding unavailable");
+    }
+    // PMCSR is four bytes into the standard power management capability.
+    if let Some(pm) = dev.has_capability(1) {
+        if !(0x40..=0xf8).contains(&pm) || pm & 3 != 0 || read(pm) as u8 != 1 {
+            return Err("invalid PCI power capability");
+        }
+        if read(pm + 4) & 3 != 0 {
+            return Err("GPU outside D0");
+        }
+    }
+    Ok((address, size))
+}

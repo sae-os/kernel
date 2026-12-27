@@ -379,3 +379,34 @@ fn firmware_polaris_probe() {
     }
     assert!(check(&dev.bars).is_err());
 }
+
+#[test]
+fn polaris_discovery_requires_live_memory_decode_and_d0() {
+    use crate::amdgpu_pci::aperture;
+    let config = FakeConfig::default();
+    let addr = Address::new(2, 0, 0);
+    let mut card = Builder::new(0x1002, 0x67df, 3, 0)
+        .memory64_bar(0, 0x7000000000, 256 << 20)
+        .memory64_bar(2, 0x7010000000, 2 << 20)
+        .io_bar(4, 0x7000, 256)
+        .memory_bar(5, 0x82200000, 256 << 10, false)
+        .capabilities(0x50, &[(0x50, 1, 0)]);
+    card.function.config[2] |= 0xef;
+    config.add(addr, card);
+    let mut dev = read_device(&config, addr).unwrap();
+    let read = |offset| config.read32(addr, offset);
+    assert_eq!(aperture(&dev, read), Ok((0x82200000, 256 << 10)));
+    for (offset, value) in [
+        (0, 0),
+        (8, 0),
+        (4, 0),
+        (4, u32::MAX),
+        (0x24, 0x82200001),
+        (0x50, 5),
+        (0x54, 3),
+    ] {
+        assert!(aperture(&dev, |reg| if reg == offset { value } else { read(reg) }).is_err());
+    }
+    dev.capabilities = vec![(1, 0xfc)];
+    assert!(aperture(&dev, read).is_err());
+}

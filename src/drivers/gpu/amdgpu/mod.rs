@@ -2,7 +2,6 @@
 mod firmware;
 mod pci;
 mod registers;
-use crate::drivers::pci::device::Bar;
 use crate::drivers::pci::{config::ConfigSpace, config_space, device::PciDevice};
 use crate::mm::{PhysAddr, paging};
 use crate::{firmware::Firmware, sync::SpinMutex};
@@ -27,25 +26,81 @@ pub fn matches(device: &PciDevice) -> bool {
 fn discover(device: &PciDevice) -> Result<paging::ReadOnlyMmio, &'static str> {
     let cfg = config_space();
     let addr = device.address;
-    let Some(Bar::Memory { address, size, .. }) = device.bars[5] else {
-        return Err("missing register BAR");
-    };
-    let command = cfg.read16(addr, 4);
-    if command == u16::MAX || command & 2 == 0 {
-        return Err("PCI memory decoding unavailable");
-    }
-    if cfg.read32(addr, 0) != 0x67df1002 || u64::from(cfg.read32(addr, 0x24) & !15) != address {
-        return Err("PCI identity or BAR5 changed");
-    }
+    let (address, size) = pci::aperture(device, |offset| cfg.read32(addr, offset))?;
     // SAFETY: serialized boot probe, matching 32-bit non-prefetchable BAR5
     // checked by pci::check. Keep the guard alive through all volatile reads.
     let window = unsafe { paging::map_read_only_mmio(PhysAddr(address), size)? };
-    let mib = registers::bif::vram_mib(size, |offset| {
+    let snapshot = registers::sample(size, |offset| {
         // SAFETY: the register descriptor bounds the aligned DWORD inside BAR5.
         unsafe { core::ptr::read_volatile((window.base().0 + offset) as *const u32) }
     })?;
-    crate::kinfo!("amdgpu: {} CONFIG_MEMSIZE reports {} MiB VRAM", addr, mib);
+    crate::kinfo!(
+        "amdgpu: {} CONFIG_MEMSIZE reports {} MiB VRAM",
+        addr,
+        snapshot.mib
+    );
+    report(&snapshot);
     Ok(window)
+}
+
+// A zero busy bit is a sample, not evidence that firmware is loaded
+// or a particular engine is present. Preserve unavailable values as '?'.
+fn report(s: &registers::Snapshot) {
+    use core::fmt;
+    struct Reading<T>(Option<T>);
+    impl<T: fmt::Display> fmt::Display for Reading<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match &self.0 {
+                Some(v) => v.fmt(f),
+                None => f.write_str("?"),
+            }
+        }
+    }
+    let bit = |v: Option<bool>| Reading(v.map(u8::from));
+    let flag = |word: Option<u32>, mask| bit(word.map(|v| v & mask != 0));
+    let [status, status2, status3] = s.srbm;
+    crate::kinfo!(
+        "amdgpu: BIF fuse revision {}, GMC width {} bits",
+        Reading(s.revision),
+        Reading(s.width)
+    );
+    crate::kinfo!(
+        "amdgpu: SRBM VMC busy {} MCC busy {} MCD busy {} MCC mask {}",
+        flag(status, 1 << 8),
+        flag(status, 1 << 11),
+        flag(status, 1 << 12),
+        Reading(status3.map(|v| v & 0xff))
+    );
+    crate::kinfo!(
+        "amdgpu: GRBM GUI active {} RLC busy {} CP busy {}",
+        flag(s.grbm[0], 1 << 31),
+        flag(s.grbm[1], 1 << 24),
+        bit(s.cp_busy)
+    );
+    crate::kinfo!(
+        "amdgpu: SDMA idle [{},{}] IH ring enabled {} IH busy {}",
+        bit(s.sdma_idle[0]),
+        bit(s.sdma_idle[1]),
+        bit(s.ih_ring),
+        flag(status, 1 << 17)
+    );
+    crate::kinfo!(
+        "amdgpu: SRBM UVD busy {} VCE busy [{},{}] SMU request pending {}",
+        flag(status, 1 << 19),
+        flag(status2, 1 << 7),
+        flag(status2, 1 << 14),
+        flag(status, 1 << 4)
+    );
+    let [a, b, c, d, e, f] = s.crtcs.map(bit);
+    crate::kinfo!(
+        "amdgpu: DCE CRTC master enables [{},{},{},{},{},{}]",
+        a,
+        b,
+        c,
+        d,
+        e,
+        f
+    );
 }
 
 fn sdma(name: &str) -> Result<Firmware, &'static str> {

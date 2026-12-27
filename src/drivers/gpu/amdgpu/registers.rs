@@ -10,7 +10,11 @@ impl<T> Register<T> {
         if offset + 4 > length {
             return Err("register outside BAR5");
         }
-        (self.decode)(load(offset))
+        let raw = load(offset);
+        if raw == u32::MAX {
+            return Err("BAR5 register did not respond");
+        }
+        (self.decode)(raw)
     }
 }
 
@@ -20,6 +24,12 @@ pub(super) mod bif {
     // Linux drivers/gpu/drm/amd/include/asic_reg/bif/bif_5_0_d.h,
     // mmCONFIG_MEMSIZE. gmc_v8_0.c interprets the result as MiB.
     // For discovery reject malformed upper bits instead of guessing capacity.
+    // PCIE_EFUSE4. Report only STRAP_BIF_ATI_REV_ID, not the whole fuse word.
+    pub(super) const REVISION: Register<u8> = Register {
+        index: 0xfc3,
+        decode: |raw| Ok((raw >> 28) as u8),
+    };
+
     const CONFIG_MEMSIZE: Register<u32> = Register {
         index: 0x150a,
         decode: |raw| match raw {
@@ -34,6 +44,133 @@ pub(super) mod bif {
     ) -> Result<u32, &'static str> {
         CONFIG_MEMSIZE.read(length, load)
     }
+}
+
+// Source names below refer to AMD's ASIC register tables in Linux v6.12.
+// Optional telemetry never selects an instance, wakes an engine or polls.
+mod gmc {
+    use super::Register;
+
+    // gmc_8_1: MC_ARB_RAMCFG.CHANSIZE and MC_SHARED_CHMAP.NOOFCHAN.
+    pub(super) const CHANNEL_BITS: Register<u16> = Register {
+        index: 0x9d8,
+        decode: |value| Ok(if value & 0x100 != 0 { 64 } else { 32 }),
+    };
+    pub(super) const CHANNELS: Register<u16> = Register {
+        index: 0x801,
+        decode: |value| {
+            [1, 2, 4, 8, 3, 6, 10, 12, 16]
+                .get(((value >> 12) & 15) as usize)
+                .copied()
+                .ok_or("reserved memory channel encoding")
+        },
+    };
+}
+
+mod oss {
+    use super::Register;
+
+    // oss_3_0: SRBM_STATUS{,2,3} expose busy bits even for blocks whose
+    // local registers we avoid. Read the shared word once per sample.
+    pub(super) const STATUS: Register<u32> = Register {
+        index: 0x394,
+        decode: Ok,
+    };
+    pub(super) const STATUS2: Register<u32> = Register {
+        index: 0x393,
+        decode: Ok,
+    };
+    pub(super) const STATUS3: Register<u32> = Register {
+        index: 0x395,
+        decode: Ok,
+    };
+    pub(super) const IH_RING: Register<bool> = Register {
+        index: 0xe30,
+        decode: |v| Ok(v & 1 != 0),
+    };
+    // Both instances have a direct STATUS_REG.IDLE field.
+    pub(super) const SDMA_IDLE: [Register<bool>; 2] = [idle(0x340d), idle(0x360d)];
+    const fn idle(index: u32) -> Register<bool> {
+        Register {
+            index,
+            decode: |v| Ok(v & 1 != 0),
+        }
+    }
+}
+
+mod gfx {
+    use super::Register;
+
+    // gfx_8_0: these are global status registers. No GRBM_GFX_INDEX writes.
+    pub(super) const GRBM: Register<u32> = Register {
+        index: 0x2004,
+        decode: Ok,
+    };
+    pub(super) const GRBM2: Register<u32> = Register {
+        index: 0x2002,
+        decode: Ok,
+    };
+    pub(super) const CP_BUSY: Register<bool> = Register {
+        index: 0x21a0,
+        decode: |v| Ok(v >> 31 != 0),
+    };
+}
+
+mod dce {
+    use super::Register;
+
+    // dce_11_0: Polaris10 has six CRTC_CONTROL.MASTER_EN fields.
+    // CRTC3 crosses a gap. Do not derive these offsets from the first pair.
+    const fn master(index: u32) -> Register<bool> {
+        Register {
+            index,
+            decode: |v| Ok(v & 1 != 0),
+        }
+    }
+    pub(super) const ENABLED: [Register<bool>; 6] = [
+        master(0x1b9c),
+        master(0x1d9c),
+        master(0x1f9c),
+        master(0x419c),
+        master(0x439c),
+        master(0x459c),
+    ];
+}
+
+pub(super) struct Snapshot {
+    pub mib: u32,
+    pub revision: Option<u8>,
+    pub width: Option<u16>,
+    pub srbm: [Option<u32>; 3],
+    pub grbm: [Option<u32>; 2],
+    pub cp_busy: Option<bool>,
+    pub sdma_idle: [Option<bool>; 2],
+    pub ih_ring: Option<bool>,
+    pub crtcs: [Option<bool>; 6],
+}
+
+pub(super) fn sample(
+    length: u64,
+    mut load: impl FnMut(u64) -> u32,
+) -> Result<Snapshot, &'static str> {
+    let mib = bif::vram_mib(length, &mut load)?;
+    let revision = bif::REVISION.read(length, &mut load).ok();
+    let width = gmc::CHANNELS
+        .read(length, &mut load)
+        .ok()
+        .zip(gmc::CHANNEL_BITS.read(length, &mut load).ok())
+        .map(|(channels, bits)| channels * bits);
+    Ok(Snapshot {
+        mib,
+        revision,
+        width,
+        srbm: [oss::STATUS, oss::STATUS2, oss::STATUS3].map(|r| r.read(length, &mut load).ok()),
+        grbm: [gfx::GRBM, gfx::GRBM2].map(|r| r.read(length, &mut load).ok()),
+        cp_busy: gfx::CP_BUSY.read(length, &mut load).ok(),
+        sdma_idle: oss::SDMA_IDLE.map(|r| r.read(length, &mut load).ok()),
+        ih_ring: oss::IH_RING.read(length, &mut load).ok(),
+        crtcs: dce::ENABLED.map(|r| r.read(length, &mut load).ok()),
+    })
 }
 
 #[cfg(test)]
@@ -59,5 +196,65 @@ mod tests {
         for raw in [0, 1, 8191, 0xffff2000, u32::MAX] {
             assert!(vram_mib(256 << 10, |_| raw).is_err());
         }
+    }
+
+    #[test]
+    fn only_reviewed_offsets_are_read_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        let snap = super::sample(256 << 10, |offset| {
+            assert_eq!(offset % 4, 0);
+            assert!(seen.insert(offset));
+            match offset / 4 {
+                0x150a => 8192,
+                0xfc3 => 0x51234567,
+                0x801 => 3 << 12,
+                0x9d8 => 0,
+                0x394 | 0x393 | 0x395 | 0x2004 | 0x2002 => 0,
+                0x21a0 => 1 << 31,
+                0x340d | 0xe30 | 0x419c => 1,
+                0x360d | 0x1b9c | 0x1d9c | 0x1f9c | 0x439c | 0x459c => 0,
+                _ => panic!("unapproved offset"),
+            }
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 19);
+        assert_eq!(
+            (snap.mib, snap.revision, snap.width),
+            (8192, Some(5), Some(256))
+        );
+        assert_eq!(snap.srbm, [Some(0); 3]);
+        assert_eq!(snap.grbm, [Some(0); 2]);
+        assert_eq!(snap.cp_busy, Some(true));
+        assert_eq!(snap.sdma_idle, [Some(true), Some(false)]);
+        assert_eq!(snap.ih_ring, Some(true));
+        assert_eq!(
+            snap.crtcs,
+            [false, false, false, true, false, false].map(Some)
+        );
+    }
+
+    #[test]
+    fn bad_core_stops_and_bad_optional_data_is_local() {
+        let mut reads = 0;
+        assert!(
+            super::sample(256 << 10, |_| {
+                reads += 1;
+                u32::MAX
+            })
+            .is_err()
+        );
+        assert_eq!(reads, 1);
+        let snap = super::sample(256 << 10, |offset| match offset / 4 {
+            0x150a => 4096,
+            0x801 => 15 << 12,
+            0x9d8 => 256,
+            0x360d => 1,
+            _ => u32::MAX,
+        })
+        .unwrap();
+        assert_eq!(snap.width, None);
+        assert_eq!(snap.srbm, [None; 3]);
+        assert_eq!(snap.sdma_idle, [None, Some(true)]);
+        assert_eq!(snap.crtcs, [None; 6]);
     }
 }
