@@ -149,3 +149,10 @@ pub mod crypto;
 pub mod sysctl;
 #[cfg(all(test, feature = "crypto-user-api"))]
 mod aead_tests;
+
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/firmware.rs"]
+mod amdgpu_firmware;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/pci.rs"]
+mod amdgpu_pci;

@@ -10,7 +10,7 @@ default-target = "x86_64-unknown-none"
 
 [lints.rust]
 # Set by tools/host-tests/build.rs when the task code is built into the model.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(host_model)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(host_model)", "cfg(kani)"] }
 
 [features]
 default = []
@@ -47,6 +47,7 @@ net = ["procfs"]
 e1000 = ["net"]
 virtio-blk = []
 virtio-rng = []
+amdgpu = []
 virtio-gpu = []
 virtio-gpu-virgl = ["virtio-gpu"]
 procfs = []

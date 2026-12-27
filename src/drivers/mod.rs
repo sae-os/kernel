@@ -9,6 +9,8 @@ pub mod fb;
 pub mod font;
 #[cfg(feature = "framebuffer")]
 pub mod framebuffer;
+#[cfg(feature = "amdgpu")]
+pub mod gpu;
 #[cfg(feature = "hda")]
 pub mod hda;
 pub mod keyboard;

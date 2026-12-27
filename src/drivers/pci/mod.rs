@@ -209,6 +209,12 @@ mod kernel {
 
     /// Drivers, tried in order; the first that matches claims a device.
     static DRIVERS: &[PciDriver] = &[
+        #[cfg(feature = "amdgpu")]
+        PciDriver {
+            name: "amdgpu",
+            matches: crate::drivers::gpu::amdgpu::matches,
+            probe: crate::drivers::gpu::amdgpu::probe,
+        },
         #[cfg(any(feature = "usb-keyboard", feature = "usb-mouse"))]
         PciDriver {
             name: "xhci",

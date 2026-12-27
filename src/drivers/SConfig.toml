@@ -106,3 +106,11 @@ type = "bool"
 default = false
 feature = "virtio-gpu-virgl"
 help = "Enable classic VirGL capability discovery on VirtIO GPU devices with a host OpenGL renderer. Includes the VirtIO GPU 2D driver."
+
+[[option]]
+id = "amdgpu"
+name = "AMD Polaris discovery"
+type = "bool"
+default = false
+feature = "amdgpu"
+help = "With saeos.amdgpu=probe, validate RX 570 PCI resources and SDMA files. No GPU execution or display support."

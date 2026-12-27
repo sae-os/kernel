@@ -349,3 +349,33 @@ fn capabilities_are_listed_and_cycles_stop() {
     config.add(none, Builder::new(0x8086, 3, 0x04, 0x03));
     assert!(read_device(&config, none).unwrap().capabilities.is_empty());
 }
+
+#[test]
+fn firmware_polaris_probe() {
+    use crate::amdgpu_pci::{check, supported};
+    let config = FakeConfig::default();
+    let address = Address::new(2, 0, 0);
+    let mut card = Builder::new(0x1002, 0x67df, 3, 0)
+        .memory64_bar(0, 0x7000000000, 256 << 20)
+        .memory64_bar(2, 0x7010000000, 2 << 20)
+        .io_bar(4, 0x7000, 256)
+        .memory_bar(5, 0x82200000, 256 << 10, false);
+    card.function.config[2] |= 0xef;
+    config.add(address, card);
+    let mut dev = read_device(&config, address).unwrap();
+    assert!(supported(&dev));
+    assert!(check(&dev.bars).is_ok());
+    dev.revision = 0;
+    assert!(!supported(&dev));
+    dev.device_id = 0xaaf0;
+    assert!(!supported(&dev));
+    for index in [0, 2, 4, 5] {
+        let mut bars = dev.bars;
+        bars[index] = None;
+        assert!(check(&bars).is_err());
+    }
+    if let Some(Bar::Memory { address, .. }) = &mut dev.bars[2] {
+        *address = 0x7000000000;
+    }
+    assert!(check(&dev.bars).is_err());
+}
