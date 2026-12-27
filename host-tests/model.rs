@@ -171,3 +171,7 @@ mod amdgpu_atom_exec;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/baco.rs"]
 mod amdgpu_baco;
+
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/inventory.rs"]
+mod amdgpu_inventory;
