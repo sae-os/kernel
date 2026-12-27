@@ -14,3 +14,16 @@ precedence = "override"
 SPDX-FileCopyrightText = ["2026 Sreehari Anil", "Sora Sagano"]
 SPDX-License-Identifier = "AGPL-3.0-only AND CC0-1.0"
 
+[[annotations]]
+# The AMDGPU driver references register definitions, AtomBIOS structures,
+# bytecode interpreter semantics, VBIOS acquisition ordering, and BACO
+# reset sequences from the MIT-licensed Linux drivers/gpu/drm/amd tree.
+path = "src/drivers/gpu/amdgpu/**"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "2026 Sreehari Anil",
+    "2006-2019 Advanced Micro Devices, Inc.",
+    "2008 Red Hat Inc.",
+    "2009 Jerome Glisse",
+]
+SPDX-License-Identifier = "AGPL-3.0-only AND MIT"
