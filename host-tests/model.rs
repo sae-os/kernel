@@ -165,3 +165,6 @@ mod amdgpu_vbios;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/atombios.rs"]
 mod amdgpu_atombios;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/atom_exec.rs"]
+mod amdgpu_atom_exec;

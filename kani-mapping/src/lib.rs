@@ -1,5 +1,7 @@
 #![cfg(kani)]
 
+extern crate alloc;
+
 // Import the production mapping planner and its real input types, rather than
 // maintaining a verification-only copy of either implementation.
 #[path = "../../src/boot/boot_info.rs"]
@@ -278,5 +280,41 @@ fn vbios_span_and_pci_rom_bounds_never_overflow() {
         assert!(size.is_power_of_two());
         assert_eq!(addr % size, 0);
         assert!(addr.checked_add(size).is_some_and(|e| e <= 0xfec0_0000));
+    }
+}
+
+#[path = "../../src/drivers/gpu/amdgpu/atom_exec.rs"]
+mod atom_exec;
+#[path = "../../src/drivers/gpu/amdgpu/atombios.rs"]
+mod atombios;
+
+#[kani::proof]
+fn atom_exec_bit_mask_iio_and_merge_never_overflow() {
+    let width: u8 = kani::any();
+    let mask = atom_exec::bit_mask(width);
+    if width == 0 {
+        assert_eq!(mask, 0);
+    } else if width >= 32 {
+        assert_eq!(mask, u32::MAX);
+    } else {
+        assert_eq!(mask.count_ones(), u32::from(width));
+        assert_eq!(mask, (1u32 << width) - 1);
+    }
+
+    let temp: u32 = kani::any();
+    let src: u32 = kani::any();
+    let src_shift: u8 = kani::any();
+    let dst_shift: u8 = kani::any();
+    let moved = atom_exec::iio_move_bits(temp, src, width, src_shift, dst_shift);
+    if width == 0 || dst_shift >= 32 {
+        assert_eq!(moved, temp);
+    }
+
+    let val: u32 = kani::any();
+    let saved: u32 = kani::any();
+    let align: u8 = kani::any();
+    let merged = atom_exec::merge_dst_field(val, saved, align);
+    if (align & 7) == 0 {
+        assert_eq!(merged, val);
     }
 }
