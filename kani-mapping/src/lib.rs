@@ -336,7 +336,7 @@ fn pm4_ring_span_and_dispatch_bounds_never_overflow() {
         assert!(words > 0 && words <= amdgpu_pm4::GFX_RING_WORDS);
         assert!(end >= wptr + words);
         assert_eq!((end - wptr) % amdgpu_pm4::GFX_ALIGN_WORDS, 0);
-        assert!(end - wptr <= amdgpu_pm4::GFX_RING_WORDS);
+        assert!(end - wptr < amdgpu_pm4::GFX_RING_WORDS);
         assert!(next < amdgpu_pm4::GFX_RING_WORDS);
         assert_eq!(next, end % amdgpu_pm4::GFX_RING_WORDS);
     }
@@ -361,5 +361,20 @@ fn pm4_ring_span_and_dispatch_bounds_never_overflow() {
         assert!(dst_va + bytes <= 1u64 << 40);
         assert!(src_va.abs_diff(dst_va) >= bytes);
         assert!(cmd.as_slice().len() <= amdgpu_pm4::GFX_ALIGN_WORDS);
+    }
+}
+
+#[kani::proof]
+fn gfx803_draw_window_bounds() {
+    use amdgpu_pm4::draw::*;
+    let base: u64 = kani::any();
+    if check_base(base).is_ok() {
+        assert_eq!(base & 65535, 0);
+        assert!(base + TARGET + (SIZE + GUARD) as u64 <= 1 << 40);
+        assert!(base + VS >= base + 0x41000);
+        assert!(VS + 4096 <= PS && PS + 4096 <= TEX_PS && TEX_PS + 4096 <= VERTICES);
+        assert!(VERTICES + 96 <= IMAGE - GUARD as u64);
+        assert!(IMAGE + (8 * STRIDE + GUARD) as u64 <= TARGET - GUARD as u64);
+        assert!(TARGET + (SIZE + GUARD) as u64 <= 2 << 20);
     }
 }

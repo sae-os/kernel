@@ -3,6 +3,9 @@
 //! gfx_8_0_d.h, gfx_8_0_sh_mask.h, and gfx_8_0_enum.h.
 #![cfg_attr(any(test, kani), allow(dead_code))]
 
+#[path = "draw.rs"]
+pub mod draw;
+
 pub const GFX_RING_WORDS: usize = 1024;
 pub const GFX_ALIGN_WORDS: usize = 256;
 pub const MAX_COMPUTE_WORDS: u32 = 16384;
@@ -146,7 +149,7 @@ pub fn padded_span(
     let padded = words
         .checked_next_multiple_of(align_words)
         .ok_or("ring submission overflow")?;
-    if padded > ring_words {
+    if padded >= ring_words {
         return Err("ring submission exceeds ring");
     }
     let end = wptr.checked_add(padded).ok_or("ring end overflow")?;
@@ -536,6 +539,7 @@ mod tests {
         assert_eq!(padded_span(768, 48, 1024, 256), Ok((1024, 0)));
         assert_eq!(padded_span(768, 256, 1024, 256), Ok((1024, 0)));
         assert!(padded_span(0, 0, 1024, 256).is_err());
+        assert!(padded_span(0, 1024, 1024, 256).is_err());
         assert!(padded_span(0, 1025, 1024, 256).is_err());
         assert!(padded_span(1024, 1, 1024, 256).is_err());
     }
