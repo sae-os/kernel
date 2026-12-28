@@ -18,6 +18,39 @@ fn interrupt(_: u8) {
 
 const CP_INT_CNTL_RING0: u64 = 0x306a;
 const TIME_STAMP_INT_ENABLE: u32 = 1 << 26;
+const LB_INTERRUPT_MASK: u64 = 0x1ac8;
+const LB_VBLANK_STATUS: u64 = 0x1acb;
+const GRPH_INTERRUPT_STATUS: u64 = 0x1a16;
+const GRPH_INTERRUPT_CONTROL: u64 = 0x1a17;
+const DC_HPD0_INT_CONTROL: u64 = 0x1899;
+
+pub(super) const IV_SRC_CRTC0_VBLANK: u32 = 1;
+pub(super) const IV_SRC_CRTC0_PFLIP: u32 = 8;
+pub(super) const IV_SRC_HPD: u32 = 42;
+pub(super) const IV_SRC_GFX_EOP: u32 = 181;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct DisplayCounters {
+    pub vblank: u32,
+    pub pflip: u32,
+    pub hpd: u32,
+    pub gfx_eop: u32,
+    pub hpd_pending: bool,
+}
+
+// Mask every DCE interrupt source (CRTC0 VBlank/PageFlip + all 6 HPD lines).
+pub(super) fn mask_display_irqs(s: &Session<'_>) -> Res<()> {
+    s.change(LB_INTERRUPT_MASK, 1, 0)?;
+    s.write(LB_VBLANK_STATUS, 0x10)?;
+    s.change(GRPH_INTERRUPT_CONTROL, 1, 0)?;
+    s.write(GRPH_INTERRUPT_STATUS, 0x100)?;
+    for hpd in 0u64..6 {
+        let reg = DC_HPD0_INT_CONTROL + hpd * 8;
+        let v = s.read(reg)?;
+        s.write(reg, (v & !(1 << 16)) | 1)?;
+    }
+    Ok(())
+}
 
 // tonga_ih_disable_interrupts clears both pointers after masking the ring.
 // Disabling only RB_ENABLE and ENABLE_INTR left IH_BUSY asserted on this board.
@@ -25,6 +58,7 @@ const TIME_STAMP_INT_ENABLE: u32 = 1 << 26;
 pub(super) fn disable(s: &Session<'_>) -> Res<()> {
     s.change(0x3404, 1, 0)?;
     s.change(CP_INT_CNTL_RING0, TIME_STAMP_INT_ENABLE, 0)?;
+    let _ = mask_display_irqs(s);
     s.change(0xe30, 0x20001, 0)?;
     s.write(0xe32, 0)?;
     s.write(0xe33, 0)?;
@@ -38,6 +72,8 @@ pub(super) struct Handler {
     consumed: u32,
     rptr: u32,
     iv_count: u32,
+    display_hpd_index: Option<u8>,
+    display: DisplayCounters,
 }
 
 impl Handler {
@@ -73,6 +109,8 @@ impl Handler {
             consumed: 0,
             rptr: 0,
             iv_count: 0,
+            display_hpd_index: None,
+            display: DisplayCounters::default(),
         })
     }
     pub fn start(s: &Session<'_>) -> Res<Self> {
@@ -84,6 +122,22 @@ impl Handler {
         let h = Self::arm(s)?;
         s.change(CP_INT_CNTL_RING0, 0, TIME_STAMP_INT_ENABLE)?;
         Ok(h)
+    }
+    pub fn start_display(s: &Session<'_>, hpd_index: u8, enable_gfx_eop: bool) -> Res<Self> {
+        let mut h = Self::arm(s)?;
+        h.display_hpd_index = Some(hpd_index);
+        if enable_gfx_eop {
+            s.change(CP_INT_CNTL_RING0, 0, TIME_STAMP_INT_ENABLE)?;
+        }
+        Ok(h)
+    }
+    pub fn display_counters(&self) -> DisplayCounters {
+        self.display
+    }
+    pub fn take_hpd_pending(&mut self) -> bool {
+        let p = self.display.hpd_pending;
+        self.display.hpd_pending = false;
+        p
     }
     pub fn wait(&mut self, s: &Session<'_>, seq: u32) -> Res<()> {
         let buf = s.ih.as_ref().ok_or("missing IH ring")?;
@@ -128,7 +182,84 @@ impl Handler {
         );
         Err("GPU interrupt timeout")
     }
+    /// Drain any pending IVs in display+GFX multiplexed mode, acknowledging
+    /// hardware DCE latches as each IV is consumed. Bounded against IRQ storms.
+    pub fn drain_display(&mut self, s: &Session<'_>) -> Res<u32> {
+        let hpd_target = self.display_hpd_index.ok_or("IH not in display mode")?;
+        let buf = s.ih.as_ref().ok_or("missing IH ring")?;
+        buf.sync_for_cpu();
+        let wptr = sdma::observe(buf, 4096);
+        if wptr >= 4096 || (wptr & 15) != 0 {
+            crate::kerror!("amdgpu: invalid IH wptr={:#x}", wptr);
+            return Err("invalid IH write pointer");
+        }
+        let mut drained = 0u32;
+        while self.rptr != wptr {
+            if drained >= 256 {
+                let _ = mask_display_irqs(s);
+                return Err("display interrupt storm");
+            }
+            let off = self.rptr as usize;
+            let source = sdma::observe(buf, off) & 255;
+            let context = sdma::observe(buf, off + 4) & 0xfffffff;
+            let ring = sdma::observe(buf, off + 8) & 255;
+            match source {
+                IV_SRC_CRTC0_VBLANK if context == 0 => {
+                    s.write(LB_VBLANK_STATUS, 0x10)?;
+                    self.display.vblank = self.display.vblank.saturating_add(1);
+                }
+                IV_SRC_CRTC0_PFLIP => {
+                    s.write(GRPH_INTERRUPT_STATUS, 0x100)?;
+                    self.display.pflip = self.display.pflip.saturating_add(1);
+                }
+                IV_SRC_HPD if context == u32::from(hpd_target) => {
+                    // Ack HPD latch and flip polarity based on DC_HPD_SENSE_DELAYED (bit 4),
+                    // matching Linux irq_service_dce110.c hpd_ack().
+                    let status_reg = (DC_HPD0_INT_CONTROL - 1) + u64::from(hpd_target) * 8;
+                    let ctrl_reg = DC_HPD0_INT_CONTROL + u64::from(hpd_target) * 8;
+                    let connected = (s.read(status_reg)? & (1 << 4)) != 0;
+                    let mut v = s.read(ctrl_reg)?;
+                    if connected {
+                        v &= !(1 << 8);
+                    } else {
+                        v |= 1 << 8;
+                    }
+                    s.write(ctrl_reg, v | 1)?;
+                    self.display.hpd = self.display.hpd.saturating_add(1);
+                    self.display.hpd_pending = true;
+                }
+                IV_SRC_GFX_EOP if context == 0 && ring == 0 => {
+                    self.display.gfx_eop = self.display.gfx_eop.saturating_add(1);
+                }
+                _ => {
+                    crate::kerror!(
+                        "amdgpu: unexpected display IV rptr={:#x} wptr={:#x} src={} context={} ring={}",
+                        self.rptr,
+                        wptr,
+                        source,
+                        context,
+                        ring
+                    );
+                    return Err("unexpected display interrupt vector");
+                }
+            }
+            self.rptr = (self.rptr + 16) & 4095;
+            self.iv_count = self.iv_count.saturating_add(1);
+            drained += 1;
+        }
+        if drained > 0 {
+            buf.sync_for_device();
+            s.write(0xe32, self.rptr)?;
+            self.consumed = DELIVERY.load(Ordering::Acquire);
+        }
+        Ok(drained)
+    }
     fn drain_gfx_ivs(&mut self, s: &Session<'_>) -> Res<u32> {
+        if self.display_hpd_index.is_some() {
+            let before = self.display.gfx_eop;
+            let _ = self.drain_display(s)?;
+            return Ok(self.display.gfx_eop - before);
+        }
         let buf = s.ih.as_ref().ok_or("missing IH ring")?;
         buf.sync_for_cpu();
         let wptr = sdma::observe(buf, 4096);
@@ -142,7 +273,7 @@ impl Handler {
             let source = sdma::observe(buf, off) & 255;
             let context = sdma::observe(buf, off + 4) & 0xfffffff;
             let ring = sdma::observe(buf, off + 8) & 255;
-            if source != 181 || context != 0 || ring != 0 {
+            if source != IV_SRC_GFX_EOP || context != 0 || ring != 0 {
                 crate::kerror!(
                     "amdgpu: unexpected GFX IV rptr={:#x} wptr={:#x} src={} context={} ring={}",
                     self.rptr,
@@ -170,7 +301,7 @@ impl Handler {
         let mut got_iv = false;
         for _ in 0..40000 {
             let delivered = DELIVERY.load(Ordering::Acquire) > start_delivery;
-            if delivered && self.drain_gfx_ivs(s)? > 0 {
+            if (delivered || self.display_hpd_index.is_some()) && self.drain_gfx_ivs(s)? > 0 {
                 got_iv = true;
             }
             let fence = u64::from(sdma::observe(&s.wb, packets::GFX_FENCE_OFF))
@@ -246,5 +377,34 @@ impl Handler {
             self.iv_count
         );
         Ok(())
+    }
+    pub fn stop_display(mut self, s: &Session<'_>) -> Res<DisplayCounters> {
+        mask_display_irqs(s)?;
+        s.change(CP_INT_CNTL_RING0, TIME_STAMP_INT_ENABLE, 0)?;
+        tsc::delay_us(2000);
+        let _ = self.drain_display(s)?;
+        s.idle()?;
+        let _ = self.drain_display(s)?;
+        let final_ptr = self.rptr;
+        s.wait(0xe32, 0x3fffc, final_ptr)?;
+        s.wait(0xe33, 0x3fffd, final_ptr)?;
+        let msis_before = DELIVERY.load(Ordering::Acquire);
+        crate::kinfo!(
+            "amdgpu: IH display drained ivs={} vblank={} pflip={} hpd={} gfx={} msis={} ptr={}",
+            self.iv_count,
+            self.display.vblank,
+            self.display.pflip,
+            self.display.hpd,
+            self.display.gfx_eop,
+            msis_before,
+            final_ptr
+        );
+        disable(s)?;
+        self.msi.quiesce();
+        let msis_after = DELIVERY.load(Ordering::Acquire);
+        if msis_after != msis_before {
+            return Err("spurious display MSI after IH quiesce");
+        }
+        Ok(self.display)
     }
 }

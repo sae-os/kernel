@@ -42,10 +42,13 @@ fn buffer(device: &PciDevice, len: usize, access: DmaAccess) -> Res<DmaBuffer> {
 
 impl Session<'_> {
     pub fn read(&self, reg: u64) -> Res<u32> {
-        self.regs
-            .read32(reg * 4)
-            .filter(|v| *v != u32::MAX)
-            .ok_or("GPU register unavailable")
+        match self.regs.read32(reg * 4) {
+            Some(value) if value != u32::MAX => Ok(value),
+            sample => {
+                crate::kerror!("amdgpu: BAR5 read failed reg={reg:#x} sample={sample:#x?}");
+                Err("GPU register unavailable")
+            }
+        }
     }
     pub fn write(&self, reg: u64, v: u32) -> Res<()> {
         self.regs
@@ -194,6 +197,9 @@ impl Session<'_> {
             }
             self.wait(0x394, 0x20000, 0)?;
         }
+        if self.read(0x1b9c)? & 0x10001 != 0 {
+            return Err("DCE CRTC0 still enabled");
+        }
         self.write(0x504, 0)?;
         self.invalidate()?;
         self.change(0x819, 0x43, 0)?;
@@ -218,7 +224,13 @@ impl Session<'_> {
     }
 }
 
-pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) -> Res<()> {
+pub(super) fn run(
+    device: &PciDevice,
+    layout: &inventory::Layout,
+    rom: &[u8],
+    atom: &atombios::AtomBios,
+    mode: Mode,
+) -> Res<()> {
     let cfg = config_space();
     let addr = device.address;
     if !iommu::translates_device(addr)
@@ -250,7 +262,13 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) ->
         ),
         ih: if matches!(
             mode,
-            Mode::Draw(pm4::draw::Pass::Irq) | Mode::Irq | Mode::GfxIrq | Mode::Compute
+            Mode::Draw(pm4::draw::Pass::Irq)
+                | Mode::Irq
+                | Mode::GfxIrq
+                | Mode::Compute
+                | Mode::Hdmi(
+                    hdmi::HdmiMode::Flip | hdmi::HdmiMode::Render | hdmi::HdmiMode::Hotplug
+                )
         ) {
             Some(buffer(device, 8192, DmaAccess::READ_WRITE)?)
         } else {
@@ -273,6 +291,7 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) ->
         Mode::Draw(_) | Mode::GfxRing | Mode::GfxIrq | Mode::Compute => {
             gfx8::run(&mut session, mode)
         }
+        Mode::Hdmi(hm) => hdmi::run_session(&mut session, layout, rom, atom, hm),
         _ => Err("unsupported queue mode"),
     });
     if let Err(reason) = session.shutdown() {

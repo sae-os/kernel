@@ -16,14 +16,24 @@
 //! - `gfx-irq` (Stage 5B): CP_RB0 EOP interrupts across ring wrap via Tonga IH.
 //! - `compute` (Stage 5C): live multi-workgroup GCN4 compute shader + SDMA interop.
 //! - Stage 6: rt-copy, triangle, triangle-rgb, triangle-texture, triangle-irq.
+//! - Stage 7: hdmi-ddc, hdmi-scanout, hdmi-light, hdmi-flip, hdmi-render, hdmi-hotplug.
 mod atom_exec;
 mod atombios;
 mod baco;
+#[cfg(feature = "iommu")]
+mod dce;
+#[cfg(feature = "iommu")]
+mod dce_atom;
+mod ddc;
+mod edid;
 mod firmware;
 #[cfg(feature = "iommu")]
 mod gart;
 #[cfg(feature = "iommu")]
 mod gfx8;
+mod hdmi;
+#[cfg(feature = "iommu")]
+mod hotplug;
 #[cfg(feature = "iommu")]
 mod ih;
 mod inventory;
@@ -34,6 +44,8 @@ mod pins;
 #[cfg(feature = "iommu")]
 mod pm4;
 mod registers;
+#[cfg(feature = "iommu")]
+mod scanout;
 mod scratch;
 #[cfg(feature = "iommu")]
 mod sdma;
@@ -60,6 +72,7 @@ enum Mode {
     Post,
     Inventory,
     Scratch,
+    HdmiDdc,
     Ucode,
     #[cfg(feature = "iommu")]
     Gart,
@@ -77,6 +90,8 @@ enum Mode {
     Compute,
     #[cfg(feature = "iommu")]
     Draw(pm4::draw::Pass),
+    #[cfg(feature = "iommu")]
+    Hdmi(hdmi::HdmiMode),
 }
 
 impl Mode {
@@ -91,7 +106,8 @@ impl Mode {
             | Self::GfxRing
             | Self::GfxIrq
             | Self::Compute
-            | Self::Draw(_) => true,
+            | Self::Draw(_)
+            | Self::Hdmi(_) => true,
             _ => false,
         }
     }
@@ -118,6 +134,17 @@ fn active_mode() -> Option<Mode> {
         Some("triangle-irq") => Some(Mode::Draw(pm4::draw::Pass::Irq)),
         #[cfg(feature = "iommu")]
         Some("compute") => Some(Mode::Compute),
+        Some("hdmi-ddc") => Some(Mode::HdmiDdc),
+        #[cfg(feature = "iommu")]
+        Some("hdmi-scanout") => Some(Mode::Hdmi(hdmi::HdmiMode::Scanout)),
+        #[cfg(feature = "iommu")]
+        Some("hdmi-light") => Some(Mode::Hdmi(hdmi::HdmiMode::Light)),
+        #[cfg(feature = "iommu")]
+        Some("hdmi-flip") => Some(Mode::Hdmi(hdmi::HdmiMode::Flip)),
+        #[cfg(feature = "iommu")]
+        Some("hdmi-render") => Some(Mode::Hdmi(hdmi::HdmiMode::Render)),
+        #[cfg(feature = "iommu")]
+        Some("hdmi-hotplug") => Some(Mode::Hdmi(hdmi::HdmiMode::Hotplug)),
         #[cfg(feature = "iommu")]
         Some("ring") => Some(Mode::Ring),
         #[cfg(feature = "iommu")]
@@ -247,9 +274,9 @@ impl vbios::VbiosBackend for KernelVbiosBackend<'_> {
     }
 }
 
-/// Audited BAR5 MMIO backend for AtomBIOS `ASIC_Init` execution.
-struct Bar5AtomIo<'a> {
-    window: &'a paging::ReadWriteMmio,
+/// Audited BAR5 MMIO backend for AtomBIOS command table execution.
+pub(super) struct Bar5AtomIo<'a> {
+    pub(super) window: &'a paging::ReadWriteMmio,
 }
 
 impl Bar5AtomIo<'_> {
@@ -505,15 +532,29 @@ fn report_atombios(img: &vbios::VbiosImage, atom: &atombios::AtomBios, scratch7:
             m.part_number
         );
     }
-    match atom.object_header {
-        Some(obj) => crate::kinfo!(
-            "amdgpu: Object_Header v{}.{} connectors={} encoders={} paths={}",
-            obj.header.format_rev,
-            obj.header.content_rev,
-            obj.connectors,
-            obj.encoders,
-            obj.display_paths
-        ),
+    match &atom.object_header {
+        Some(obj) => {
+            crate::kinfo!(
+                "amdgpu: Object_Header v{}.{} connectors={} encoders={} paths={}",
+                obj.header.format_rev,
+                obj.header.content_rev,
+                obj.connectors,
+                obj.encoders,
+                obj.display_paths
+            );
+            if let Ok(route) = atom.resolve_hdmi_route() {
+                crate::kinfo!(
+                    "amdgpu: HDMI AtomBIOS route conn={:#x} enc={:#x} dig={} phy={} pll={} ddc={} hpd={}",
+                    route.conn_object_id,
+                    route.encoder_object_id,
+                    route.dig_encoder,
+                    route.phy_id,
+                    route.pll_id,
+                    route.ddc_line + 1,
+                    route.hpd_sel
+                );
+            }
+        }
         None => crate::kinfo!("amdgpu: Object_Header ?"),
     }
     match atom.powerplay {
@@ -867,7 +908,9 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                 if mode != Mode::Inventory {
                     drop(ro);
                     scratch::run(device, &layout)?;
-                    if mode.loads_firmware() {
+                    if mode == Mode::HdmiDdc {
+                        hdmi::run_ddc_only(device, &atom)?;
+                    } else if mode.loads_firmware() {
                         let mut recovery = atom_exec::AtomVm::new(&img.bytes, &atom)
                             .map_err(|_| "cannot prepare recovery POST")?;
                         let result = smu::run(device, &layout);
@@ -876,7 +919,7 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                             if mode == Mode::Ucode {
                                 Ok(())
                             } else {
-                                gart::run(device, &layout, mode)
+                                gart::run(device, &layout, &img.bytes, &atom, mode)
                             }
                         });
                         if let Err(reason) = result {

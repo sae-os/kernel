@@ -14,7 +14,7 @@ use crate::mm::dma::DmaBuffer;
 use pm4::draw::{self, Pass};
 #[path = "render.rs"]
 mod render;
-pub(super) use render::Capture;
+pub(super) use render::{Capture, load_draw_bundle};
 
 const GRBM_CNTL: u64 = 0x2000;
 const GRBM_STATUS2: u64 = 0x2002;
@@ -166,7 +166,9 @@ fn init_golden_and_constants(s: &Session<'_>) -> Res<()> {
     let gb_addr = (TONGA_GB_ADDR_CONFIG_GOLDEN & !0x3000_0000) | (row_field << 28);
     s.write(GB_ADDR_CONFIG, gb_addr)?;
     s.write(HDP_ADDR_CONFIG, gb_addr)?;
-    s.write(DMIF_ADDR_CALC, gb_addr)?;
+    if s.read(DMIF_ADDR_CALC)? != gb_addr {
+        s.write(DMIF_ADDR_CALC, gb_addr)?;
+    }
 
     s.write(SH_STATIC_MEM_CONFIG, 1 | (1 << 1) | (3 << 3))?;
     s.write(SRBM_GFX_CNTL, 0)?;
@@ -545,6 +547,12 @@ pub(super) fn run(s: &mut Session<'_>, mode: Mode) -> Res<()> {
     }
     .transpose();
 
+    halt_gfx(s)?;
+    stopped?;
+    result
+}
+
+fn halt_gfx(s: &Session<'_>) -> Res<()> {
     s.change(
         CP_INT_CNTL_RING0,
         CP_INT_GUI_IDLE_MASK | CP_INT_TIMESTAMP_MASK,
@@ -557,7 +565,35 @@ pub(super) fn run(s: &mut Session<'_>, mode: Mode) -> Res<()> {
     tsc::delay_us(50);
     s.wait(GRBM_STATUS2, 0xffff_ffff, 0x8)?;
     rlc_stop(s)?;
-    s.idle()?;
-    stopped?;
-    result
+    s.idle()
+}
+
+/// Run Polaris10 GFX8 hardware rendering for Stage 7 (`hdmi-render` / `hdmi-hotplug`)
+/// while reusing an active multiplexed display `ih::Handler`. Always halts GFX8
+/// cleanly and returns the `ih::Handler` back to the caller.
+pub(super) fn render_stage6_scene(
+    s: &mut Session<'_>,
+    ih_handler: ih::Handler,
+    assets: &Firmware,
+) -> (ih::Handler, Res<dce::GfxStage6Scene>) {
+    s.gfx_active = true;
+    let mut ring = GfxRing {
+        s,
+        wptr: 0,
+        seq: 0,
+        handler: Some(ih_handler),
+    };
+    let result = ring.start(Mode::Draw(Pass::Irq)).and_then(|()| {
+        // Re-enable CP EOP timestamp interrupt after start() cleared CP_INT_CNTL_RING0.
+        ring.s.change(CP_INT_CNTL_RING0, 0, CP_INT_TIMESTAMP_MASK)?;
+        ring.render_stage6_panels(assets)
+    });
+    let s = ring.s;
+    let ih_back = ring.handler.expect("IH handler present");
+    let halt_res = halt_gfx(s);
+    match (result, halt_res) {
+        (Ok(scene), Ok(())) => (ih_back, Ok(scene)),
+        (Err(e), _) => (ih_back, Err(e)),
+        (Ok(_), Err(e)) => (ih_back, Err(e)),
+    }
 }

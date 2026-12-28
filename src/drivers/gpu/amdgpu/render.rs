@@ -8,27 +8,32 @@ pub(in super::super) struct Capture {
     frames: Vec<u8>,
 }
 
+pub(in super::super) fn load_draw_bundle(base: u64) -> Res<Firmware> {
+    check_base(base)?;
+    let assets =
+        crate::firmware::request("saeos/polaris/draw.bin").map_err(|_| "missing draw bundle")?;
+    // Pin the complete ABI, including stage order, resource limits and fixtures.
+    let mut hash = Sha256::new();
+    hash.update(assets.as_bytes());
+    if !valid_bundle(assets.as_bytes())
+        || hash.finish()
+            != [
+                0xa, 0x96, 0x82, 0x7c, 0xc7, 0x71, 0x52, 0x81, 0x83, 0x26, 0xde, 0xe2, 0x4b, 0x24,
+                0xbe, 0x57, 0x2b, 0xfc, 0x1c, 0xec, 0xcc, 0x36, 0xf6, 0xfa, 0x30, 0x81, 0xe8, 0xe4,
+                0xb5, 0x25, 0xaf, 0x37,
+            ]
+    {
+        return Err("unreviewed gfx803 shader bundle");
+    }
+    Ok(assets)
+}
+
 impl Capture {
     pub(in super::super) fn prepare(mode: Mode, base: u64) -> Res<Option<Self>> {
         let Mode::Draw(pass) = mode else {
             return Ok(None);
         };
-        check_base(base)?;
-        let assets = crate::firmware::request("saeos/polaris/draw.bin")
-            .map_err(|_| "missing draw bundle")?;
-        // Pin the complete ABI, including stage order, resource limits and fixtures.
-        let mut hash = Sha256::new();
-        hash.update(assets.as_bytes());
-        if !valid_bundle(assets.as_bytes())
-            || hash.finish()
-                != [
-                    0xa, 0x96, 0x82, 0x7c, 0xc7, 0x71, 0x52, 0x81, 0x83, 0x26, 0xde, 0xe2, 0x4b,
-                    0x24, 0xbe, 0x57, 0x2b, 0xfc, 0x1c, 0xec, 0xcc, 0x36, 0xf6, 0xfa, 0x30, 0x81,
-                    0xe8, 0xe4, 0xb5, 0x25, 0xaf, 0x37,
-                ]
-        {
-            return Err("unreviewed gfx803 shader bundle");
-        }
+        let assets = load_draw_bundle(base)?;
         let count = match pass {
             Pass::Irq => IRQ_WRAP_SUBMISSIONS as usize,
             Pass::Texture => 2,
@@ -237,5 +242,88 @@ impl GfxRing<'_, '_> {
             );
         }
         Ok(())
+    }
+
+    /// Render the Stage 6 RGB triangle and both textured triangle variants via
+    /// real Polaris10 GFX8 hardware using the verified `saeos/polaris/draw.bin`
+    /// shader bundle and multiplexed IH EOP interrupts.
+    pub(super) fn render_stage6_panels(
+        &mut self,
+        assets: &Firmware,
+    ) -> Res<super::super::dce::GfxStage6Scene> {
+        let b = assets.as_bytes();
+        self.guards(TARGET, SIZE, true)?;
+        let tile = self.s.read(0x264c)?;
+        if tile != 0x304 {
+            return Err("expected linear aligned tile mode");
+        }
+        for (slot, addr) in b[16..VERTEX_START].chunks_exact(260).zip([VS, PS, TEX_PS]) {
+            self.fill_checked(addr, 4096, |_| 0)?;
+            self.upload(addr, &slot[4..])?;
+        }
+        for index in 0..5 {
+            self.submit(&mut initialize_context(index)?, false)?;
+        }
+
+        let mut panels: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let specs = [
+            (false, 1usize, 0usize), // RGB interpolated triangle
+            (true, 2usize, 0usize),  // Textured triangle variant 0
+            (true, 2usize, 1usize),  // Textured triangle variant 1
+        ];
+        for (idx, (textured, kind, variant)) in specs.into_iter().enumerate() {
+            let vstart = VERTEX_START + kind * 96;
+            self.upload(VERTICES, &b[vstart..vstart + 96])?;
+            if textured {
+                self.guards(IMAGE, 8 * STRIDE, true)?;
+                let istart = IMAGE_START + variant * 256;
+                self.fill_checked(IMAGE, 8 * STRIDE, |_| 0)?;
+                for (row, pixels) in b[istart..istart + 256].chunks_exact(32).enumerate() {
+                    self.upload(IMAGE + (row * STRIDE) as u64, pixels)?;
+                }
+            }
+            self.fill_checked(TARGET, SIZE, |_| BACKGROUND)?;
+            let mut cmd = commands(self.s.base, textured)?;
+            self.submit(&mut cmd, true)?;
+            wait_gfx_idle(self.s)?;
+
+            // Read back via SDMA0 into host DST with 0x6b guard bands.
+            self.s.dst.sync_for_cpu();
+            self.s.dst.as_mut_slice().fill(0x6b);
+            self.s.dst.sync_for_device();
+            sdma::copy_polled(self.s, self.s.base + TARGET, DST + GUARD as u64, SIZE)?;
+            self.s.dst.sync_for_cpu();
+            let dst = self.s.dst.as_slice();
+            if dst[..GUARD]
+                .iter()
+                .chain(&dst[GUARD + SIZE..])
+                .any(|&v| v != 0x6b)
+            {
+                return Err("stage7 draw host guard changed");
+            }
+            let frame = &dst[GUARD..GUARD + SIZE];
+            let non_bg = super::super::dce::validate_rendered_panel(frame, BACKGROUND)?;
+            if !scratch::sync(&self.s.regs) {
+                return Err("stage7 guard sync");
+            }
+            self.guards(TARGET, SIZE, false)?;
+            if textured {
+                self.guards(IMAGE, 8 * STRIDE, false)?;
+            }
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(SIZE)
+                .map_err(|_| "stage7 panel alloc failed")?;
+            copy.extend_from_slice(frame);
+            panels[idx] = copy;
+            crate::kinfo!(
+                "amdgpu: HDMI GFX8 panel={} kind={} pixels={} fence={} guards=ok",
+                idx,
+                kind,
+                non_bg,
+                self.seq
+            );
+        }
+        let [rgb, tex0, tex1] = panels;
+        Ok(super::super::dce::GfxStage6Scene { rgb, tex0, tex1 })
     }
 }
