@@ -164,7 +164,9 @@ impl Handler {
         Ok(drained)
     }
     pub fn wait_gfx_eop(&mut self, s: &Session<'_>, seq: u64) -> Res<()> {
-        let start_delivery = DELIVERY.load(Ordering::Acquire);
+        // An EOP can arrive between WPTR publication and entry to this wait.
+        // Compare against the last consumed delivery, not a post-submit sample.
+        let start_delivery = self.consumed;
         let mut got_iv = false;
         for _ in 0..40000 {
             let delivered = DELIVERY.load(Ordering::Acquire) > start_delivery;
