@@ -184,3 +184,12 @@ mod amdgpu_packets;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/pm4.rs"]
 mod amdgpu_pm4;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/edid.rs"]
+mod amdgpu_edid;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/dce_atom.rs"]
+mod amdgpu_dce_atom;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/hotplug.rs"]
+mod amdgpu_hotplug;
