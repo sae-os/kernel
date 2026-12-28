@@ -19,6 +19,7 @@ pub(super) struct Session<'a> {
     pub wb: DmaBuffer,
     pub src: DmaBuffer,
     pub dst: DmaBuffer,
+    pub capture: Option<gfx8::Capture>,
     pub gfx_active: bool,
     pub ih: Option<DmaBuffer>,
 }
@@ -226,6 +227,7 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) ->
     {
         return Err("unsafe GPU DMA environment");
     }
+    let capture = gfx8::Capture::prepare(mode, layout.gpu.start + TABLE)?;
     let (reg, size) = pci::aperture(device, |off| cfg.read32(addr, off))?;
     let bar = inventory_profile(device)?;
     // SAFETY: disjoint from the active SMU firmware region and the saved page.
@@ -241,8 +243,15 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) ->
         wb: buffer(device, 4096, DmaAccess::READ_WRITE)?,
         src: buffer(device, 65536, DmaAccess::READ_ONLY)?,
         dst: buffer(device, 65536, DmaAccess::WRITE_ONLY)?,
-        gfx_active: matches!(mode, Mode::GfxRing | Mode::GfxIrq | Mode::Compute),
-        ih: if matches!(mode, Mode::Irq | Mode::GfxIrq | Mode::Compute) {
+        capture,
+        gfx_active: matches!(
+            mode,
+            Mode::Draw(_) | Mode::GfxRing | Mode::GfxIrq | Mode::Compute
+        ),
+        ih: if matches!(
+            mode,
+            Mode::Draw(pm4::draw::Pass::Irq) | Mode::Irq | Mode::GfxIrq | Mode::Compute
+        ) {
             Some(buffer(device, 8192, DmaAccess::READ_WRITE)?)
         } else {
             None
@@ -261,7 +270,9 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) ->
     let result = session.setup(layout).and_then(|()| match mode {
         Mode::Gart => Ok(()),
         Mode::Ring | Mode::Copy | Mode::Irq => sdma::run(&mut session, mode),
-        Mode::GfxRing | Mode::GfxIrq | Mode::Compute => gfx8::run(&mut session, mode),
+        Mode::Draw(_) | Mode::GfxRing | Mode::GfxIrq | Mode::Compute => {
+            gfx8::run(&mut session, mode)
+        }
         _ => Err("unsupported queue mode"),
     });
     if let Err(reason) = session.shutdown() {
@@ -276,7 +287,12 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout, mode: Mode) ->
     if faults != 0 || session.read(0x536)? & 255 != 0 {
         return Err("DMA translation fault");
     }
+    let capture = session.capture.take();
     drop(session);
     crate::kinfo!("amdgpu: {} GART disabled pending=0 faults=0 bm=0", addr);
-    result
+    result?;
+    if let Some(c) = capture {
+        c.export();
+    }
+    Ok(())
 }

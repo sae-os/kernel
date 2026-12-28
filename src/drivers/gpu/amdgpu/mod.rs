@@ -15,6 +15,7 @@
 //! - `gfx-ring` (Stage 5A): GFX8 RLC/CP_RB0 PM4 ring scratch, write and EOP fence.
 //! - `gfx-irq` (Stage 5B): CP_RB0 EOP interrupts across ring wrap via Tonga IH.
 //! - `compute` (Stage 5C): live multi-workgroup GCN4 compute shader + SDMA interop.
+//! - Stage 6: rt-copy, triangle, triangle-rgb, triangle-texture, triangle-irq.
 mod atom_exec;
 mod atombios;
 mod baco;
@@ -74,6 +75,8 @@ enum Mode {
     GfxIrq,
     #[cfg(feature = "iommu")]
     Compute,
+    #[cfg(feature = "iommu")]
+    Draw(pm4::draw::Pass),
 }
 
 impl Mode {
@@ -87,7 +90,8 @@ impl Mode {
             | Self::Irq
             | Self::GfxRing
             | Self::GfxIrq
-            | Self::Compute => true,
+            | Self::Compute
+            | Self::Draw(_) => true,
             _ => false,
         }
     }
@@ -102,6 +106,16 @@ fn active_mode() -> Option<Mode> {
         Some("gfx-ring") => Some(Mode::GfxRing),
         #[cfg(feature = "iommu")]
         Some("gfx-irq") => Some(Mode::GfxIrq),
+        #[cfg(feature = "iommu")]
+        Some("rt-copy") => Some(Mode::Draw(pm4::draw::Pass::Copy)),
+        #[cfg(feature = "iommu")]
+        Some("triangle") => Some(Mode::Draw(pm4::draw::Pass::Solid)),
+        #[cfg(feature = "iommu")]
+        Some("triangle-rgb") => Some(Mode::Draw(pm4::draw::Pass::Rgb)),
+        #[cfg(feature = "iommu")]
+        Some("triangle-texture") => Some(Mode::Draw(pm4::draw::Pass::Texture)),
+        #[cfg(feature = "iommu")]
+        Some("triangle-irq") => Some(Mode::Draw(pm4::draw::Pass::Irq)),
         #[cfg(feature = "iommu")]
         Some("compute") => Some(Mode::Compute),
         #[cfg(feature = "iommu")]

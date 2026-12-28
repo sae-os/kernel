@@ -11,6 +11,10 @@ use super::{
     *,
 };
 use crate::mm::dma::DmaBuffer;
+use pm4::draw::{self, Pass};
+#[path = "render.rs"]
+mod render;
+pub(super) use render::Capture;
 
 const GRBM_CNTL: u64 = 0x2000;
 const GRBM_STATUS2: u64 = 0x2002;
@@ -190,13 +194,21 @@ struct GfxRing<'a, 'b> {
 }
 
 impl GfxRing<'_, '_> {
-    fn start(&mut self) -> Res<()> {
+    fn start(&mut self, mode: Mode) -> Res<()> {
         let s = &mut self.s;
         s.change(CP_ME_CNTL, 0, CP_ME_HALT_ALL)?;
         s.write(CP_MEC_CNTL, CP_MEC_HALT_ALL)?;
         tsc::delay_us(50);
 
         init_golden_and_constants(s)?;
+        // Linux gfx_v8_0.c, CHIP_POLARIS10 modearray[8]. POST leaves a
+        // non-linear entry. Program only our slot while the CP is halted.
+        if matches!(
+            mode,
+            Mode::Draw(Pass::Solid | Pass::Rgb | Pass::Texture | Pass::Irq)
+        ) {
+            s.write(0x264c, (1 << 2) | (12 << 6))?;
+        }
         rlc_resume(s)?;
 
         s.write(CP_INT_CNTL_RING0, 0)?;
@@ -495,11 +507,12 @@ impl GfxRing<'_, '_> {
     }
 
     fn test(&mut self, mode: Mode) -> Res<()> {
-        self.start()?;
+        self.start(mode)?;
         self.test_ring()?;
         match mode {
             Mode::GfxIrq => self.test_irq()?,
             Mode::Compute => self.test_compute()?,
+            Mode::Draw(pass) => self.render(pass)?,
             _ => {}
         }
         Ok(())
@@ -518,6 +531,7 @@ pub(super) fn run(s: &mut Session<'_>, mode: Mode) -> Res<()> {
         match mode {
             Mode::GfxIrq => Some(IRQ_WRAP_SUBMISSIONS),
             Mode::Compute => Some(2),
+            Mode::Draw(Pass::Irq) => Some(IRQ_WRAP_SUBMISSIONS),
             _ => None,
         }
     } else {

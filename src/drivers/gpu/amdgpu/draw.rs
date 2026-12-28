@@ -154,6 +154,55 @@ pub fn commands(base: u64, textured: bool) -> Result<CommandBuf, &'static str> {
     Ok(c)
 }
 
+// Linux v6.12 clearstate_vi.h, VI context extents excluding raster config.
+// The compute-only preamble leaves other context RAM undefined. Initialize
+// it before enabling any graphics stage. Draw state overrides the defaults.
+pub fn initialize_context(index: usize) -> Result<CommandBuf, &'static str> {
+    let ranges: &[(u32, usize)] = match index {
+        0 => &[(0xa000, 212)],
+        1 => &[(0xa0d6, 200)],
+        2 => &[(0xa19e, 74), (0xa1f5, 6), (0xa200, 130)],
+        3 => &[(0xa282, 27), (0xa2a0, 2), (0xa2a3, 1), (0xa2a5, 180)],
+        4 => &[(0xa359, 53)],
+        _ => return Err("invalid context section"),
+    };
+    let mut c = CommandBuf::new();
+    for &(base, n) in ranges {
+        let mut words = [0u32; 233];
+        for (i, w) in words[..n].iter_mut().enumerate() {
+            *w = match base + i as u32 {
+                0xa00d | 0xa082 | 0xa085 | 0xa087 | 0xa089 | 0xa08b | 0xa091 => 0x40004000,
+                0xa081 | 0xa090 => 0x80000000,
+                0xa083 => 65535,
+                0xa08c => 0xaa99aaaa,
+                0xa094..=0xa0b3 => {
+                    if i % 2 == 0 {
+                        0x80000000
+                    } else {
+                        0x40004000
+                    }
+                }
+                0xa0b4..=0xa0d3 if i % 2 == 1 => 0x3f800000,
+                0xa100 | 0xa30e | 0xa30f => u32::MAX,
+                0xa1b6 | 0xa297 => 2,
+                0xa204 => 0x90000,
+                0xa205 => 4,
+                0xa295 => 256,
+                0xa296 => 128,
+                0xa2aa => 255,
+                0xa2f7 => 0x1000,
+                0xa2f9 => 5,
+                0xa2fa..=0xa2fd => 0x3f800000,
+                0xa316 => 30,
+                0xa317 => 32,
+                _ => 0,
+            };
+        }
+        c.set_context_reg(base, &words[..n])?;
+    }
+    Ok(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +238,36 @@ mod tests {
         assert!(commands(1 << 40, true).is_err());
         assert!(commands(1, false).is_err());
         assert!(!valid_bundle(&[0; 1596]));
+    }
+
+    #[test]
+    fn context_writes_only_vi_extents() {
+        let mut seen = [false; 1024];
+        for section in 0..5 {
+            let mut cmd = initialize_context(section).unwrap();
+            let mut p = cmd.as_slice();
+            while !p.is_empty() {
+                let n = ((p[0] >> 16) & 0x3fff) as usize;
+                assert_eq!(p[0], super::super::packet3(0x69, n as u16));
+                let off = p[1] as usize;
+                for flag in &mut seen[off..off + n] {
+                    assert!(!*flag);
+                    *flag = true;
+                }
+                p = &p[2 + n..];
+            }
+            cmd.fence_eop(0x100001060, 3 + section as u64, true, false)
+                .unwrap();
+            assert!(cmd.as_slice().len() <= 256);
+        }
+        for (off, written) in seen.into_iter().enumerate() {
+            assert_eq!(
+                written,
+                matches!(off, 0..=0xd3 | 0xd6..=0x1e7 |
+                0x1f5..=0x1fa | 0x200..=0x29c | 0x2a0..=0x2a1 |
+                0x2a3 | 0x2a5..=0x38d)
+            );
+        }
+        assert!(initialize_context(5).is_err());
     }
 }
