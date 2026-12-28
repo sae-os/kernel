@@ -188,6 +188,9 @@ mod amdgpu_pm4;
 #[path = "../src/drivers/gpu/amdgpu/edid.rs"]
 mod amdgpu_edid;
 #[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/scanout.rs"]
+mod amdgpu_scanout;
+#[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/dce_atom.rs"]
 mod amdgpu_dce_atom;
 #[cfg(test)]

@@ -15,6 +15,10 @@ name = "kani-ring"
 version = "0.1.0"
 
 [[package]]
+name = "kani-scanout"
+version = "0.1.0"
+
+[[package]]
 name = "saeos"
 version = "0.1.0"
 dependencies = [
