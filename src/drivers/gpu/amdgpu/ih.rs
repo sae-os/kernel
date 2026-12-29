@@ -83,7 +83,7 @@ impl Handler {
             return Err("IH requires an online AP");
         }
         DELIVERY.store(0, Ordering::Release);
-        let msi = enable_msi_on_cpu(s.device, "amdgpu", interrupt, 1)
+        let msi = enable_msi_on_cpu(&s.device, "amdgpu", interrupt, 1)
             .map_err(|_| "cannot arm GPU MSI")?;
         if !msi.is_remapped() {
             return Err("GPU MSI requires interrupt remapping");

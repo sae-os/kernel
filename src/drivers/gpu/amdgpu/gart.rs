@@ -11,7 +11,7 @@ pub(super) const COMPUTE_DST: u64 = 0x20000;
 pub(super) const GFX_RING_OFF: u64 = 0x30000;
 pub(super) const SHADER_OFF: u64 = 0x40000;
 pub(super) struct Session<'a> {
-    pub device: &'a PciDevice,
+    pub device: alloc::borrow::Cow<'a, PciDevice>,
     pub regs: ReadWriteMmio,
     pub data: ReadWriteMmio,
     pub base: u64,
@@ -85,7 +85,7 @@ impl Session<'_> {
         self.write(0x51e, 1)?;
         self.wait(0x51f, 1, 1)
     }
-    fn setup(&self, layout: &inventory::Layout) -> Res<()> {
+    pub(super) fn setup(&self, layout: &inventory::Layout) -> Res<()> {
         // Construct the whole table off-device. Compare every entry after
         // flushing, including the gaps that must remain inaccessible.
         let mut table = [0u64; 512];
@@ -179,7 +179,7 @@ impl Session<'_> {
         }
         Ok(())
     }
-    fn shutdown(&self) -> Res<()> {
+    pub(super) fn shutdown(&self) -> Res<()> {
         self.idle()?;
         if self.read(0x3480)? & 1 != 0 || self.read(0x3680)? & 1 != 0 {
             return Err("SDMA ring still enabled");
@@ -224,13 +224,11 @@ impl Session<'_> {
     }
 }
 
-pub(super) fn run(
+pub(super) fn prepare(
     device: &PciDevice,
     layout: &inventory::Layout,
-    rom: &[u8],
-    atom: &atombios::AtomBios,
     mode: Mode,
-) -> Res<()> {
+) -> Res<Session<'static>> {
     let cfg = config_space();
     let addr = device.address;
     if !iommu::translates_device(addr)
@@ -246,8 +244,8 @@ pub(super) fn run(
     // Exclusive boot probe, all prior guards released, display excluded.
     let (regs, data) =
         unsafe { paging::map_mmio_pair(PhysAddr(reg), size, PhysAddr(bar + TABLE), 2 << 20)? };
-    let mut session = Session {
-        device,
+    let session = Session {
+        device: alloc::borrow::Cow::Owned(device.clone()),
         regs,
         data,
         base: layout.gpu.start + TABLE,
@@ -263,6 +261,7 @@ pub(super) fn run(
         ih: if matches!(
             mode,
             Mode::Draw(pm4::draw::Pass::Irq)
+                | Mode::Display
                 | Mode::Irq
                 | Mode::GfxIrq
                 | Mode::Compute
@@ -283,6 +282,17 @@ pub(super) fn run(
     {
         return Err("pre-existing GPU DMA client");
     }
+    Ok(session)
+}
+
+pub(super) fn run(
+    device: &PciDevice,
+    layout: &inventory::Layout,
+    rom: &[u8],
+    atom: &atombios::AtomBios,
+    mode: Mode,
+) -> Res<()> {
+    let mut session = prepare(device, layout, mode)?;
     iommu::poll_faults();
     let before = iommu::fault_count();
     let result = session.setup(layout).and_then(|()| match mode {
@@ -308,7 +318,10 @@ pub(super) fn run(
     }
     let capture = session.capture.take();
     drop(session);
-    crate::kinfo!("amdgpu: {} GART disabled pending=0 faults=0 bm=0", addr);
+    crate::kinfo!(
+        "amdgpu: {} GART disabled pending=0 faults=0 bm=0",
+        device.address
+    );
     result?;
     if let Some(c) = capture {
         c.export();

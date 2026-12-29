@@ -119,7 +119,7 @@ fn log_route_and_edid(
 }
 
 /// Probe HPD + DDC + EDID with bounded retries (monitor may need ~200 ms after HPD high).
-fn probe_edid_and_mode(
+pub(super) fn probe_edid_and_mode(
     mmio: &paging::ReadWriteMmio,
     route: &HdmiRoute,
     ref_clk_khz: u32,
@@ -210,7 +210,7 @@ pub(super) fn run_ddc_only(device: &PciDevice, atom: &AtomBios) -> Result<(), &'
 }
 
 #[cfg(feature = "iommu")]
-fn plan_for_mode(
+pub(super) fn plan_for_mode(
     layout: &inventory::Layout,
     mode: &edid::DisplayMode,
 ) -> Res<scanout::ScanoutLayout> {

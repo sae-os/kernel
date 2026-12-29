@@ -196,3 +196,6 @@ mod amdgpu_dce_atom;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/hotplug.rs"]
 mod amdgpu_hotplug;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/link.rs"]
+mod amdgpu_link;

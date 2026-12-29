@@ -25,6 +25,8 @@ mod dce;
 #[cfg(feature = "iommu")]
 mod dce_atom;
 mod ddc;
+#[cfg(feature = "iommu")]
+mod display;
 mod edid;
 mod firmware;
 #[cfg(feature = "iommu")]
@@ -37,6 +39,8 @@ mod hotplug;
 #[cfg(feature = "iommu")]
 mod ih;
 mod inventory;
+#[cfg(feature = "iommu")]
+mod link;
 #[cfg(feature = "iommu")]
 mod packets;
 mod pci;
@@ -92,6 +96,8 @@ enum Mode {
     Draw(pm4::draw::Pass),
     #[cfg(feature = "iommu")]
     Hdmi(hdmi::HdmiMode),
+    #[cfg(feature = "iommu")]
+    Display,
 }
 
 impl Mode {
@@ -107,6 +113,7 @@ impl Mode {
             | Self::GfxIrq
             | Self::Compute
             | Self::Draw(_)
+            | Self::Display
             | Self::Hdmi(_) => true,
             _ => false,
         }
@@ -134,6 +141,8 @@ fn active_mode() -> Option<Mode> {
         Some("triangle-irq") => Some(Mode::Draw(pm4::draw::Pass::Irq)),
         #[cfg(feature = "iommu")]
         Some("compute") => Some(Mode::Compute),
+        #[cfg(feature = "iommu")]
+        Some("display") => Some(Mode::Display),
         Some("hdmi-ddc") => Some(Mode::HdmiDdc),
         #[cfg(feature = "iommu")]
         Some("hdmi-scanout") => Some(Mode::Hdmi(hdmi::HdmiMode::Scanout)),
@@ -911,6 +920,19 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                     if mode == Mode::HdmiDdc {
                         hdmi::run_ddc_only(device, &atom)?;
                     } else if mode.loads_firmware() {
+                        #[cfg(feature = "iommu")]
+                        if mode == Mode::Display {
+                            smu::run(device, &layout)?;
+                            display::register(device, layout, img.bytes, atom)?;
+                            DEVICES.lock().push(Claim {
+                                _address: addr,
+                                _images: images,
+                                _window: None,
+                                _vbios: None,
+                                _atombios: None,
+                            });
+                            return Ok(());
+                        }
                         let mut recovery = atom_exec::AtomVm::new(&img.bytes, &atom)
                             .map_err(|_| "cannot prepare recovery POST")?;
                         let result = smu::run(device, &layout);
