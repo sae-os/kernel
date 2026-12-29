@@ -27,6 +27,7 @@ mod dce_atom;
 mod ddc;
 #[cfg(feature = "iommu")]
 mod display;
+mod drm_abi;
 mod edid;
 mod firmware;
 #[cfg(feature = "iommu")]
@@ -49,6 +50,8 @@ mod pins;
 mod pm4;
 mod registers;
 #[cfg(feature = "iommu")]
+mod render_dev;
+#[cfg(feature = "iommu")]
 mod scanout;
 mod scratch;
 #[cfg(feature = "iommu")]
@@ -56,6 +59,8 @@ mod sdma;
 mod smu;
 mod ucode;
 mod vbios;
+mod vm;
+mod vram;
 use crate::arch::x86_64::acpi;
 use crate::drivers::pci::{
     config::{
@@ -98,6 +103,8 @@ enum Mode {
     Hdmi(hdmi::HdmiMode),
     #[cfg(feature = "iommu")]
     Display,
+    #[cfg(feature = "iommu")]
+    Render,
 }
 
 impl Mode {
@@ -114,10 +121,45 @@ impl Mode {
             | Self::Compute
             | Self::Draw(_)
             | Self::Display
+            | Self::Render
             | Self::Hdmi(_) => true,
             _ => false,
         }
     }
+}
+
+#[cfg(feature = "iommu")]
+pub fn render_available() -> bool {
+    render_dev::available()
+}
+
+#[cfg(not(feature = "iommu"))]
+pub fn render_available() -> bool {
+    false
+}
+
+#[cfg(feature = "iommu")]
+pub fn render_pci_address() -> Option<Address> {
+    render_dev::pci_address()
+}
+
+#[cfg(not(feature = "iommu"))]
+pub fn render_pci_address() -> Option<Address> {
+    None
+}
+
+#[cfg(feature = "iommu")]
+pub fn open_render(
+    stat: crate::fs::inode::Stat,
+) -> crate::fs::FsResult<alloc::sync::Arc<dyn crate::fs::inode::Inode>> {
+    render_dev::open(stat)
+}
+
+#[cfg(not(feature = "iommu"))]
+pub fn open_render(
+    _stat: crate::fs::inode::Stat,
+) -> crate::fs::FsResult<alloc::sync::Arc<dyn crate::fs::inode::Inode>> {
+    Err(crate::fs::Errno::ENODEV)
 }
 
 fn active_mode() -> Option<Mode> {
@@ -143,6 +185,8 @@ fn active_mode() -> Option<Mode> {
         Some("compute") => Some(Mode::Compute),
         #[cfg(feature = "iommu")]
         Some("display") => Some(Mode::Display),
+        #[cfg(feature = "iommu")]
+        Some("render") => Some(Mode::Render),
         Some("hdmi-ddc") => Some(Mode::HdmiDdc),
         #[cfg(feature = "iommu")]
         Some("hdmi-scanout") => Some(Mode::Hdmi(hdmi::HdmiMode::Scanout)),
@@ -922,8 +966,21 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                     } else if mode.loads_firmware() {
                         #[cfg(feature = "iommu")]
                         if mode == Mode::Display {
-                            smu::run(device, &layout)?;
+                            let _ = smu::run(device, &layout)?;
                             display::register(device, layout, img.bytes, atom)?;
+                            DEVICES.lock().push(Claim {
+                                _address: addr,
+                                _images: images,
+                                _window: None,
+                                _vbios: None,
+                                _atombios: None,
+                            });
+                            return Ok(());
+                        }
+                        #[cfg(feature = "iommu")]
+                        if mode == Mode::Render {
+                            let fw = smu::run(device, &layout)?;
+                            render_dev::register(device, layout, atom, fw)?;
                             DEVICES.lock().push(Claim {
                                 _address: addr,
                                 _images: images,
@@ -935,7 +992,7 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                         }
                         let mut recovery = atom_exec::AtomVm::new(&img.bytes, &atom)
                             .map_err(|_| "cannot prepare recovery POST")?;
-                        let result = smu::run(device, &layout);
+                        let result = smu::run(device, &layout).map(|_| ());
                         #[cfg(feature = "iommu")]
                         let result = result.and_then(|()| {
                             if mode == Mode::Ucode {

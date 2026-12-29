@@ -45,6 +45,9 @@ enum Device {
     #[cfg(not(host_model))]
     Gpu(usize),
     #[cfg(not(host_model))]
+    #[allow(dead_code)]
+    DrmRender,
+    #[cfg(not(host_model))]
     Vfio,
 }
 
@@ -81,6 +84,8 @@ impl DeviceNode {
                 .console
                 .as_ref()
                 .map_or(0, |terminal| terminal.device_number()),
+            #[cfg(not(host_model))]
+            Device::DrmRender => device_number(226, 128),
             _ => 0,
         }
     }
@@ -124,7 +129,9 @@ impl Inode for DeviceNode {
             }
             Device::Urandom => crate::random::fill(buf),
             #[cfg(not(host_model))]
-            Device::Display(_) | Device::Gpu(_) | Device::Vfio => Err(Errno::EINVAL),
+            Device::Display(_) | Device::Gpu(_) | Device::DrmRender | Device::Vfio => {
+                Err(Errno::EINVAL)
+            }
             Device::Console
             | Device::Terminal
             | Device::ControllingTty
@@ -183,6 +190,10 @@ impl Inode for DeviceNode {
             Device::Display(index) => crate::drivers::fb::open_native(index, self.stat()).map(Some),
             #[cfg(not(host_model))]
             Device::Gpu(index) => crate::drivers::fb::open_gpu(index, self.stat()).map(Some),
+            #[cfg(all(not(host_model), feature = "amdgpu"))]
+            Device::DrmRender => crate::drivers::gpu::amdgpu::open_render(self.stat()).map(Some),
+            #[cfg(all(not(host_model), not(feature = "amdgpu")))]
+            Device::DrmRender => Err(Errno::ENODEV),
             #[cfg(not(host_model))]
             Device::Vfio => crate::drivers::vfio::open(self.stat(), _credentials).map(Some),
             #[cfg(host_model)]
@@ -291,6 +302,8 @@ impl DevFs {
                     Device::Kmsg => 0o644,
                     #[cfg(not(host_model))]
                     Device::Display(_) | Device::Gpu(_) | Device::Vfio => 0o600,
+                    #[cfg(not(host_model))]
+                    Device::DrmRender => 0o666,
                     Device::Console | Device::Terminal | Device::Dsp | Device::Fb(_) => 0o600,
                 };
                 let permissions = Mutex::new(Permissions::root(mode));
@@ -368,6 +381,26 @@ impl DevFs {
                     }),
                 ));
             }
+        }
+        #[cfg(all(not(host_model), feature = "amdgpu"))]
+        if crate::drivers::gpu::amdgpu::render_available() {
+            const DRI_DIRECTORY_INO: u64 = (1 << 34) + 16;
+            let render_node = Arc::new(DeviceNode {
+                ino: DRI_DIRECTORY_INO + 1,
+                fs_id,
+                device: Device::DrmRender,
+                permissions: Mutex::new(Permissions::root(0o666)),
+                console: None,
+                sessions: None,
+            }) as Arc<dyn Inode>;
+            nodes.push((
+                "dri".to_string(),
+                Arc::new(DeviceDirectory {
+                    ino: DRI_DIRECTORY_INO,
+                    fs_id,
+                    nodes: alloc::vec![("renderD128".to_string(), render_node)],
+                }),
+            ));
         }
         #[cfg(not(host_model))]
         nodes.push((

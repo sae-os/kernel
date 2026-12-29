@@ -266,3 +266,230 @@ pub(super) fn run(s: &mut Session<'_>, mode: Mode) -> Res<()> {
     stopped?;
     result
 }
+
+/// Persistent SDMA0 ring for `saeos.amdgpu=render`.
+pub(super) struct PersistentSdmaRing {
+    wptr: usize,
+    hw_seq: u32,
+    last_hw_done: u32,
+    submitted: u64,
+    completed: u64,
+}
+
+impl PersistentSdmaRing {
+    pub fn start(s: &mut Session<'_>) -> Res<Self> {
+        s.wb.sync_for_cpu();
+        s.wb.as_mut_slice()[0..4].fill(0);
+        s.wb.as_mut_slice()[32..36].fill(0);
+        s.wb.sync_for_device();
+        let q = Queue {
+            s,
+            wptr: 0,
+            seq: 0,
+            handler: None,
+        };
+        q.start()?;
+        // Enable SDMA0 Indirect Buffer execution (mmSDMA0_GFX_IB_CNTL bit 0 = IB_ENABLE).
+        s.change(0x348a, 0, 1)?;
+        Ok(Self {
+            wptr: 0,
+            hw_seq: 0,
+            last_hw_done: 0,
+            submitted: 0,
+            completed: 0,
+        })
+    }
+
+    pub fn poll_completed(&mut self, s: &Session<'_>) -> u64 {
+        let hw = observe(&s.wb, 32);
+        let delta = hw.wrapping_sub(self.last_hw_done);
+        if delta > 0 && delta < 0x8000_0000 {
+            self.completed = self.completed.saturating_add(u64::from(delta));
+            self.last_hw_done = hw;
+        }
+        self.completed
+    }
+
+    fn next_seq(&mut self) -> (u32, u64) {
+        self.hw_seq = self.hw_seq.wrapping_add(1);
+        self.submitted = self.submitted.saturating_add(1);
+        (self.hw_seq, self.submitted)
+    }
+
+    /// Enqueue an SDMA3 render submission: HDP flush, optional VMID PD+TLB
+    /// flush, one or more user IBs (padded so each 6-DW IB ends on an 8-DW
+    /// boundary per Linux `sdma_v3_0_ring_emit_ib`), fence, and trap.
+    pub fn enqueue_ibs(
+        &mut self,
+        s: &Session<'_>,
+        vmid: u32,
+        pd_mc_addr: u64,
+        vm_flush: bool,
+        ibs: &[(u64, u32)],
+    ) -> Res<u64> {
+        if !(1..=15).contains(&vmid) || ibs.is_empty() {
+            return Err("invalid SDMA IB submission");
+        }
+        let mut words: alloc::vec::Vec<u32> = alloc::vec::Vec::with_capacity(64 + ibs.len() * 14);
+
+        // 1. SDMA3 HDP flush (Linux sdma_v3_0_ring_emit_hdp_flush):
+        //    OP_POLL_REGMEM (8) | HDP_FLUSH(1<<26) | FUNC_EQUAL(3<<28)
+        words.extend_from_slice(&[
+            8 | (1 << 26) | (3 << 28),
+            0x1538 << 2,
+            0x1537 << 2,
+            0x400,
+            0x400,
+            (0xfff << 16) | 10,
+        ]);
+
+        // 2. Optional VM flush (Linux sdma_v3_0_ring_emit_vm_flush).
+        if vm_flush {
+            let pd_reg = if vmid < 8 {
+                0x054f + vmid
+            } else {
+                0x050e + (vmid - 8)
+            };
+            // SDMA_OP_SRBM_WRITE (14) | byte_en (0xf << 28)
+            words.extend_from_slice(&[
+                14 | (0xf << 28),
+                pd_reg,
+                (pd_mc_addr >> 12) as u32,
+                14 | (0xf << 28),
+                0x051e,
+                1u32 << vmid,
+                // Poll VM_INVALIDATE_REQUEST (always pass, acts as sync).
+                8,
+                0x051e << 2,
+                0,
+                0,
+                0,
+                (0xfff << 16) | 10,
+            ]);
+        }
+
+        // 3. Emit each SDMA3 Indirect Buffer (aligned so 6-DW IB ends on 8-DW boundary).
+        for &(va, length_dw) in ibs {
+            if length_dw == 0 || (va & 0x1f) != 0 {
+                return Err("unaligned or empty SDMA IB");
+            }
+            let cur = (self.wptr + words.len()) & 7;
+            let pad = (2usize.wrapping_sub(cur)) & 7;
+            for _ in 0..pad {
+                words.push(0);
+            }
+            words.extend_from_slice(&[
+                4 | ((vmid & 0xf) << 16),
+                (va as u32) & !0x1f,
+                (va >> 32) as u32,
+                length_dw,
+                0,
+                0,
+            ]);
+        }
+
+        let (hw, seq64) = self.next_seq();
+        words.extend_from_slice(&fence(hw));
+        // SDMA_OP_TRAP (6) with ctx = hw
+        words.extend_from_slice(&[6, hw]);
+        while !words.len().is_multiple_of(8) {
+            words.push(0);
+        }
+        if words.len() >= RING_WORDS {
+            return Err("SDMA submission exceeds ring");
+        }
+
+        // Wait for free ring space.
+        for attempt in 0..40000 {
+            let rptr = ((observe(&s.wb, 0) as usize) / 4) & (RING_WORDS - 1);
+            let used = (self.wptr.wrapping_sub(rptr)) & (RING_WORDS - 1);
+            if RING_WORDS - 1 - used >= words.len() {
+                break;
+            }
+            if attempt == 39999 {
+                return Err("sdma ring space timeout");
+            }
+            tsc::delay_us(5);
+        }
+
+        for (j, &v) in words.iter().enumerate() {
+            let slot = (self.wptr + j) % RING_WORDS;
+            // SAFETY: bounded ring slot above rptr; single lock holder.
+            unsafe {
+                s.ring.as_ptr().cast::<u32>().add(slot).write_volatile(v);
+            }
+        }
+        self.wptr = (self.wptr + words.len()) % RING_WORDS;
+        s.ring.sync_for_device();
+        let target = (self.wptr * 4) as u32;
+        s.write(0x3484, target)?;
+        Ok(seq64)
+    }
+
+    /// Zero a contiguous VRAM range `[mc_addr .. mc_addr + bytes)` in VMID0
+    /// using SDMA v3 `SDMA_OP_CONST_FILL` (`0xb`) so newly allocated VRAM BOs
+    /// never leak previous users' contents.
+    pub fn zero_vram(&mut self, s: &Session<'_>, mut mc_addr: u64, mut bytes: u64) -> Res<()> {
+        const CHUNK_MAX: u64 = 0x3f_0000; // < 4 MiB per packet, 64 KiB aligned
+        while bytes > 0 {
+            let mut words: alloc::vec::Vec<u32> = alloc::vec::Vec::with_capacity(64);
+            let mut packets = 0usize;
+            while bytes > 0 && packets < 16 {
+                let n = bytes.min(CHUNK_MAX);
+                words.extend_from_slice(&[
+                    0xb | (2 << 30), // SDMA_OP_CONST_FILL, 32-bit fillsize=2
+                    mc_addr as u32,
+                    (mc_addr >> 32) as u32,
+                    0,
+                    n as u32,
+                ]);
+                mc_addr += n;
+                bytes -= n;
+                packets += 1;
+            }
+            let (hw, want64) = self.next_seq();
+            words.extend_from_slice(&fence(hw));
+            while !words.len().is_multiple_of(8) {
+                words.push(0);
+            }
+            for attempt in 0..40000 {
+                let rptr = ((observe(&s.wb, 0) as usize) / 4) & (RING_WORDS - 1);
+                let used = (self.wptr.wrapping_sub(rptr)) & (RING_WORDS - 1);
+                if RING_WORDS - 1 - used >= words.len() {
+                    break;
+                }
+                if attempt == 39999 {
+                    return Err("sdma ring space timeout");
+                }
+                tsc::delay_us(5);
+            }
+            for (j, &v) in words.iter().enumerate() {
+                let slot = (self.wptr + j) % RING_WORDS;
+                // SAFETY: bounded ring slot above rptr; single lock holder.
+                unsafe {
+                    s.ring.as_ptr().cast::<u32>().add(slot).write_volatile(v);
+                }
+            }
+            self.wptr = (self.wptr + words.len()) % RING_WORDS;
+            s.ring.sync_for_device();
+            let target = (self.wptr * 4) as u32;
+            s.write(0x3484, target)?;
+            let mut ok = false;
+            for _ in 0..40000 {
+                if self.poll_completed(s) >= want64 {
+                    ok = true;
+                    break;
+                }
+                tsc::delay_us(5);
+            }
+            if !ok {
+                return Err("SDMA VRAM zero timeout");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn halt(s: &Session<'_>) -> Res<()> {
+        halt(s)
+    }
+}

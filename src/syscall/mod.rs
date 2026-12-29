@@ -1401,6 +1401,21 @@ fn ioctl<M: UserMemory>(
         file.inode.ioctl_in(request, &bytes)?;
         return Ok(0);
     }
+    if ((request >> 8) & 0xff) == u64::from(b'd') {
+        struct Adapter<'a, M: UserMemory>(&'a M);
+        impl<M: UserMemory> crate::fs::inode::UserIo for Adapter<'_, M> {
+            fn read_user(&self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
+                self.0.read(addr, buf)
+            }
+            fn write_user(&self, addr: u64, buf: &[u8]) -> Result<(), Errno> {
+                self.0.write(addr, buf)
+            }
+        }
+        let adapter = Adapter(context.memory);
+        if let Some(result) = file.inode.ioctl_user(request, argument, &adapter)? {
+            return Ok(result);
+        }
+    }
     use abi::display;
     let (input, output, writable) = match request {
         display::GET_OUTPUT => (0, display::OUTPUT_SIZE, false),

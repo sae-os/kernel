@@ -12,6 +12,7 @@ pub(super) enum Kind {
 
 pub(super) struct Image<'a> {
     pub version: u32,
+    pub feature: u32,
     pub code: &'a [u8],
     pub aux: &'a [u8],
 }
@@ -66,8 +67,13 @@ pub(super) fn parse(bytes: &[u8], kind: Kind) -> Result<Image<'_>, &'static str>
         }
         _ => {}
     }
+    let feature = match kind {
+        Kind::Gfx | Kind::Mec | Kind::Rlc | Kind::Sdma => word(32),
+        Kind::Mc | Kind::Smc => 0,
+    };
     Ok(Image {
         version: word(16),
+        feature,
         code,
         aux,
     })

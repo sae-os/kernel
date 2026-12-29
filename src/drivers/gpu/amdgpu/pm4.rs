@@ -17,7 +17,11 @@ const PACKET3_SET_BASE: u8 = 0x11;
 const PACKET3_CLEAR_STATE: u8 = 0x12;
 const PACKET3_DISPATCH_DIRECT: u8 = 0x15;
 const PACKET3_CONTEXT_CONTROL: u8 = 0x28;
+const PACKET3_INDIRECT_BUFFER_CONST: u8 = 0x33;
 const PACKET3_WRITE_DATA: u8 = 0x37;
+const PACKET3_WAIT_REG_MEM: u8 = 0x3c;
+const PACKET3_INDIRECT_BUFFER: u8 = 0x3f;
+const PACKET3_PFP_SYNC_ME: u8 = 0x42;
 const PACKET3_SURFACE_SYNC: u8 = 0x43;
 const PACKET3_EVENT_WRITE: u8 = 0x46;
 const PACKET3_EVENT_WRITE_EOP: u8 = 0x47;
@@ -37,8 +41,19 @@ const PREAMBLE_BEGIN_CLEAR_STATE: u32 = 2 << 28;
 const PREAMBLE_END_CLEAR_STATE: u32 = 3 << 28;
 const CE_PARTITION_BASE: u32 = 3;
 
+const WRITE_DATA_DST_REG: u32 = 0;
 const WRITE_DATA_DST_MEM_ASYNC: u32 = 5 << 8;
 const WRITE_DATA_CONFIRM: u32 = 1 << 20;
+const WRITE_DATA_ENGINE_PFP: u32 = 1 << 30;
+
+const WAIT_REG_MEM_FUNC_ALWAYS: u32 = 0;
+const WAIT_REG_MEM_FUNC_EQUAL: u32 = 3;
+const WAIT_REG_MEM_OP_WR_WAIT_WR: u32 = 1 << 6;
+const WAIT_REG_MEM_ENGINE_PFP: u32 = 1 << 8;
+
+const GPU_HDP_FLUSH_REQ: u32 = 0x1537;
+const GPU_HDP_FLUSH_DONE: u32 = 0x1538;
+const VM_INVALIDATE_REQUEST: u32 = 0x051e;
 
 const CS_PARTIAL_FLUSH: u32 = 0x7;
 const CACHE_FLUSH_AND_INV_TS_EVENT: u32 = 0x14;
@@ -297,6 +312,91 @@ impl CommandBuf {
             CE_PARTITION_BASE,
             0x8000,
             0x8000,
+        ])
+    }
+
+    /// Linux v6.12 `gfx_v8_0_ring_emit_hdp_flush`.
+    pub fn emit_hdp_flush(&mut self) -> Result<(), &'static str> {
+        self.push_slice(&[
+            packet3(PACKET3_WAIT_REG_MEM, 5),
+            WAIT_REG_MEM_OP_WR_WAIT_WR | WAIT_REG_MEM_FUNC_EQUAL | WAIT_REG_MEM_ENGINE_PFP,
+            GPU_HDP_FLUSH_REQ,
+            GPU_HDP_FLUSH_DONE,
+            1,
+            1,
+            0x20,
+        ])
+    }
+
+    /// Linux v6.12 `gfx_v8_0_ring_emit_vm_flush` for VMID `1..=15`.
+    pub fn emit_vm_flush(&mut self, vmid: u32, pd_mc_addr: u64) -> Result<(), &'static str> {
+        if !(1..=15).contains(&vmid) || (pd_mc_addr & 0xfff) != 0 || pd_mc_addr >= (1u64 << 40) {
+            return Err("invalid GFX VM flush parameters");
+        }
+        let pd_reg = if vmid < 8 {
+            0x054f + vmid
+        } else {
+            0x050e + (vmid - 8)
+        };
+        let pd_page = (pd_mc_addr >> 12) as u32;
+        self.push_slice(&[
+            // Write PD base register via PFP with confirmation.
+            packet3(PACKET3_WRITE_DATA, 3),
+            WRITE_DATA_DST_REG | WRITE_DATA_CONFIRM | WRITE_DATA_ENGINE_PFP,
+            pd_reg,
+            0,
+            pd_page,
+            // Request TLB invalidation for this VMID.
+            packet3(PACKET3_WRITE_DATA, 3),
+            WRITE_DATA_DST_REG | WRITE_DATA_CONFIRM | WRITE_DATA_ENGINE_PFP,
+            VM_INVALIDATE_REQUEST,
+            0,
+            1u32 << vmid,
+            // Wait for invalidation register readback (matches Linux wait_reg_mem).
+            packet3(PACKET3_WAIT_REG_MEM, 5),
+            WAIT_REG_MEM_FUNC_ALWAYS,
+            VM_INVALIDATE_REQUEST,
+            0,
+            0,
+            0,
+            0x20,
+            // Sync PFP to ME so subsequent IB fetch uses the updated VM tables.
+            packet3(PACKET3_PFP_SYNC_ME, 0),
+            0,
+        ])
+    }
+
+    /// Emit `PACKET3_CONTEXT_CONTROL` before user IBs.
+    pub fn emit_context_control(&mut self) -> Result<(), &'static str> {
+        self.push_slice(&[
+            packet3(PACKET3_CONTEXT_CONTROL, 1),
+            0x8000_0000,
+            0x8000_0000,
+        ])
+    }
+
+    /// Emit a GFX8 indirect buffer packet for VMID `1..=15`.
+    pub fn emit_ib(
+        &mut self,
+        gpu_va: u64,
+        length_dw: u32,
+        vmid: u32,
+        ce: bool,
+    ) -> Result<(), &'static str> {
+        if !(1..=15).contains(&vmid) || length_dw == 0 || length_dw > 0x000f_ffff {
+            return Err("invalid GFX IB parameters");
+        }
+        check_gpu_range(gpu_va, u64::from(length_dw) * 4, 4)?;
+        let op = if ce {
+            PACKET3_INDIRECT_BUFFER_CONST
+        } else {
+            PACKET3_INDIRECT_BUFFER
+        };
+        self.push_slice(&[
+            packet3(op, 2),
+            (gpu_va as u32) & !3,
+            ((gpu_va >> 32) as u32) & 0xffff,
+            length_dw | (vmid << 24),
         ])
     }
 

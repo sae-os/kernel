@@ -151,7 +151,20 @@ fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().unwrap())
 }
 
-fn stage(data: &ReadWriteMmio, base: u64) -> Result<()> {
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct FwVersions {
+    pub rlc: (u32, u32),
+    pub ce: (u32, u32),
+    pub pfp: (u32, u32),
+    pub me: (u32, u32),
+    pub mec: (u32, u32),
+    pub sdma0: (u32, u32),
+    pub sdma1: (u32, u32),
+    pub mc: (u32, u32),
+    pub smc: (u32, u32),
+}
+
+fn stage(data: &ReadWriteMmio, base: u64, versions: &mut FwVersions) -> Result<()> {
     let mut entries = [(0, 0, 0); 9];
     let mut cursor = 0x100000u64;
     // The first page is the TOC, followed by SMU scratch (200 pages).
@@ -171,6 +184,17 @@ fn stage(data: &ReadWriteMmio, base: u64) -> Result<()> {
     ] {
         let fw = pins::load(kind, name)?;
         let img = parse(fw.as_bytes(), kind)?;
+        let pair = (img.version, img.feature);
+        match idx {
+            0 => versions.rlc = pair,
+            1 => versions.ce = pair,
+            2 => versions.pfp = pair,
+            3 => versions.me = pair,
+            4 => versions.mec = pair,
+            7 => versions.sdma0 = pair,
+            8 => versions.sdma1 = pair,
+            _ => {}
+        }
         for (slot, bytes) in [(idx, img.code), (idx + 1, img.aux)] {
             if bytes.is_empty() {
                 continue;
@@ -195,7 +219,7 @@ fn stage(data: &ReadWriteMmio, base: u64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(device: &PciDevice, layout: &inventory::Layout) -> Result<()> {
+pub(super) fn run(device: &PciDevice, layout: &inventory::Layout) -> Result<FwVersions> {
     let addr = device.address;
     let cfg = config_space();
     let (reg, size) = pci::aperture(device, |off| cfg.read32(addr, off))?;
@@ -230,12 +254,17 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout) -> Result<()> 
     if io.read(0xca)? & 0x10 == 0 {
         return Err("VGA lockout failed");
     }
-    io.mc(parse(mc.as_bytes(), Kind::Mc)?)?;
-    stage(&data, base)?;
+    let mut versions = FwVersions::default();
+    let mc_img = parse(mc.as_bytes(), Kind::Mc)?;
+    versions.mc = (mc_img.version, mc_img.feature);
+    io.mc(mc_img)?;
+    stage(&data, base, &mut versions)?;
     if !scratch::sync(&regs) {
         return Err("SMU staging flush failed");
     }
-    io.start(parse(smc.as_bytes(), Kind::Smc)?, mode & 0x10000 != 0)?;
+    let smc_img = parse(smc.as_bytes(), Kind::Smc)?;
+    versions.smc = (smc_img.version, smc_img.feature);
+    io.start(smc_img, mode & 0x10000 != 0)?;
     io.write(0x1ac, SRAM + 48)?;
     let soft = io.read(0x1ad)?;
     if !(0x20000..=0x3ff80).contains(&soft) || soft & 3 != 0 {
@@ -259,5 +288,5 @@ pub(super) fn run(device: &PciDevice, layout: &inventory::Layout) -> Result<()> 
         ucode::MASK,
         loaded
     );
-    Ok(())
+    Ok(versions)
 }

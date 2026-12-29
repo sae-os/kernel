@@ -176,7 +176,7 @@ fn init_golden_and_constants(s: &Session<'_>) -> Res<()> {
     // Place LDS/scratch apertures at 0x6000<<48 so 40-bit VRAM/GART addresses
     // route to global GPUVM for FLAT load/store instructions.
     s.write(SH_MEM_CONFIG, (3 << 8) | (3 << 5) | (3 << 3))?;
-    s.write(SH_MEM_BASES, 0x6000_6000)?;
+    s.write(SH_MEM_BASES, 0x2000)?;
     s.write(SH_MEM_APE1_BASE, 1)?;
     s.write(SH_MEM_APE1_LIMIT, 0)?;
 
@@ -566,6 +566,171 @@ fn halt_gfx(s: &Session<'_>) -> Res<()> {
     s.wait(GRBM_STATUS2, 0xffff_ffff, 0x8)?;
     rlc_stop(s)?;
     s.idle()
+}
+
+/// Program all 32 `GB_TILE_MODE0..31`, all 16 `GB_MACROTILE_MODE0..15`, and
+/// per-VMID `SH_MEM_*` registers for user VMIDs `1..15` while CP is halted.
+fn init_render_tile_and_vmids(s: &Session<'_>) -> Res<()> {
+    for (i, &val) in drm_abi::POLARIS10_GB_TILE_MODE.iter().enumerate() {
+        s.write(0x2644 + i as u64, val)?;
+    }
+    for (i, &val) in drm_abi::POLARIS10_GB_MACROTILE_MODE.iter().enumerate() {
+        s.write(0x2664 + i as u64, val)?;
+    }
+    for vmid in 1u32..16 {
+        s.write(SRBM_GFX_CNTL, vmid << 4)?;
+        // User VMIDs: MTYPE_NC (0) default, APE1_MTYPE_UC (3), unaligned mode (3).
+        s.write(SH_MEM_CONFIG, (3 << 8) | (3 << 3))?;
+        s.write(SH_MEM_BASES, 0x2000)?;
+        s.write(SH_MEM_APE1_BASE, 1)?;
+        s.write(SH_MEM_APE1_LIMIT, 0)?;
+    }
+    s.write(SRBM_GFX_CNTL, 0)
+}
+
+#[path = "clearstate_vi.rs"]
+mod clearstate_vi;
+
+// Keep the larger clear-state table off the kernel stack. The render ring
+// occupies 8 KiB within the reserved 64 KiB before SHADER_OFF.
+const RENDER_RING_WORDS: usize = 2048;
+
+/// Persistent GFX8 `CP_RB0` ring for `saeos.amdgpu=render`.
+pub(super) struct PersistentGfxRing {
+    wptr: usize,
+    seq: u64,
+}
+
+impl PersistentGfxRing {
+    pub fn start(s: &mut Session<'_>) -> Res<Self> {
+        s.change(CP_ME_CNTL, 0, CP_ME_HALT_ALL)?;
+        s.write(CP_MEC_CNTL, CP_MEC_HALT_ALL)?;
+        tsc::delay_us(50);
+
+        init_golden_and_constants(s)?;
+        init_render_tile_and_vmids(s)?;
+        rlc_resume(s)?;
+
+        s.write(CP_INT_CNTL_RING0, 0)?;
+        for i in 0..RENDER_RING_WORDS {
+            if !s.data_write32(GFX_RING_OFF + (i as u64) * 4, NOP_PAD) {
+                return Err("short GFX0 ring VRAM window");
+            }
+        }
+        if !scratch::sync(&s.regs) {
+            return Err("GFX0 ring publish failed");
+        }
+        s.wb.sync_for_cpu();
+        s.wb.as_mut_slice()[GFX_RPTR_OFF..GFX_FENCE_OFF + 8].fill(0);
+        s.wb.sync_for_device();
+
+        s.write(CP_RB_WPTR_DELAY, 0)?;
+        s.write(CP_RB_VMID, 0)?;
+        let rb_cntl = 10 | (7 << 8) | (3 << 15) | (1 << 22);
+        s.write(CP_RB0_CNTL, rb_cntl)?;
+        s.write(CP_RB0_CNTL, rb_cntl | (1 << 31))?;
+        s.write(CP_RB0_WPTR, 0)?;
+        let rptr_va = WB + GFX_RPTR_OFF as u64;
+        s.write(CP_RB0_RPTR_ADDR, rptr_va as u32)?;
+        s.write(CP_RB0_RPTR_ADDR_HI, ((rptr_va >> 32) as u32) & 0xff)?;
+        let poll_va = WB + GFX_WPTR_POLL_OFF as u64;
+        s.write(CP_RB_WPTR_POLL_ADDR_LO, poll_va as u32)?;
+        s.write(CP_RB_WPTR_POLL_ADDR_HI, (poll_va >> 32) as u32)?;
+        tsc::delay_us(1000);
+        s.write(CP_RB0_CNTL, rb_cntl)?;
+
+        let rb_base = (s.base + GFX_RING_OFF) >> 8;
+        s.write(CP_RB0_BASE, rb_base as u32)?;
+        s.write(CP_RB0_BASE_HI, (rb_base >> 32) as u32)?;
+        s.change(CP_RB_DOORBELL_CONTROL, 1 << 30, 0)?;
+
+        s.write(CP_MAX_CONTEXT, 7)?;
+        s.write(CP_ENDIAN_SWAP, 0)?;
+        s.write(CP_DEVICE_ID, 1)?;
+
+        if s.read(CP_RB0_BASE)? != rb_base as u32 || s.read(CP_RB0_WPTR)? != 0 {
+            return Err("GFX0 render ring initialization mismatch");
+        }
+        s.master(true)?;
+        s.change(CP_ME_CNTL, CP_ME_HALT_ALL, 0)?;
+        tsc::delay_us(50);
+
+        let mut ring = Self { wptr: 0, seq: 0 };
+        let mut preamble = CommandBuf::new();
+        preamble.clear_state_preamble(POLARIS10_RASTER_CONFIG, POLARIS10_RASTER_CONFIG_1)?;
+        preamble.fence_eop(WB + GFX_FENCE_OFF as u64, 1, true, false)?;
+        let (begin, end) = preamble.as_slice().split_at(5);
+        let mut words = alloc::vec::Vec::with_capacity(960);
+        words.extend_from_slice(begin);
+        for &(reg, count, values) in clearstate_vi::EXTENTS {
+            words.push(0xc000_6900 | ((count as u32) << 16));
+            words.push(reg - 0xa000);
+            let base = words.len();
+            words.resize(base + count, 0);
+            for &(index, value) in values {
+                words[base + index] = value;
+            }
+        }
+        words.extend_from_slice(end);
+        ring.seq = 1;
+        let seq = ring.submit_words(s, &words)?;
+        for _ in 0..40000 {
+            if Self::completed_seq(s) >= seq {
+                return Ok(ring);
+            }
+            tsc::delay_us(5);
+        }
+        Err("GFX0 render preamble timeout")
+    }
+
+    pub fn completed_seq(s: &Session<'_>) -> u64 {
+        observe_u64(&s.wb, GFX_FENCE_OFF)
+    }
+
+    pub fn enqueue(&mut self, s: &Session<'_>, cmd: &mut CommandBuf, interrupt: bool) -> Res<u64> {
+        self.seq += 1;
+        cmd.fence_eop(WB + GFX_FENCE_OFF as u64, self.seq, true, interrupt)?;
+        self.submit_words(s, cmd.as_slice())
+    }
+
+    fn submit_words(&mut self, s: &Session<'_>, words: &[u32]) -> Res<u64> {
+        let (end, next) = padded_span(self.wptr, words.len(), RENDER_RING_WORDS, GFX_ALIGN_WORDS)?;
+        let padded = end - self.wptr;
+
+        // Wait for enough free ring slots so we never overwrite unconsumed packets.
+        for attempt in 0..40000 {
+            let rptr = (sdma::observe(&s.wb, GFX_RPTR_OFF) as usize) & (RENDER_RING_WORDS - 1);
+            let used = (self.wptr.wrapping_sub(rptr)) & (RENDER_RING_WORDS - 1);
+            if RENDER_RING_WORDS - 1 - used >= padded {
+                break;
+            }
+            if attempt == 39999 {
+                return Err("gfx8 ring space timeout");
+            }
+            tsc::delay_us(5);
+        }
+
+        for i in self.wptr..end {
+            let j = i - self.wptr;
+            let v = if j < words.len() { words[j] } else { NOP_PAD };
+            let slot = (i & (RENDER_RING_WORDS - 1)) as u64;
+            if !s.data_write32(GFX_RING_OFF + slot * 4, v) {
+                return Err("short GFX0 ring VRAM write");
+            }
+        }
+        if !scratch::sync(&s.regs) {
+            return Err("GFX0 ring flush failed");
+        }
+        self.wptr = next;
+        let target = self.wptr as u32;
+        s.write(CP_RB0_WPTR, target)?;
+        let _ = s.read(CP_RB0_WPTR)?;
+        Ok(self.seq)
+    }
+
+    pub fn halt(s: &Session<'_>) -> Res<()> {
+        halt_gfx(s)
+    }
 }
 
 /// Run Polaris10 GFX8 hardware rendering for Stage 7 (`hdmi-render` / `hdmi-hotplug`)

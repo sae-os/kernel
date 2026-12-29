@@ -5,15 +5,24 @@ use super::{
     *,
 };
 use crate::drivers::pci::{Msi, enable_msi_on_cpu};
-use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static DELIVERY: AtomicU32 = AtomicU32::new(0);
+static WAKE_IO: AtomicBool = AtomicBool::new(false);
 
 // Route to AP 1, which services interrupts while the BSP probes PCI.
 // The handler never borrows the probe's mappings. The BSP drains the IV
 // and rearms RPTR only after observing an actual MSI.
 fn interrupt(_: u8) {
     DELIVERY.fetch_add(1, Ordering::Release);
+    if WAKE_IO.load(Ordering::Acquire) {
+        crate::scheduler::wake_io();
+    }
+}
+
+pub(super) fn delivery_count() -> u32 {
+    DELIVERY.load(Ordering::Acquire)
 }
 
 const CP_INT_CNTL_RING0: u64 = 0x306a;
@@ -27,7 +36,25 @@ const DC_HPD0_INT_CONTROL: u64 = 0x1899;
 pub(super) const IV_SRC_CRTC0_VBLANK: u32 = 1;
 pub(super) const IV_SRC_CRTC0_PFLIP: u32 = 8;
 pub(super) const IV_SRC_HPD: u32 = 42;
+pub(super) const IV_SRC_VM_FAULT_146: u32 = 146;
+pub(super) const IV_SRC_VM_FAULT_147: u32 = 147;
 pub(super) const IV_SRC_GFX_EOP: u32 = 181;
+pub(super) const IV_SRC_SDMA_TRAP: u32 = 224;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RenderFault {
+    pub vmid: u32,
+    pub addr: u64,
+    pub status: u32,
+    pub src_id: u32,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RenderDrain {
+    pub gfx_eop: u32,
+    pub sdma_trap: u32,
+    pub faults: Vec<RenderFault>,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct DisplayCounters {
@@ -406,5 +433,75 @@ impl Handler {
             return Err("spurious display MSI after IH quiesce");
         }
         Ok(self.display)
+    }
+    pub fn start_render(s: &Session<'_>) -> Res<Self> {
+        let h = Self::arm(s)?;
+        WAKE_IO.store(true, Ordering::Release);
+        s.change(CP_INT_CNTL_RING0, 0, TIME_STAMP_INT_ENABLE)?;
+        s.change(0x3404, 0, 1)?;
+        Ok(h)
+    }
+    pub fn drain_render(&mut self, s: &Session<'_>) -> Res<RenderDrain> {
+        let buf = s.ih.as_ref().ok_or("missing IH ring")?;
+        buf.sync_for_cpu();
+        let wptr = sdma::observe(buf, 4096);
+        if wptr >= 4096 || (wptr & 15) != 0 {
+            crate::kerror!("amdgpu: invalid render IH wptr={:#x}", wptr);
+            return Err("invalid IH write pointer");
+        }
+        let mut out = RenderDrain::default();
+        let mut drained = 0u32;
+        while self.rptr != wptr && drained < 256 {
+            let off = self.rptr as usize;
+            let source = sdma::observe(buf, off) & 255;
+            match source {
+                IV_SRC_GFX_EOP => out.gfx_eop += 1,
+                IV_SRC_SDMA_TRAP => out.sdma_trap += 1,
+                IV_SRC_VM_FAULT_146 | IV_SRC_VM_FAULT_147 => {
+                    let status = s.read(0x537)?;
+                    let addr_page = s.read(0x53f)?;
+                    let vmid = (status >> 25) & 0xf;
+                    // Acknowledge VM_CONTEXT1 fault (Linux gmc_v8_0_process_interrupt).
+                    let _ = s.change(0x50d, 1, 1);
+                    out.faults.push(RenderFault {
+                        vmid,
+                        addr: u64::from(addr_page) << 12,
+                        status,
+                        src_id: source,
+                    });
+                }
+                other => {
+                    crate::kwarn!(
+                        "amdgpu: render IH unexpected src={} rptr={:#x}",
+                        other,
+                        self.rptr
+                    );
+                }
+            }
+            self.rptr = (self.rptr + 16) & 4095;
+            self.iv_count = self.iv_count.saturating_add(1);
+            drained += 1;
+        }
+        if drained > 0 {
+            buf.sync_for_device();
+            s.write(0xe32, self.rptr)?;
+            self.consumed = DELIVERY.load(Ordering::Acquire);
+        }
+        Ok(out)
+    }
+    pub fn stop_render(mut self, s: &Session<'_>) -> Res<()> {
+        WAKE_IO.store(false, Ordering::Release);
+        s.change(0x3404, 1, 0)?;
+        s.change(CP_INT_CNTL_RING0, TIME_STAMP_INT_ENABLE, 0)?;
+        tsc::delay_us(1000);
+        let _ = self.drain_render(s)?;
+        s.idle()?;
+        let _ = self.drain_render(s)?;
+        let final_ptr = self.rptr;
+        s.wait(0xe32, 0x3fffc, final_ptr)?;
+        s.wait(0xe33, 0x3fffd, final_ptr)?;
+        disable(s)?;
+        self.msi.quiesce();
+        Ok(())
     }
 }

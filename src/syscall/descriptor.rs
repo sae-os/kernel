@@ -83,6 +83,11 @@ pub(super) fn fcntl<M: UserMemory>(
             file.set_status_flags(value & abi::O_NONBLOCK != 0, value & abi::O_APPEND != 0)?;
             Ok(0)
         }
+        // F_DUPFD_QUERY compares open file descriptions, including dup aliases.
+        1027 => Ok(u64::from(Arc::ptr_eq(
+            &ctx.files.get_any(number)?,
+            &ctx.files.get_any(fd(value)?)?,
+        ))),
         1030 => ctx
             .files
             .dup_from_cloexec(number, value as usize)

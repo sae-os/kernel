@@ -5,7 +5,9 @@ use crate::arch::x86_64::iommu;
 use crate::mm::dma::{DmaAccess, DmaBuffer, DmaConstraints};
 use paging::ReadWriteMmio;
 
-const TABLE: u64 = 244 << 20;
+pub(super) const PT_POOL_START: u64 = 228 << 20;
+pub(super) const PT_POOL_SIZE: u64 = 16 << 20;
+pub(super) const TABLE: u64 = 244 << 20;
 pub(super) const INTERMEDIATE: u64 = 0x10000;
 pub(super) const COMPUTE_DST: u64 = 0x20000;
 pub(super) const GFX_RING_OFF: u64 = 0x30000;
@@ -14,6 +16,9 @@ pub(super) struct Session<'a> {
     pub device: alloc::borrow::Cow<'a, PciDevice>,
     pub regs: ReadWriteMmio,
     pub data: ReadWriteMmio,
+    /// Offset within `data` where `TABLE` (`244 MiB`) begins (`0` for all
+    /// non-render modes; `PT_POOL_SIZE` for `Mode::Render`).
+    pub data_off: u64,
     pub base: u64,
     pub ring: DmaBuffer,
     pub wb: DmaBuffer,
@@ -41,6 +46,12 @@ fn buffer(device: &PciDevice, len: usize, access: DmaAccess) -> Res<DmaBuffer> {
 }
 
 impl Session<'_> {
+    pub fn data_read32(&self, off: u64) -> Option<u32> {
+        self.data.read32(self.data_off + off)
+    }
+    pub fn data_write32(&self, off: u64, v: u32) -> bool {
+        self.data.write32(self.data_off + off, v)
+    }
     pub fn read(&self, reg: u64) -> Res<u32> {
         match self.regs.read32(reg * 4) {
             Some(value) if value != u32::MAX => Ok(value),
@@ -81,9 +92,12 @@ impl Session<'_> {
         self.wait(0x393, 0x20, 0)?;
         self.wait(0x394, 0x1900, 0)
     }
+    pub fn invalidate_mask(&self, mask: u32) -> Res<()> {
+        self.write(0x51e, mask)?;
+        self.wait(0x51f, mask, mask)
+    }
     fn invalidate(&self) -> Res<()> {
-        self.write(0x51e, 1)?;
-        self.wait(0x51f, 1, 1)
+        self.invalidate_mask(1)
     }
     pub(super) fn setup(&self, layout: &inventory::Layout) -> Res<()> {
         // Construct the whole table off-device. Compare every entry after
@@ -107,10 +121,10 @@ impl Session<'_> {
         }
         for (index, &entry) in table.iter().enumerate() {
             let offset = index as u64 * 8;
-            if !self.data.write32(offset, entry as u32)
-                || !self.data.write32(offset + 4, (entry >> 32) as u32)
-                || !self.data.write32(4096 + offset, 0)
-                || !self.data.write32(4100 + offset, 0)
+            if !self.data_write32(offset, entry as u32)
+                || !self.data_write32(offset + 4, (entry >> 32) as u32)
+                || !self.data_write32(4096 + offset, 0)
+                || !self.data_write32(4100 + offset, 0)
             {
                 return Err("short GPU page table");
             }
@@ -120,8 +134,8 @@ impl Session<'_> {
         }
         for (index, &entry) in table.iter().enumerate() {
             let offset = index as u64 * 8;
-            if self.data.read32(offset) != Some(entry as u32)
-                || self.data.read32(offset + 4) != Some((entry >> 32) as u32)
+            if self.data_read32(offset) != Some(entry as u32)
+                || self.data_read32(offset + 4) != Some((entry >> 32) as u32)
             {
                 return Err("GART readback mismatch");
             }
@@ -240,14 +254,20 @@ pub(super) fn prepare(
     let capture = gfx8::Capture::prepare(mode, layout.gpu.start + TABLE)?;
     let (reg, size) = pci::aperture(device, |off| cfg.read32(addr, off))?;
     let bar = inventory_profile(device)?;
+    let (data_start, data_len, data_off) = if mode == Mode::Render {
+        (PT_POOL_START, PT_POOL_SIZE + (2 << 20), PT_POOL_SIZE)
+    } else {
+        (TABLE, 2 << 20, 0)
+    };
     // SAFETY: disjoint from the active SMU firmware region and the saved page.
     // Exclusive boot probe, all prior guards released, display excluded.
     let (regs, data) =
-        unsafe { paging::map_mmio_pair(PhysAddr(reg), size, PhysAddr(bar + TABLE), 2 << 20)? };
+        unsafe { paging::map_mmio_pair(PhysAddr(reg), size, PhysAddr(bar + data_start), data_len)? };
     let session = Session {
         device: alloc::borrow::Cow::Owned(device.clone()),
         regs,
         data,
+        data_off,
         base: layout.gpu.start + TABLE,
         ring: buffer(device, 4096, DmaAccess::READ_ONLY)?,
         wb: buffer(device, 4096, DmaAccess::READ_WRITE)?,
@@ -256,12 +276,13 @@ pub(super) fn prepare(
         capture,
         gfx_active: matches!(
             mode,
-            Mode::Draw(_) | Mode::GfxRing | Mode::GfxIrq | Mode::Compute
+            Mode::Draw(_) | Mode::GfxRing | Mode::GfxIrq | Mode::Compute | Mode::Render
         ),
         ih: if matches!(
             mode,
             Mode::Draw(pm4::draw::Pass::Irq)
                 | Mode::Display
+                | Mode::Render
                 | Mode::Irq
                 | Mode::GfxIrq
                 | Mode::Compute

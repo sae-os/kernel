@@ -13,6 +13,7 @@ use core::any::Any;
 pub enum Entry {
     Directory(Vec<(String, Entry)>),
     File(Box<dyn Fn() -> FsResult<Vec<u8>> + Send + Sync>),
+    Symlink(String),
 }
 
 struct Directory {
@@ -112,9 +113,36 @@ impl Inode for Attribute {
     }
 }
 
+struct Symlink {
+    stat: Stat,
+    target: String,
+}
+
+impl Inode for Symlink {
+    fn stat(&self) -> Stat {
+        self.stat
+    }
+
+    fn kind(&self) -> InodeKind {
+        InodeKind::Symlink
+    }
+
+    fn readlink(&self) -> FsResult<String> {
+        Ok(self.target.clone())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 impl Entry {
     pub fn file(generate: impl Fn() -> FsResult<Vec<u8>> + Send + Sync + 'static) -> Self {
         Self::File(Box::new(generate))
+    }
+
+    pub fn symlink(target: impl Into<String>) -> Self {
+        Self::Symlink(target.into())
     }
 
     fn into_inode(self, fs_id: u64, next_ino: &mut u64) -> Arc<dyn Inode> {
@@ -149,6 +177,11 @@ impl Entry {
                 stat: stat(InodeKind::File, 1, 0o444),
                 generate,
             }),
+            Self::Symlink(target) => {
+                let mut s = stat(InodeKind::Symlink, 1, 0o777);
+                s.size = target.len() as u64;
+                Arc::new(Symlink { stat: s, target })
+            }
         }
     }
 }

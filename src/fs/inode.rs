@@ -303,6 +303,13 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::ENOTTY)
     }
 
+    /// An ioctl that may access indirect userspace pointers through `io`
+    /// (for example DRM core and driver ioctls). Returns `Ok(None)` when the
+    /// inode does not handle `request` through this interface.
+    fn ioctl_user(&self, _request: u64, _arg: u64, _io: &dyn UserIo) -> FsResult<Option<u64>> {
+        Ok(None)
+    }
+
     /// `mmap(MAP_SHARED)` of `length` bytes at `offset` on a memory-backed device.
     fn mmap(&self, _offset: u64, _length: u64) -> FsResult<DeviceMapping> {
         Err(Errno::ENODEV)
@@ -310,6 +317,12 @@ pub trait Inode: Send + Sync + Any {
 
     /// For filesystems that downcast directories (`rename`).
     fn as_any(&self) -> &dyn Any;
+}
+
+/// Checked userspace memory copy interface passed into [`Inode::ioctl_user`].
+pub trait UserIo {
+    fn read_user(&self, addr: u64, buf: &mut [u8]) -> FsResult<()>;
+    fn write_user(&self, addr: u64, buf: &[u8]) -> FsResult<()>;
 }
 
 /// Filesystem-wide capacity and inode statistics (for `statfs` / `statvfs`).
