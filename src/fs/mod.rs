@@ -39,6 +39,7 @@ pub mod errno;
 pub mod event_fds;
 pub mod ext2;
 pub mod file;
+pub mod gzip;
 pub mod initramfs;
 pub mod inode;
 #[cfg(not(host_model))]
