@@ -441,6 +441,14 @@ impl Handler {
         s.change(0x3404, 0, 1)?;
         Ok(h)
     }
+    pub fn start_desktop(s: &Session<'_>, hpd_index: u8) -> Res<Self> {
+        let mut h = Self::arm(s)?;
+        h.display_hpd_index = Some(hpd_index);
+        WAKE_IO.store(true, Ordering::Release);
+        s.change(CP_INT_CNTL_RING0, 0, TIME_STAMP_INT_ENABLE)?;
+        s.change(0x3404, 0, 1)?;
+        Ok(h)
+    }
     pub fn drain_render(&mut self, s: &Session<'_>) -> Res<RenderDrain> {
         let buf = s.ih.as_ref().ok_or("missing IH ring")?;
         buf.sync_for_cpu();
@@ -454,8 +462,14 @@ impl Handler {
         while self.rptr != wptr && drained < 256 {
             let off = self.rptr as usize;
             let source = sdma::observe(buf, off) & 255;
+            let context = sdma::observe(buf, off + 4) & 0xfffffff;
             match source {
-                IV_SRC_GFX_EOP => out.gfx_eop += 1,
+                IV_SRC_GFX_EOP => {
+                    out.gfx_eop += 1;
+                    if self.display_hpd_index.is_some() {
+                        self.display.gfx_eop = self.display.gfx_eop.saturating_add(1);
+                    }
+                }
                 IV_SRC_SDMA_TRAP => out.sdma_trap += 1,
                 IV_SRC_VM_FAULT_146 | IV_SRC_VM_FAULT_147 => {
                     let status = s.read(0x537)?;
@@ -469,6 +483,33 @@ impl Handler {
                         status,
                         src_id: source,
                     });
+                }
+                IV_SRC_CRTC0_VBLANK if self.display_hpd_index.is_some() && context == 0 => {
+                    s.write(LB_VBLANK_STATUS, 0x10)?;
+                    self.display.vblank = self.display.vblank.saturating_add(1);
+                }
+                IV_SRC_CRTC0_PFLIP if self.display_hpd_index.is_some() => {
+                    s.write(GRPH_INTERRUPT_STATUS, 0x100)?;
+                    self.display.pflip = self.display.pflip.saturating_add(1);
+                }
+                IV_SRC_HPD
+                    if self
+                        .display_hpd_index
+                        .is_some_and(|hpd_target| context == u32::from(hpd_target)) =>
+                {
+                    let hpd_target = self.display_hpd_index.unwrap();
+                    let status_reg = (DC_HPD0_INT_CONTROL - 1) + u64::from(hpd_target) * 8;
+                    let ctrl_reg = DC_HPD0_INT_CONTROL + u64::from(hpd_target) * 8;
+                    let connected = (s.read(status_reg)? & (1 << 4)) != 0;
+                    let mut v = s.read(ctrl_reg)?;
+                    if connected {
+                        v &= !(1 << 8);
+                    } else {
+                        v |= 1 << 8;
+                    }
+                    s.write(ctrl_reg, v | 1)?;
+                    self.display.hpd = self.display.hpd.saturating_add(1);
+                    self.display.hpd_pending = true;
                 }
                 other => {
                     crate::kwarn!(
@@ -491,6 +532,9 @@ impl Handler {
     }
     pub fn stop_render(mut self, s: &Session<'_>) -> Res<()> {
         WAKE_IO.store(false, Ordering::Release);
+        if self.display_hpd_index.is_some() {
+            let _ = mask_display_irqs(s);
+        }
         s.change(0x3404, 1, 0)?;
         s.change(CP_INT_CNTL_RING0, TIME_STAMP_INT_ENABLE, 0)?;
         tsc::delay_us(1000);

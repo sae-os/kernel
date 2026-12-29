@@ -5,7 +5,7 @@ use super::native::{
     Session, encode_info, mapping_handle, pci_word, query_mode, query_output, read_event,
 };
 use super::{Backend, Controller, ControllerState, DISPLAYS, Rect, Registered, ScanoutUpdate};
-use crate::fs::inode::DeviceMapping;
+use crate::fs::inode::{DeviceMapping, UserIo};
 use crate::fs::readiness::{POLLIN, POLLOUT, POLLPRI};
 use crate::fs::{Errno, FsResult, Inode, Stat};
 use crate::sync::SpinMutex;
@@ -366,6 +366,9 @@ impl GpuFile {
                 if state.backend.render_driver().is_some() {
                     caps |= abi::CAP_VIRGL;
                 }
+                if state.backend.supports_dmabuf() {
+                    caps |= abi::CAP_DMABUF;
+                }
                 let output = &self.outputs[0].1;
                 encode_info(
                     record,
@@ -509,6 +512,55 @@ impl Inode for GpuFile {
             crate::scheduler::wake_io();
         }
         result
+    }
+
+    fn ioctl_user(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<Option<u64>> {
+        if request != abi::GPU_IMPORT_DMABUF {
+            return Ok(None);
+        }
+        let mut record = [0u8; abi::GPU_IMPORT_DMABUF_SIZE];
+        io.read_user(arg, &mut record)?;
+        let head = abi::word(&record, 0);
+        let mode_id = abi::word(&record, 1);
+        let dmabuf_fd = abi::word(&record, 2) as i32;
+        let width = abi::word(&record, 3);
+        let height = abi::word(&record, 4);
+        let stride = abi::word(&record, 5);
+        let offset = abi::word(&record, 6);
+        let format = abi::word(&record, 7);
+        let modifier = abi::wide(&record, 32);
+        if dmabuf_fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        let inode = io.get_fd_inode(dmabuf_fd as u32)?;
+
+        let mut guard = self.controller.idle();
+        let state = &mut *guard;
+        if state.backend.failed() {
+            return Err(Errno::EIO);
+        }
+        if !crate::drivers::seat::permits(self.session.seat) {
+            return Err(Errno::EACCES);
+        }
+        let output = self.output(head)?;
+        let mode = Self::mode(state, output, mode_id)?;
+        if width != mode.width || height != mode.height {
+            return Err(Errno::EINVAL);
+        }
+        let slot = output.slot;
+        // Verify this session owns the output before importing.
+        let _ = self.session.owner(&state.outputs[slot])?;
+        let vram = state
+            .backend
+            .gpu()?
+            .import_dmabuf(&inode, mode, stride, offset, format, modifier)?;
+        let owner = self.session.owner_mut(&mut state.outputs[slot])?;
+        let handle = self.session.register_vram(owner, mode_id, mode, vram)?;
+        drop(guard);
+
+        abi::set_words(&mut record[40..], &[handle, 0]);
+        io.write_user(arg, &record)?;
+        Ok(Some(u64::from(handle)))
     }
 
     fn mmap(&self, offset: u64, length: u64) -> FsResult<DeviceMapping> {
@@ -688,6 +740,7 @@ fn worker() -> ! {
             let snapshot = Backend::Busy {
                 render: state.backend.render_driver(),
                 enabled: state.backend.enabled_heads(),
+                dmabuf: state.backend.supports_dmabuf(),
             };
             let backend = core::mem::replace(&mut state.backend, snapshot);
             ControlFlow::Break((backend, submission))

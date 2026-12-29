@@ -602,7 +602,7 @@ pub(super) struct PersistentGfxRing {
 }
 
 impl PersistentGfxRing {
-    pub fn start(s: &mut Session<'_>) -> Res<Self> {
+    pub fn start(s: &mut Session<'_>, base_seq: u64) -> Res<Self> {
         s.change(CP_ME_CNTL, 0, CP_ME_HALT_ALL)?;
         s.write(CP_MEC_CNTL, CP_MEC_HALT_ALL)?;
         tsc::delay_us(50);
@@ -655,10 +655,11 @@ impl PersistentGfxRing {
         s.change(CP_ME_CNTL, CP_ME_HALT_ALL, 0)?;
         tsc::delay_us(50);
 
-        let mut ring = Self { wptr: 0, seq: 0 };
+        let seq = base_seq.saturating_add(1);
+        let mut ring = Self { wptr: 0, seq };
         let mut preamble = CommandBuf::new();
         preamble.clear_state_preamble(POLARIS10_RASTER_CONFIG, POLARIS10_RASTER_CONFIG_1)?;
-        preamble.fence_eop(WB + GFX_FENCE_OFF as u64, 1, true, false)?;
+        preamble.fence_eop(WB + GFX_FENCE_OFF as u64, seq, true, false)?;
         let (begin, end) = preamble.as_slice().split_at(5);
         let mut words = alloc::vec::Vec::with_capacity(960);
         words.extend_from_slice(begin);
@@ -672,7 +673,6 @@ impl PersistentGfxRing {
             }
         }
         words.extend_from_slice(end);
-        ring.seq = 1;
         let seq = ring.submit_words(s, &words)?;
         for _ in 0..40000 {
             if Self::completed_seq(s) >= seq {

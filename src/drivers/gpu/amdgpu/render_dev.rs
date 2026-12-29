@@ -7,7 +7,7 @@
 //! auto-quiesces cleanly when the last client closes.
 
 use super::{
-    atombios::AtomBios,
+    atombios::{AtomBios, HdmiRoute},
     drm_abi,
     gart::{self, Res, Session},
     gfx8::PersistentGfxRing,
@@ -19,7 +19,9 @@ use super::{
     *,
 };
 use crate::arch::x86_64::iommu::{self, DmaAccess, DmaMapping};
+use crate::drivers::fb;
 use crate::drivers::pci::{config::Address, device::PciDevice};
+use crate::fs::credentials::Permissions;
 use crate::fs::errno::{Errno, FsResult};
 use crate::fs::inode::{DeviceMapping, Inode, InodeKind, Stat, UserIo};
 use crate::fs::lock::Mutex;
@@ -27,6 +29,7 @@ use crate::mm::dma::DmaConstraints;
 use crate::mm::frame::{self, PhysAddr, PhysFrame};
 use crate::mm::paging::phys_to_virt;
 use crate::sync::SpinMutex;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -245,7 +248,8 @@ struct ClientFaultInfo {
 
 struct RenderState {
     session: Session<'static>,
-    active_clients: usize,
+    desktop_hpd_index: Option<u8>,
+    quiesce: drm_abi::DesktopQuiesceState,
     hw_running: bool,
     quarantined: bool,
     gfx: Option<PersistentGfxRing>,
@@ -259,6 +263,7 @@ struct RenderState {
     /// Monotonic 64-bit completed sequence for SDMA (from PersistentSdmaRing).
     sdma_completed_u64: u64,
     gfx_completed_u64: u64,
+    last_submit_ns: u64,
     in_flight_gfx: Vec<PendingFence>,
     in_flight_sdma: Vec<PendingFence>,
     client_faults: BTreeMap<u64, ClientFaultInfo>,
@@ -382,18 +387,27 @@ impl RenderState {
         }
         self.session.setup(layout)?;
         self.setup_vm_context1()?;
-        let gfx = PersistentGfxRing::start(&mut self.session)?;
-        let sdma = PersistentSdmaRing::start(&mut self.session)?;
-        let ih_handler = ih::Handler::start_render(&self.session)?;
+        let gfx = PersistentGfxRing::start(&mut self.session, self.gfx_completed_u64)?;
+        let sdma = PersistentSdmaRing::start(&mut self.session, self.sdma_completed_u64)?;
+        let ih_handler = if let Some(hpd_index) = self.desktop_hpd_index {
+            ih::Handler::start_desktop(&self.session, hpd_index)?
+        } else {
+            ih::Handler::start_render(&self.session)?
+        };
         self.gfx = Some(gfx);
         self.sdma = Some(sdma);
         self.ih = Some(ih_handler);
-        self.sdma_completed_u64 = 0;
         self.gfx_completed_u64 = PersistentGfxRing::completed_seq(&self.session);
+        self.last_submit_ns = crate::time::now_ns();
         self.hw_running = true;
         crate::kinfo!(
-            "amdgpu: {} renderD128 active (GFX0 + SDMA0 + IH + VM_CONTEXT1, bm=1)",
-            self.session.device.address
+            "amdgpu: {} {} active (GFX0 + SDMA0 + IH + VM_CONTEXT1, bm=1)",
+            self.session.device.address,
+            if self.desktop_hpd_index.is_some() {
+                "desktop"
+            } else {
+                "renderD128"
+            }
         );
         Ok(())
     }
@@ -536,6 +550,7 @@ impl RenderState {
             self.in_flight_gfx.clear();
             self.in_flight_sdma.clear();
         }
+        self.vmids = VmidAllocator::new();
         self.hw_running = false;
         if let Err(e) = shutdown_res {
             let _ = self.session.master(false);
@@ -576,26 +591,38 @@ impl RenderDevice {
             return Err(Errno::EIO);
         }
         // Never evict a VMID that a running IB may still be using.
-        if st.active_clients >= 15 {
+        if st.quiesce.render_clients >= 15 {
             return Err(Errno::EBUSY);
         }
+        let started_now = !st.hw_running;
         st.ensure_hw_started(&self.info.layout).map_err(|e| {
             crate::kerror!("amdgpu: renderD128 start failed: {}", e);
             Errno::EIO
         })?;
-        let pd_vram_offset = st.pt_pool.alloc_pages(vm::PD_PAGES).ok_or(Errno::ENOMEM)?;
+        let Some(pd_vram_offset) = st.pt_pool.alloc_pages(vm::PD_PAGES) else {
+            if started_now {
+                st.quiesce_hw(self);
+            }
+            return Err(Errno::ENOMEM);
+        };
         if let Err(e) = st.zero_pt_pages(pd_vram_offset, vm::PD_PAGES) {
             let _ = st.pt_pool.free_pages(pd_vram_offset, vm::PD_PAGES);
+            if started_now {
+                st.quiesce_hw(self);
+            }
             crate::kerror!("amdgpu: PD zero failed: {}", e);
             return Err(Errno::EIO);
         }
         if !scratch::sync(&st.session.regs) {
             let _ = st.pt_pool.free_pages(pd_vram_offset, vm::PD_PAGES);
+            if started_now {
+                st.quiesce_hw(self);
+            }
             return Err(Errno::EIO);
         }
         let client_id = st.next_client_id;
         st.next_client_id += 1;
-        st.active_clients += 1;
+        st.quiesce.open_render();
         st.client_faults
             .insert(client_id, ClientFaultInfo::default());
         drop(st);
@@ -715,10 +742,10 @@ impl Drop for RenderClient {
         // Release references before reporting final allocation totals.
         drop(bos_to_drop);
 
-        // Decrement active_clients and auto-quiesce hardware if we were the last client.
+        // Decrement active render clients and auto-quiesce hardware only when
+        // both render_clients == 0 and display_active == false.
         let mut st = self.dev.state.lock();
-        st.active_clients = st.active_clients.saturating_sub(1);
-        if st.active_clients == 0 {
+        if st.quiesce.close_render() {
             st.quiesce_hw(&self.dev);
         }
     }
@@ -795,12 +822,75 @@ impl RenderClient {
         io.read_user(arg, &mut buf)?;
         let cap = drm_abi::read_u64(&buf, 0);
         let val = match cap {
-            drm_abi::DRM_CAP_PRIME => 0,
+            drm_abi::DRM_CAP_PRIME => drm_abi::DRM_PRIME_CAP_IMPORT | drm_abi::DRM_PRIME_CAP_EXPORT,
             drm_abi::DRM_CAP_SYNCOBJ => 1,
             drm_abi::DRM_CAP_SYNCOBJ_TIMELINE => 0,
             _ => 0,
         };
         drm_abi::write_u64(&mut buf, 8, val);
+        io.write_user(arg, &buf)?;
+        Ok(0)
+    }
+
+    fn ioctl_prime_handle_to_fd(&self, arg: u64, io: &dyn UserIo) -> FsResult<u64> {
+        // struct drm_prime_handle (12 bytes): handle@0, flags@4, fd@8
+        let mut buf = [0u8; 12];
+        io.read_user(arg, &mut buf)?;
+        let handle = drm_abi::read_u32(&buf, 0);
+        let flags = drm_abi::read_u32(&buf, 4);
+        const DRM_CLOEXEC: u32 = 0o200_0000;
+        const DRM_RDWR: u32 = 2;
+        if (flags & !(DRM_CLOEXEC | DRM_RDWR)) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let bo = self
+            .inner
+            .lock()
+            .bos
+            .get(&handle)
+            .cloned()
+            .ok_or(Errno::ENOENT)?;
+        let dmabuf: Arc<dyn Inode> = Arc::new(DmaBufFile::new(self.dev.clone(), bo));
+        let fd = io.insert_fd(dmabuf, (flags & DRM_CLOEXEC) != 0, (flags & DRM_RDWR) != 0)?;
+        drm_abi::write_i32(&mut buf, 8, fd as i32);
+        io.write_user(arg, &buf)?;
+        Ok(0)
+    }
+
+    fn ioctl_prime_fd_to_handle(&self, arg: u64, io: &dyn UserIo) -> FsResult<u64> {
+        // struct drm_prime_handle (12 bytes): handle@0, flags@4, fd@8
+        let mut buf = [0u8; 12];
+        io.read_user(arg, &mut buf)?;
+        let fd = drm_abi::read_i32(&buf, 8);
+        if fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        let inode = io.get_fd_inode(fd as u32)?;
+        let Some(dmabuf) = inode.as_any().downcast_ref::<DmaBufFile>() else {
+            return Err(Errno::EINVAL);
+        };
+        if !Arc::ptr_eq(&dmabuf.dev, &self.dev) {
+            return Err(Errno::EINVAL);
+        }
+        let handle = {
+            let mut inner = self.inner.lock();
+            if let Some((&existing, _)) = inner
+                .bos
+                .iter()
+                .find(|(_, b)| b.bo_id == dmabuf.bo.bo_id)
+            {
+                existing
+            } else {
+                let h = inner.next_gem_handle;
+                inner.next_gem_handle = inner.next_gem_handle.wrapping_add(1).max(1);
+                inner
+                    .mmap_lookup
+                    .insert(dmabuf.bo.mmap_offset, dmabuf.bo.clone());
+                inner.bos.insert(h, dmabuf.bo.clone());
+                h
+            }
+        };
+        drm_abi::write_u32(&mut buf, 0, handle);
         io.write_user(arg, &buf)?;
         Ok(0)
     }
@@ -1193,6 +1283,11 @@ impl RenderClient {
                 let a = self.dev.memory.lock().vram.alloc(size, align, need_visible);
                 if let Some(alloc) = a {
                     // Always zero VRAM BOs via SDMA0 CONSTANT_FILL to prevent cross-user data leaks.
+                    if let Err(e) = st.ensure_hw_started(&self.dev.info.layout) {
+                        let _ = self.dev.memory.lock().vram.free(alloc);
+                        crate::kerror!("amdgpu: VRAM BO start failed: {}", e);
+                        return Err(Errno::EIO);
+                    }
                     let mc_addr = self.dev.info.layout.gpu.start + alloc.offset;
                     if let Some(mut sdma) = st.sdma.take() {
                         let res = sdma.zero_vram(&st.session, mc_addr, size);
@@ -1202,6 +1297,7 @@ impl RenderClient {
                             crate::kerror!("amdgpu: VRAM BO zeroing failed: {}", e);
                             return Err(Errno::EIO);
                         }
+                        st.last_submit_ns = crate::time::now_ns();
                     }
                 }
                 a
@@ -1940,6 +2036,11 @@ impl RenderClient {
             {
                 return Err(Errno::EIO);
             }
+            st.ensure_hw_started(&self.dev.info.layout).map_err(|e| {
+                crate::kerror!("amdgpu: CS hardware resume failed: {}", e);
+                Errno::EIO
+            })?;
+            st.last_submit_ns = crate::time::now_ns();
             let bind = st.vmids.acquire(self.client_id, self.pd_mc_addr, vm_gen);
             if target_ip == drm_abi::AMDGPU_HW_IP_GFX {
                 let mut cmd = pm4::CommandBuf::new();
@@ -2235,6 +2336,10 @@ impl Inode for RenderClient {
         let res = match request {
             drm_abi::DRM_IOCTL_VERSION => self.ioctl_version(arg, io),
             drm_abi::DRM_IOCTL_GET_CAP => self.ioctl_get_cap(arg, io),
+            // Render nodes are never DRM master; libdrm's drmIsMaster() probes this for EACCES.
+            drm_abi::DRM_IOCTL_AUTH_MAGIC => Err(Errno::EACCES),
+            drm_abi::DRM_IOCTL_PRIME_HANDLE_TO_FD => self.ioctl_prime_handle_to_fd(arg, io),
+            drm_abi::DRM_IOCTL_PRIME_FD_TO_HANDLE => self.ioctl_prime_fd_to_handle(arg, io),
             drm_abi::DRM_IOCTL_GEM_CLOSE => self.ioctl_gem_close(arg, io),
             drm_abi::DRM_IOCTL_SYNCOBJ_CREATE => self.ioctl_syncobj_create(arg, io),
             drm_abi::DRM_IOCTL_SYNCOBJ_DESTROY => self.ioctl_syncobj_destroy(arg, io),
@@ -2279,49 +2384,7 @@ impl Inode for RenderClient {
             .get(&offset)
             .cloned()
             .ok_or(Errno::EINVAL)?;
-        if length > bo.size {
-            return Err(Errno::EINVAL);
-        }
-        let owner: Arc<dyn Send + Sync> = bo.clone();
-        match &bo.memory {
-            BoMemory::Vram { alloc, .. } => {
-                if alloc.pool != VramPool::Visible {
-                    return Err(Errno::EPERM);
-                }
-                let phys = self
-                    .dev
-                    .info
-                    .bar0_phys
-                    .checked_add(alloc.offset)
-                    .ok_or(Errno::EINVAL)?;
-                Ok(DeviceMapping {
-                    physical: phys,
-                    frames: None,
-                    write_combining: true,
-                    uncacheable: false,
-                    dontfork: true,
-                    owner: Some(owner),
-                })
-            }
-            BoMemory::Gtt { frames, .. } => {
-                let pages = (length / vm::PAGE_SIZE) as usize;
-                let mut frame_addrs = Vec::new();
-                frame_addrs
-                    .try_reserve_exact(pages)
-                    .map_err(|_| Errno::ENOMEM)?;
-                for f in frames.iter().take(pages) {
-                    frame_addrs.push(f.0);
-                }
-                Ok(DeviceMapping {
-                    physical: frame_addrs[0],
-                    frames: Some(frame_addrs),
-                    write_combining: false,
-                    uncacheable: false,
-                    dontfork: true,
-                    owner: Some(owner),
-                })
-            }
-        }
+        map_bo(&self.dev, &bo, 0, length)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2329,14 +2392,625 @@ impl Inode for RenderClient {
     }
 }
 
-pub(super) fn register(
+fn map_bo(
+    dev: &RenderDevice,
+    bo: &Arc<BoBacking>,
+    offset_in_bo: u64,
+    length: u64,
+) -> FsResult<DeviceMapping> {
+    if length == 0
+        || !offset_in_bo.is_multiple_of(vm::PAGE_SIZE)
+        || !length.is_multiple_of(vm::PAGE_SIZE)
+        || offset_in_bo
+            .checked_add(length)
+            .is_none_or(|end| end > bo.size)
+    {
+        return Err(Errno::EINVAL);
+    }
+    let owner: Arc<dyn Send + Sync> = bo.clone();
+    match &bo.memory {
+        BoMemory::Vram { alloc, .. } => {
+            if alloc.pool != VramPool::Visible {
+                return Err(Errno::EPERM);
+            }
+            let phys = dev
+                .info
+                .bar0_phys
+                .checked_add(alloc.offset)
+                .and_then(|p| p.checked_add(offset_in_bo))
+                .ok_or(Errno::EINVAL)?;
+            Ok(DeviceMapping {
+                physical: phys,
+                frames: None,
+                write_combining: true,
+                uncacheable: false,
+                dontfork: true,
+                owner: Some(owner),
+            })
+        }
+        BoMemory::Gtt { frames, .. } => {
+            let start_page = (offset_in_bo / vm::PAGE_SIZE) as usize;
+            let pages = (length / vm::PAGE_SIZE) as usize;
+            let slice = frames
+                .get(start_page..start_page.saturating_add(pages))
+                .ok_or(Errno::EINVAL)?;
+            let mut frame_addrs = Vec::new();
+            frame_addrs
+                .try_reserve_exact(pages)
+                .map_err(|_| Errno::ENOMEM)?;
+            for f in slice {
+                frame_addrs.push(f.0);
+            }
+            Ok(DeviceMapping {
+                physical: frame_addrs[0],
+                frames: Some(frame_addrs),
+                write_combining: false,
+                uncacheable: false,
+                dontfork: true,
+                owner: Some(owner),
+            })
+        }
+    }
+}
+
+fn wait_bo_fences(dev: &RenderDevice, bo: &BoBacking) -> FsResult<()> {
+    let start = crate::time::now_ns();
+    loop {
+        let seen = ih::delivery_count();
+        let done = {
+            let mut st = dev.state.lock();
+            if st.quarantined {
+                return Err(Errno::EIO);
+            }
+            st.poll_and_retire();
+            bo.last_gfx_seq.load(Ordering::Acquire) <= st.gfx_completed_u64
+                && bo.last_sdma_seq.load(Ordering::Acquire) <= st.sdma_completed_u64
+        };
+        if done {
+            return Ok(());
+        }
+        if crate::time::now_ns().saturating_sub(start) > 2_000_000_000 {
+            crate::kerror!("amdgpu: timed out waiting for BO {} GPU fences", bo.bo_id);
+            return Err(Errno::ETIMEDOUT);
+        }
+        let deadline = Some(crate::time::now_ns().saturating_add(1_000_000));
+        let _ = wait_for_gpu_event(seen, deadline)?;
+    }
+}
+
+struct DmaBufFile {
+    dev: Arc<RenderDevice>,
+    bo: Arc<BoBacking>,
+    stat: Stat,
+}
+
+impl DmaBufFile {
+    fn new(dev: Arc<RenderDevice>, bo: Arc<BoBacking>) -> Self {
+        let stat = Stat {
+            ino: bo.bo_id,
+            fs_id: 0x646d_6162,
+            kind: InodeKind::File,
+            size: bo.size,
+            nlink: 1,
+            mtime_ns: 0,
+            rdev: 0,
+            permissions: Permissions::new(0, 0, 0o600),
+        };
+        Self { dev, bo, stat }
+    }
+}
+
+impl Inode for DmaBufFile {
+    fn stat(&self) -> Stat {
+        self.stat
+    }
+
+    fn kind(&self) -> InodeKind {
+        InodeKind::File
+    }
+
+    fn seekable(&self) -> bool {
+        true
+    }
+
+    fn ioctl_user(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<Option<u64>> {
+        match request {
+            drm_abi::DMA_BUF_IOCTL_SYNC => {
+                let mut buf = [0u8; 8];
+                io.read_user(arg, &mut buf)?;
+                let flags = drm_abi::read_u64(&buf, 0);
+                // DMA_BUF_SYNC_READ=1, WRITE=2, END=4
+                if (flags & !0x7) != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if (flags & 0x4) == 0 {
+                    wait_bo_fences(&self.dev, &self.bo)?;
+                }
+                Ok(Some(0))
+            }
+            drm_abi::DMA_BUF_SET_NAME_A | drm_abi::DMA_BUF_SET_NAME_B => Ok(Some(0)),
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn mmap(&self, offset: u64, length: u64) -> FsResult<DeviceMapping> {
+        map_bo(&self.dev, &self.bo, offset, length)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct VramBoScanout {
+    bo: Arc<BoBacking>,
+    gpu_mc_addr: u64,
+    stride_bytes: u32,
+}
+
+impl fb::VramScanout for VramBoScanout {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+const DESKTOP_SIZE: (u32, u32) = (1280, 720);
+
+struct DesktopOutput {
+    dev: Arc<RenderDevice>,
+    rom: Vec<u8>,
+    atom: AtomBios,
+    route: HdmiRoute,
+    mode: Option<edid::DisplayMode>,
+    active: Option<dce::ActivePipe>,
+    pinned_bo: Option<Arc<BoBacking>>,
+    cpu_fallback_bufs: Option<[VramAlloc; 2]>,
+    cpu_buf_idx: usize,
+    invalid_since: Option<u64>,
+    failed: bool,
+    release: bool,
+    first_flip_logged: bool,
+    link: link::Link,
+}
+
+impl DesktopOutput {
+    fn detect(&mut self) {
+        self.mode = None;
+        if !self.link.connected {
+            return;
+        }
+        let clk = u32::from(self.atom.firmware_info.core_ref_clk_10khz) * 10;
+        let st = self.dev.state.lock();
+        if let Ok((_, _, m)) = hdmi::probe_edid_and_mode(&st.session.regs, &self.route, clk)
+            && (m.width, m.height, m.pixel_clock_khz, m.interlaced) == (1280, 720, 74250, false)
+            && (59_800..=60_200).contains(&m.refresh_mhz())
+            && hdmi::plan_for_mode(&self.dev.info.layout, &m).is_ok()
+        {
+            self.mode = Some(m);
+        }
+    }
+
+    fn host(&self) -> fb::HostOutputs {
+        let mut host: fb::HostOutputs = Default::default();
+        host[0] = self.mode.map(|_| DESKTOP_SIZE);
+        host
+    }
+
+    fn stop(&mut self, suspend_hw: bool) -> Res<()> {
+        self.release = false;
+        let mut result = Ok(());
+        {
+            let st = self.dev.state.lock();
+            if let Some(mut pipe) = self.active.take() {
+                result = result.and(pipe.teardown(&st.session, &self.rom, &self.atom));
+                let mask = ddc::hpd_ack_and_rearm(&st.session.regs, &self.route, false);
+                result = result.and(mask.map(|_| ()));
+            }
+        }
+        // Release pinned scanout BO and CPU fallback surfaces outside state lock
+        // before potentially quiescing hardware so final vram_used reports 0.
+        let old_bo = self.pinned_bo.take();
+        drop(old_bo);
+        if let Some(bufs) = self.cpu_fallback_bufs.take() {
+            let mut mem = self.dev.memory.lock();
+            for alloc in bufs {
+                let _ = mem.vram.free(alloc);
+            }
+        }
+        let mut st = self.dev.state.lock();
+        let should_quiesce = st.quiesce.blank_display();
+        if should_quiesce || suspend_hw {
+            st.quiesce_hw(&self.dev);
+        }
+        result
+    }
+
+    fn poll(&mut self) -> Res<()> {
+        if self.release {
+            self.stop(false)?;
+        }
+        let now = crate::time::now_ns();
+        let high = {
+            let mut st = self.dev.state.lock();
+            if st.hw_running {
+                st.poll_and_retire();
+                if let Some(h) = st.ih.as_mut()
+                    && h.take_hpd_pending()
+                {
+                    ddc::hpd_ack_and_rearm(&st.session.regs, &self.route, true)?;
+                }
+                if let Some(pipe) = &self.active {
+                    pipe.check_health(&st.session)?;
+                } else if !self.link.connected
+                    && st.in_flight_gfx.is_empty()
+                    && st.in_flight_sdma.is_empty()
+                    && now.saturating_sub(st.last_submit_ns) >= 100_000_000
+                {
+                    // Retire DMA while disconnected so physical cable replug edges
+                    // never catch active bus mastering or rings in flight.
+                    st.quiesce_hw(&self.dev);
+                }
+            }
+            match ddc::hpd_sense(&st.session.regs, &self.route) {
+                Ok(mut level) => {
+                    if let Some(since) = self.invalid_since.take() {
+                        crate::kinfo!(
+                            "amdgpu: HPD sample recovered after {}ms",
+                            now.saturating_sub(since) / 1_000_000
+                        );
+                        if ddc::hpd_init(&st.session.regs, &self.route).is_ok()
+                            && let Ok(refreshed) = ddc::hpd_sense(&st.session.regs, &self.route)
+                        {
+                            level = refreshed;
+                        }
+                    }
+                    level
+                }
+                Err(e) if self.active.is_none() => {
+                    if self.invalid_since.is_none() {
+                        crate::kinfo!("amdgpu: retrying unavailable HPD sample");
+                    }
+                    if now.saturating_sub(*self.invalid_since.get_or_insert(now)) < 3_000_000_000 {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if self.link.changed(high, now) {
+            // A physical cable edge can disrupt PCIe access; retire DMA on
+            // disconnect and lazily re-initialize GART/VM/rings on reconnect.
+            self.stop(!high)?;
+            self.detect();
+            crate::kinfo!(
+                "amdgpu: desktop HDMI connected={} supported={}",
+                high,
+                self.mode.is_some()
+            );
+        }
+        Ok(())
+    }
+
+    fn flip_to_surface(&mut self, target: scanout::SurfaceAddress, pitch_pixels: u32) -> Res<()> {
+        let pipe = self.active.as_mut().ok_or("CRTC0 not active")?;
+        let (frame_before, pflip_before) = {
+            let mut st = self.dev.state.lock();
+            if !st.hw_running || st.quarantined {
+                return Err("desktop hardware stopped");
+            }
+            st.poll_and_retire();
+            let pflip_before = st
+                .ih
+                .as_ref()
+                .ok_or("missing IH handler")?
+                .display_counters()
+                .pflip;
+            let frame_before = pipe.arm_flip_surface(&st.session, target, pitch_pixels)?;
+            (frame_before, pflip_before)
+        };
+
+        let start = crate::time::now_ns();
+        loop {
+            let seen = ih::delivery_count();
+            let latched = {
+                let mut st = self.dev.state.lock();
+                if !st.hw_running || st.quarantined {
+                    return Err("desktop hardware stopped during flip");
+                }
+                st.poll_and_retire();
+                let pflip_now = st
+                    .ih
+                    .as_ref()
+                    .map_or(0, |h| h.display_counters().pflip);
+                pipe.poll_flip_surface(
+                    &st.session,
+                    target,
+                    pitch_pixels,
+                    u64::from(pflip_before),
+                    u64::from(pflip_now),
+                    frame_before,
+                )?
+            };
+            if latched {
+                let st = self.dev.state.lock();
+                pipe.check_health(&st.session)?;
+                return Ok(());
+            }
+            if crate::time::now_ns().saturating_sub(start) > 120_000_000 {
+                return Err("desktop VBlank page flip timed out");
+            }
+            let deadline = Some(crate::time::now_ns().saturating_add(1_000_000));
+            let _ = wait_for_gpu_event(seen, deadline);
+        }
+    }
+
+    fn enable_pipe(&mut self, target: scanout::SurfaceAddress, pitch_pixels: u32) -> Res<()> {
+        let mode = self.mode.ok_or("no HDMI mode")?;
+        let mut st = self.dev.state.lock();
+        let started_now = !st.hw_running;
+        st.ensure_hw_started(&self.dev.info.layout)?;
+        if let Err(e) = dce::assert_all_crtcs_idle(&st.session) {
+            if started_now {
+                st.quiesce_hw(&self.dev);
+            }
+            return Err(e);
+        }
+        let pipe = match dce::ActivePipe::enable_at_surface(
+            &st.session,
+            &self.rom,
+            &self.atom,
+            self.route,
+            mode,
+            target,
+            pitch_pixels,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                if started_now {
+                    st.quiesce_hw(&self.dev);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = pipe
+            .enable_vblank_pflip_irqs(&st.session)
+            .and_then(|()| ddc::hpd_arm_irq(&st.session.regs, &self.route, true))
+        {
+            let mut p = pipe;
+            let _ = p.teardown(&st.session, &self.rom, &self.atom);
+            if started_now {
+                st.quiesce_hw(&self.dev);
+            }
+            return Err(e);
+        }
+        st.quiesce.activate_display();
+        self.active = Some(pipe);
+        Ok(())
+    }
+
+    fn draw_vram(&mut self, vram: &VramBoScanout) -> Res<()> {
+        let target = scanout::SurfaceAddress::from_gpu_addr(vram.gpu_mc_addr)?;
+        let pitch_pixels = vram.stride_bytes / 4;
+        wait_bo_fences(&self.dev, &vram.bo).map_err(|_| "scanout BO GPU fence wait failed")?;
+        if self.active.is_none() {
+            self.enable_pipe(target, pitch_pixels)?;
+            self.pinned_bo = Some(vram.bo.clone());
+        } else {
+            self.flip_to_surface(target, pitch_pixels)?;
+            let old = self.pinned_bo.replace(vram.bo.clone());
+            drop(old);
+        }
+        Ok(())
+    }
+
+    fn draw_cpu(&mut self, u: &fb::ScanoutUpdate<'_>) -> Res<()> {
+        let bytes = (u.mode.size() as u64).next_multiple_of(vram::PAGE_SIZE);
+        let bufs = if let Some(b) = self.cpu_fallback_bufs {
+            b
+        } else {
+            let mut mem = self.dev.memory.lock();
+            let a0 = mem
+                .vram
+                .alloc(bytes, vram::PAGE_SIZE, false)
+                .ok_or("out of VRAM for CPU fallback front buffer")?;
+            let Some(a1) = mem.vram.alloc(bytes, vram::PAGE_SIZE, false) else {
+                let _ = mem.vram.free(a0);
+                return Err("out of VRAM for CPU fallback back buffer");
+            };
+            drop(mem);
+            self.cpu_fallback_bufs = Some([a0, a1]);
+            [a0, a1]
+        };
+        let next = if self.active.is_none() {
+            0
+        } else {
+            self.cpu_buf_idx ^ 1
+        };
+        let dst_gpu = self.dev.info.layout.gpu.start + bufs[next].offset;
+        let target = scanout::SurfaceAddress::from_gpu_addr(dst_gpu)?;
+        let pitch_pixels = u.mode.stride / 4;
+
+        // Ensure hardware (and persistent SDMA0 ring) is started before copying.
+        {
+            let mut st = self.dev.state.lock();
+            st.ensure_hw_started(&self.dev.info.layout)?;
+            let mut sdma = st.sdma.take().ok_or("missing SDMA ring")?;
+            let mut stage_res = Ok(());
+            match scanout::ChunkIter::new(u.mode.size() as u64, 65536) {
+                Ok(iter) => {
+                    for (off, len) in iter {
+                        st.session.src.sync_for_cpu();
+                        u.pixels
+                            .stage(off as usize, &mut st.session.src.as_mut_slice()[..len]);
+                        st.session.src.sync_for_device();
+                        if let Err(e) = sdma.copy_vmid0(&mut st.session, packets::SRC, dst_gpu + off, len) {
+                            stage_res = Err(e);
+                            break;
+                        }
+                    }
+                }
+                Err(e) => stage_res = Err(e),
+            }
+            st.sdma = Some(sdma);
+            stage_res?;
+        }
+
+        if self.active.is_none() {
+            self.enable_pipe(target, pitch_pixels)?;
+        } else {
+            self.flip_to_surface(target, pitch_pixels)?;
+        }
+        self.cpu_buf_idx = next;
+        let old = self.pinned_bo.take();
+        drop(old);
+        Ok(())
+    }
+
+    fn fail(&mut self, e: &'static str) -> Errno {
+        crate::kerror!("amdgpu: desktop display failed: {}", e);
+        self.failed = true;
+        let _ = self.stop(false);
+        Errno::EIO
+    }
+}
+
+impl Drop for DesktopOutput {
+    fn drop(&mut self) {
+        let _ = self.stop(false);
+    }
+}
+
+impl fb::GpuDriver for DesktopOutput {
+    fn failed(&self) -> bool {
+        self.failed
+    }
+
+    fn enabled_heads(&self) -> u32 {
+        u32::from(self.active.is_some() && !self.release)
+    }
+
+    fn supports_dmabuf(&self) -> bool {
+        true
+    }
+
+    fn import_dmabuf(
+        &mut self,
+        inode: &Arc<dyn Inode>,
+        mode: fb::ScanoutMode,
+        stride: u32,
+        offset: u32,
+        format: u32,
+        modifier: u64,
+    ) -> FsResult<Arc<dyn fb::VramScanout>> {
+        if self.failed {
+            return Err(Errno::EIO);
+        }
+        let Some(dmabuf) = inode.as_any().downcast_ref::<DmaBufFile>() else {
+            return Err(Errno::EINVAL);
+        };
+        if !Arc::ptr_eq(&dmabuf.dev, &self.dev) {
+            return Err(Errno::EINVAL);
+        }
+        let BoMemory::Vram { alloc, .. } = &dmabuf.bo.memory else {
+            // Only VRAM-backed BOs can be directly scanned out by DCE CRTC0.
+            return Err(Errno::EINVAL);
+        };
+        let (gpu_mc_addr, _pitch_pixels) = drm_abi::validate_vram_scanout_import(
+            self.dev.info.layout.gpu.start,
+            alloc.offset,
+            dmabuf.bo.size,
+            mode.width,
+            mode.height,
+            stride,
+            offset,
+            format,
+            modifier,
+        )
+        .map_err(|_| Errno::EINVAL)?;
+        Ok(Arc::new(VramBoScanout {
+            bo: dmabuf.bo.clone(),
+            gpu_mc_addr,
+            stride_bytes: stride,
+        }))
+    }
+
+    fn topology(&mut self) -> FsResult<Option<fb::HostOutputs>> {
+        if self.failed {
+            return Err(Errno::EIO);
+        }
+        self.poll().map_err(|e| self.fail(e))?;
+        Ok(Some(self.host()))
+    }
+
+    fn present(&mut self, _: u32, _: fb::Rect) -> FsResult<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn destroy_scanout(&mut self, _: u32, _: u32) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn release_scanout(&mut self, _: u32) -> FsResult<()> {
+        self.release = true;
+        Ok(())
+    }
+
+    fn apply(&mut self, updates: &[fb::ScanoutUpdate<'_>], disabled: &[u32]) -> FsResult<()> {
+        if self.failed {
+            return Err(Errno::EIO);
+        }
+        if updates.is_empty() && disabled == [0] {
+            return self.release_scanout(0);
+        }
+        let [u] = updates else {
+            return Err(Errno::EINVAL);
+        };
+        if !disabled.is_empty() || u.head != 0 || (u.mode.width, u.mode.height) != DESKTOP_SIZE {
+            return Err(Errno::EINVAL);
+        }
+        if self.mode.is_none() || self.link.unstable() {
+            return Err(Errno::EAGAIN);
+        }
+        if self.release {
+            self.stop(false).map_err(|e| self.fail(e))?;
+        }
+        let start = crate::time::now_ns();
+        let is_vram = u.pixels.vram().is_some();
+        let result = if let Some(vram_dyn) = u.pixels.vram() {
+            let vram = vram_dyn
+                .as_any()
+                .downcast_ref::<VramBoScanout>()
+                .ok_or(Errno::EINVAL)?;
+            self.draw_vram(vram).map_err(|e| self.fail(e))
+        } else {
+            if u.mode.stride != 5120 {
+                return Err(Errno::EINVAL);
+            }
+            self.draw_cpu(u).map_err(|e| self.fail(e))
+        };
+        if result.is_ok() && !self.first_flip_logged {
+            self.first_flip_logged = true;
+            crate::kinfo!(
+                "amdgpu: first desktop scanout active mode={} elapsed_us={}",
+                if is_vram { "vram-dmabuf" } else { "cpu-sdma" },
+                (crate::time::now_ns() - start) / 1000
+            );
+        }
+        result
+    }
+}
+
+fn create_device(
     device: &PciDevice,
     layout: inventory::Layout,
-    atom: AtomBios,
+    atom: &AtomBios,
     fw: FwVersions,
-) -> Res<()> {
+    mode: Mode,
+    desktop_hpd_index: Option<u8>,
+) -> Res<Arc<RenderDevice>> {
     let bar0_phys = inventory_profile(device)?;
-    let session = gart::prepare(device, &layout, Mode::Render)?;
+    let session = gart::prepare(device, &layout, mode)?;
     let total_vram = layout.gpu.end - layout.gpu.start;
     let driver_start = layout.driver.start;
     let vram = VramAllocator::new(total_vram, driver_start)?;
@@ -2348,7 +3022,7 @@ pub(super) fn register(
         let v = u64::from(atom.firmware_info.default_mclk_10khz) * 10;
         if v == 0 { 1_750_000 } else { v }
     };
-    let dev = Arc::new(RenderDevice {
+    Ok(Arc::new(RenderDevice {
         info: StaticInfo {
             pci_addr: device.address,
             device_id: u32::from(device.device_id),
@@ -2367,7 +3041,8 @@ pub(super) fn register(
         }),
         state: Mutex::new(RenderState {
             session,
-            active_clients: 0,
+            desktop_hpd_index,
+            quiesce: drm_abi::DesktopQuiesceState::default(),
             hw_running: false,
             quarantined: false,
             gfx: None,
@@ -2380,16 +3055,94 @@ pub(super) fn register(
             next_mmap_page: 1,
             sdma_completed_u64: 0,
             gfx_completed_u64: 0,
+            last_submit_ns: 0,
             in_flight_gfx: Vec::new(),
             in_flight_sdma: Vec::new(),
             client_faults: BTreeMap::new(),
             total_faults: 0,
         }),
-    });
+    }))
+}
+
+pub(super) fn register(
+    device: &PciDevice,
+    layout: inventory::Layout,
+    atom: AtomBios,
+    fw: FwVersions,
+) -> Res<()> {
+    let dev = create_device(device, layout, &atom, fw, Mode::Render, None)?;
     *RENDER_DEV.lock() = Some(dev);
     crate::kinfo!(
         "amdgpu: {} DRM renderD128 registered (quiescent bm=0)",
         device.address
+    );
+    Ok(())
+}
+
+pub(super) fn register_desktop(
+    device: &PciDevice,
+    layout: inventory::Layout,
+    rom: Vec<u8>,
+    atom: AtomBios,
+    fw: FwVersions,
+) -> Res<()> {
+    let route = atom.resolve_hdmi_route()?;
+    let dev = create_device(
+        device,
+        layout,
+        &atom,
+        fw,
+        Mode::Desktop,
+        Some(route.hpd_index),
+    )?;
+    let connected = {
+        let st = dev.state.lock();
+        dce::assert_all_crtcs_idle(&st.session)?;
+        ddc::hpd_init(&st.session.regs, &route)?;
+        ddc::hpd_sense(&st.session.regs, &route)?
+    };
+    let mut output = DesktopOutput {
+        dev: dev.clone(),
+        rom,
+        atom,
+        route,
+        mode: None,
+        active: None,
+        pinned_bo: None,
+        cpu_fallback_bufs: None,
+        cpu_buf_idx: 0,
+        invalid_since: None,
+        failed: false,
+        release: false,
+        first_flip_logged: false,
+        link: link::Link::new(connected),
+    };
+    output.detect();
+    let host = output.host();
+    let fb_mode = fb::Mode {
+        physical: 0,
+        mapped: 0,
+        width: 1280,
+        height: 720,
+        stride: 5120,
+        order: fb::PixelOrder::Bgrx,
+        write_combining: false,
+    };
+    if !fb::register_gpu(
+        device.address,
+        "Polaris HDMI",
+        &[(0, fb_mode, None)],
+        &[DESKTOP_SIZE],
+        Box::new(output),
+        host,
+    ) {
+        return Err("desktop display registration failed");
+    }
+    *RENDER_DEV.lock() = Some(dev);
+    crate::kinfo!(
+        "amdgpu: {} unified desktop registered (renderD128 + HDMI zero-copy, mode={:?}, bm=0)",
+        device.address,
+        host[0]
     );
     Ok(())
 }

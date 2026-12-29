@@ -105,6 +105,8 @@ enum Mode {
     Display,
     #[cfg(feature = "iommu")]
     Render,
+    #[cfg(feature = "iommu")]
+    Desktop,
 }
 
 impl Mode {
@@ -122,6 +124,7 @@ impl Mode {
             | Self::Draw(_)
             | Self::Display
             | Self::Render
+            | Self::Desktop
             | Self::Hdmi(_) => true,
             _ => false,
         }
@@ -187,6 +190,8 @@ fn active_mode() -> Option<Mode> {
         Some("display") => Some(Mode::Display),
         #[cfg(feature = "iommu")]
         Some("render") => Some(Mode::Render),
+        #[cfg(feature = "iommu")]
+        Some("desktop") => Some(Mode::Desktop),
         Some("hdmi-ddc") => Some(Mode::HdmiDdc),
         #[cfg(feature = "iommu")]
         Some("hdmi-scanout") => Some(Mode::Hdmi(hdmi::HdmiMode::Scanout)),
@@ -981,6 +986,19 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                         if mode == Mode::Render {
                             let fw = smu::run(device, &layout)?;
                             render_dev::register(device, layout, atom, fw)?;
+                            DEVICES.lock().push(Claim {
+                                _address: addr,
+                                _images: images,
+                                _window: None,
+                                _vbios: None,
+                                _atombios: None,
+                            });
+                            return Ok(());
+                        }
+                        #[cfg(feature = "iommu")]
+                        if mode == Mode::Desktop {
+                            let fw = smu::run(device, &layout)?;
+                            render_dev::register_desktop(device, layout, img.bytes, atom, fw)?;
                             DEVICES.lock().push(Claim {
                                 _address: addr,
                                 _images: images,

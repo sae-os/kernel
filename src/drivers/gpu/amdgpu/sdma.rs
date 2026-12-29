@@ -277,7 +277,7 @@ pub(super) struct PersistentSdmaRing {
 }
 
 impl PersistentSdmaRing {
-    pub fn start(s: &mut Session<'_>) -> Res<Self> {
+    pub fn start(s: &mut Session<'_>, base_seq: u64) -> Res<Self> {
         s.wb.sync_for_cpu();
         s.wb.as_mut_slice()[0..4].fill(0);
         s.wb.as_mut_slice()[32..36].fill(0);
@@ -295,8 +295,8 @@ impl PersistentSdmaRing {
             wptr: 0,
             hw_seq: 0,
             last_hw_done: 0,
-            submitted: 0,
-            completed: 0,
+            submitted: base_seq,
+            completed: base_seq,
         })
     }
 
@@ -487,6 +487,58 @@ impl PersistentSdmaRing {
             }
         }
         Ok(())
+    }
+
+    /// Copy `len` bytes (`<= 65536`) in VMID0 from `src` to `dst` using the
+    /// persistent SDMA0 ring (safe alongside concurrent user SDMA submissions).
+    pub fn copy_vmid0(&mut self, s: &Session<'_>, src: u64, dst: u64, len: usize) -> Res<()> {
+        if len == 0 || len > 65536 {
+            return Err("invalid VMID0 SDMA copy length");
+        }
+        let mut words: alloc::vec::Vec<u32> = alloc::vec::Vec::with_capacity(24);
+        words.extend_from_slice(&[
+            1, // SDMA_OP_COPY linear
+            len as u32,
+            0,
+            src as u32,
+            (src >> 32) as u32,
+            dst as u32,
+            (dst >> 32) as u32,
+        ]);
+        let (hw, want64) = self.next_seq();
+        words.extend_from_slice(&fence(hw));
+        while !words.len().is_multiple_of(8) {
+            words.push(0);
+        }
+        for attempt in 0..40000 {
+            let rptr = ((observe(&s.wb, 0) as usize) / 4) & (RING_WORDS - 1);
+            let used = (self.wptr.wrapping_sub(rptr)) & (RING_WORDS - 1);
+            if RING_WORDS - 1 - used >= words.len() {
+                break;
+            }
+            if attempt == 39999 {
+                return Err("sdma ring space timeout");
+            }
+            tsc::delay_us(5);
+        }
+        for (j, &v) in words.iter().enumerate() {
+            let slot = (self.wptr + j) % RING_WORDS;
+            // SAFETY: bounded ring slot above rptr; single lock holder.
+            unsafe {
+                s.ring.as_ptr().cast::<u32>().add(slot).write_volatile(v);
+            }
+        }
+        self.wptr = (self.wptr + words.len()) % RING_WORDS;
+        s.ring.sync_for_device();
+        let target = (self.wptr * 4) as u32;
+        s.write(0x3484, target)?;
+        for _ in 0..40000 {
+            if self.poll_completed(s) >= want64 {
+                return Ok(());
+            }
+            tsc::delay_us(5);
+        }
+        Err("SDMA VMID0 copy timeout")
     }
 
     pub fn halt(s: &Session<'_>) -> Res<()> {

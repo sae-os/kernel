@@ -254,7 +254,7 @@ pub(super) fn prepare(
     let capture = gfx8::Capture::prepare(mode, layout.gpu.start + TABLE)?;
     let (reg, size) = pci::aperture(device, |off| cfg.read32(addr, off))?;
     let bar = inventory_profile(device)?;
-    let (data_start, data_len, data_off) = if mode == Mode::Render {
+    let (data_start, data_len, data_off) = if matches!(mode, Mode::Render | Mode::Desktop) {
         (PT_POOL_START, PT_POOL_SIZE + (2 << 20), PT_POOL_SIZE)
     } else {
         (TABLE, 2 << 20, 0)
@@ -276,13 +276,19 @@ pub(super) fn prepare(
         capture,
         gfx_active: matches!(
             mode,
-            Mode::Draw(_) | Mode::GfxRing | Mode::GfxIrq | Mode::Compute | Mode::Render
+            Mode::Draw(_)
+                | Mode::GfxRing
+                | Mode::GfxIrq
+                | Mode::Compute
+                | Mode::Render
+                | Mode::Desktop
         ),
         ih: if matches!(
             mode,
             Mode::Draw(pm4::draw::Pass::Irq)
                 | Mode::Display
                 | Mode::Render
+                | Mode::Desktop
                 | Mode::Irq
                 | Mode::GfxIrq
                 | Mode::Compute

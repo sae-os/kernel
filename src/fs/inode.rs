@@ -319,10 +319,16 @@ pub trait Inode: Send + Sync + Any {
     fn as_any(&self) -> &dyn Any;
 }
 
-/// Checked userspace memory copy interface passed into [`Inode::ioctl_user`].
+/// Checked userspace memory copy and descriptor interface passed into [`Inode::ioctl_user`].
 pub trait UserIo {
     fn read_user(&self, addr: u64, buf: &mut [u8]) -> FsResult<()>;
     fn write_user(&self, addr: u64, buf: &[u8]) -> FsResult<()>;
+    fn insert_fd(&self, _inode: Arc<dyn Inode>, _cloexec: bool, _rw: bool) -> FsResult<u32> {
+        Err(Errno::EOPNOTSUPP)
+    }
+    fn get_fd_inode(&self, _fd: u32) -> FsResult<Arc<dyn Inode>> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
 /// Filesystem-wide capacity and inode statistics (for `statfs` / `statvfs`).

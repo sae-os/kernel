@@ -1401,17 +1401,49 @@ fn ioctl<M: UserMemory>(
         file.inode.ioctl_in(request, &bytes)?;
         return Ok(0);
     }
-    if ((request >> 8) & 0xff) == u64::from(b'd') {
-        struct Adapter<'a, M: UserMemory>(&'a M);
+    if ((request >> 8) & 0xff) == u64::from(b'd')
+        || ((request >> 8) & 0xff) == u64::from(b'b')
+        || request == abi::display::GPU_IMPORT_DMABUF
+    {
+        struct Adapter<'a, M: UserMemory> {
+            memory: &'a M,
+            files: &'a crate::fs::file::FileTable,
+        }
         impl<M: UserMemory> crate::fs::inode::UserIo for Adapter<'_, M> {
             fn read_user(&self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
-                self.0.read(addr, buf)
+                self.memory.read(addr, buf)
             }
             fn write_user(&self, addr: u64, buf: &[u8]) -> Result<(), Errno> {
-                self.0.write(addr, buf)
+                self.memory.write(addr, buf)
+            }
+            fn insert_fd(
+                &self,
+                inode: alloc::sync::Arc<dyn crate::fs::Inode>,
+                cloexec: bool,
+                rw: bool,
+            ) -> Result<u32, Errno> {
+                let mut flags = if rw {
+                    crate::fs::OpenFlags::READ_WRITE
+                } else {
+                    crate::fs::OpenFlags::READ
+                };
+                if cloexec {
+                    flags = flags | crate::fs::OpenFlags::CLOEXEC;
+                }
+                self.files
+                    .insert(crate::fs::file::OpenFile::new(inode, flags))
+            }
+            fn get_fd_inode(
+                &self,
+                fd: u32,
+            ) -> Result<alloc::sync::Arc<dyn crate::fs::Inode>, Errno> {
+                Ok(self.files.get_any(fd)?.inode.clone())
             }
         }
-        let adapter = Adapter(context.memory);
+        let adapter = Adapter {
+            memory: context.memory,
+            files: context.files,
+        };
         if let Some(result) = file.inode.ioctl_user(request, argument, &adapter)? {
             return Ok(result);
         }

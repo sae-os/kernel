@@ -810,6 +810,80 @@ impl ActivePipe {
         s.read(CRTC_STATUS_FRAME_COUNT)
     }
 
+    /// Bring up CRTC0 directly on an arbitrary 256-byte-aligned linear VRAM surface
+    /// (used for zero-copy RadeonSI/GBM DMA-BUF scanout in `saeos.amdgpu=desktop`).
+    pub fn enable_at_surface(
+        s: &Session<'_>,
+        rom: &[u8],
+        atom: &AtomBios,
+        route: HdmiRoute,
+        mode: DisplayMode,
+        surface: scanout::SurfaceAddress,
+        pitch_pixels: u32,
+    ) -> Res<Self> {
+        let surf_bytes = u64::from(pitch_pixels * 4) * u64::from(mode.height);
+        let layout = scanout::ScanoutLayout {
+            width: mode.width,
+            height: mode.height,
+            pitch_pixels,
+            pitch_bytes: pitch_pixels * 4,
+            raw_bytes: surf_bytes,
+            surface_bytes: surf_bytes,
+            guard0_gpu: 0,
+            front: surface,
+            guard1_gpu: 0,
+            back: surface,
+            guard2_gpu: 0,
+            total_start_off: 0,
+            total_end_off: 0,
+        };
+        Self::enable(s, rom, atom, route, mode, layout)
+    }
+
+    /// Program a VBlank-locked surface flip onto CRTC0 and return the current
+    /// hardware frame count. Caller polls completion via `poll_flip_surface`.
+    pub fn arm_flip_surface(
+        &self,
+        s: &Session<'_>,
+        target: scanout::SurfaceAddress,
+        pitch_pixels: u32,
+    ) -> Res<u32> {
+        let frame_before = s.read(CRTC_STATUS_FRAME_COUNT)?;
+        s.change(GRPH_FLIP_CONTROL, 0x11, 0x20)?;
+        s.write(GRPH_PITCH, pitch_pixels)?;
+        s.write(GRPH_PRIMARY_SURFACE_ADDRESS_HIGH, target.high32)?;
+        s.write(GRPH_PRIMARY_SURFACE_ADDRESS, target.low32)?;
+        let _ = s.read(GRPH_PRIMARY_SURFACE_ADDRESS)?;
+        Ok(frame_before)
+    }
+
+    /// Check whether an armed zero-copy surface flip has latched on VBlank.
+    pub fn poll_flip_surface(
+        &mut self,
+        s: &Session<'_>,
+        target: scanout::SurfaceAddress,
+        pitch_pixels: u32,
+        pflip_before: u64,
+        pflip_now: u64,
+        frame_before: u32,
+    ) -> Res<bool> {
+        let pending = s.read(GRPH_UPDATE)? & 0x4;
+        let pri_lo = s.read(GRPH_PRIMARY_SURFACE_ADDRESS)?;
+        let pri_hi = s.read(GRPH_PRIMARY_SURFACE_ADDRESS_HIGH)? & 0xff;
+        let frame_now = s.read(CRTC_STATUS_FRAME_COUNT)?;
+        if pending == 0
+            && pri_lo == target.low32
+            && pri_hi == target.high32
+            && pflip_now > pflip_before
+            && frame_now != frame_before
+        {
+            self.layout.front = target;
+            self.layout.pitch_pixels = pitch_pixels;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Program a synchronous VBlank-locked flip to `next_buf` (0 or 1), then wait
     /// for PageFlip completion IV + VBlank frame advance + pending clear while
     /// watching for HPD unplug events!

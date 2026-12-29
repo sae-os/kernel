@@ -10,11 +10,26 @@
 pub const DRM_IOCTL_VERSION: u64 = 0xc040_6400;
 pub const DRM_IOCTL_GEM_CLOSE: u64 = 0x4008_6409;
 pub const DRM_IOCTL_GET_CAP: u64 = 0xc010_640c;
+pub const DRM_IOCTL_AUTH_MAGIC: u64 = 0x4004_6411;
+pub const DRM_IOCTL_PRIME_HANDLE_TO_FD: u64 = 0xc00c_642d;
+pub const DRM_IOCTL_PRIME_FD_TO_HANDLE: u64 = 0xc00c_642e;
 pub const DRM_IOCTL_SYNCOBJ_CREATE: u64 = 0xc008_64bf;
 pub const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = 0xc008_64c0;
 pub const DRM_IOCTL_SYNCOBJ_WAIT: u64 = 0xc028_64c3;
 pub const DRM_IOCTL_SYNCOBJ_RESET: u64 = 0xc010_64c4;
 pub const DRM_IOCTL_SYNCOBJ_SIGNAL: u64 = 0xc010_64c5;
+
+// Linux DMA-BUF ioctl numbers (type 'b' = 0x62).
+pub const DMA_BUF_IOCTL_SYNC: u64 = 0x4008_6200;
+pub const DMA_BUF_SET_NAME_A: u64 = 0x4004_6201;
+pub const DMA_BUF_SET_NAME_B: u64 = 0x4008_6201;
+
+// DRM PRIME capabilities & fourcc/modifier constants for linear scanout import.
+pub const DRM_PRIME_CAP_IMPORT: u64 = 1;
+pub const DRM_PRIME_CAP_EXPORT: u64 = 2;
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 // AMDGPU driver ioctl numbers (DRM_COMMAND_BASE = 0x40).
 pub const DRM_IOCTL_AMDGPU_GEM_CREATE: u64 = 0xc020_6440;
@@ -450,6 +465,105 @@ impl IbChunk {
     }
 }
 
+/// Validate a zero-copy linear VRAM DMA-BUF scanout import request against
+/// Polaris10 DCE 11.2 hardware alignment and 40-bit address limits.
+pub fn validate_vram_scanout_import(
+    vram_mc_base: u64,
+    vram_offset: u64,
+    bo_size: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    format: u32,
+    modifier: u64,
+) -> Result<(u64, u32), &'static str> {
+    if modifier != DRM_FORMAT_MOD_LINEAR {
+        return Err("non-linear scanout modifier unsupported");
+    }
+    if format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888 {
+        return Err("unsupported scanout pixel format");
+    }
+    if width == 0 || height == 0 || !stride.is_multiple_of(256) || !offset.is_multiple_of(256) {
+        return Err("invalid scanout geometry or alignment");
+    }
+    let min_stride = width.checked_mul(4).ok_or("scanout width overflow")?;
+    if stride < min_stride {
+        return Err("scanout stride smaller than width");
+    }
+    let pitch_pixels = stride / 4;
+    if !pitch_pixels.is_multiple_of(64) {
+        return Err("scanout pitch not 64-pixel aligned");
+    }
+    let surf_bytes = u64::from(stride)
+        .checked_mul(u64::from(height))
+        .ok_or("scanout size overflow")?;
+    let end_in_bo = u64::from(offset)
+        .checked_add(surf_bytes)
+        .ok_or("scanout offset overflow")?;
+    if end_in_bo > bo_size {
+        return Err("scanout exceeds BO size");
+    }
+    let surf_vram_off = vram_offset
+        .checked_add(u64::from(offset))
+        .ok_or("VRAM offset overflow")?;
+    let gpu_mc_addr = vram_mc_base
+        .checked_add(surf_vram_off)
+        .ok_or("GPU MC address overflow")?;
+    let gpu_mc_end = gpu_mc_addr
+        .checked_add(surf_bytes)
+        .ok_or("GPU MC end overflow")?;
+    if !gpu_mc_addr.is_multiple_of(256) || gpu_mc_end > (1u64 << 40) {
+        return Err("scanout surface violates 256B alignment or 40-bit DCE limit");
+    }
+    Ok((gpu_mc_addr, pitch_pixels))
+}
+
+/// Pure refcounted quiesce state machine for unified `saeos.amdgpu=desktop`.
+/// Hardware activates on first render open or display enable, and quiesces
+/// only when both `render_clients == 0` and `!display_active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DesktopQuiesceState {
+    pub render_clients: usize,
+    pub display_active: bool,
+    pub hw_running: bool,
+}
+
+impl DesktopQuiesceState {
+    pub fn open_render(&mut self) -> bool {
+        self.render_clients += 1;
+        let started = !self.hw_running;
+        self.hw_running = true;
+        started
+    }
+
+    pub fn close_render(&mut self) -> bool {
+        self.render_clients = self.render_clients.saturating_sub(1);
+        self.maybe_quiesce()
+    }
+
+    pub fn activate_display(&mut self) -> bool {
+        self.display_active = true;
+        let started = !self.hw_running;
+        self.hw_running = true;
+        started
+    }
+
+    pub fn blank_display(&mut self) -> bool {
+        self.display_active = false;
+        self.maybe_quiesce()
+    }
+
+    fn maybe_quiesce(&mut self) -> bool {
+        if self.hw_running && self.render_clients == 0 && !self.display_active {
+            self.hw_running = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -523,5 +637,134 @@ mod tests {
     fn tile_mode_linear_slot8_matches_stage6() {
         // Slot 8 is linear general: ARRAY_MODE=LINEAR_GENERAL(1)<<2 | PIPE_CONFIG=P8_32x32_16x16(12)<<6
         assert_eq!(POLARIS10_GB_TILE_MODE[8], (1 << 2) | (12 << 6));
+    }
+
+    #[test]
+    fn vram_scanout_import_validation() {
+        let base = 0xf4_0000_0000u64;
+        let bo_off = 0x1000_0000u64;
+        let bo_size = 4 << 20; // 4 MiB >= 1280*720*4 (3.686 MiB)
+        // Valid XRGB8888 and ARGB8888 linear scanouts.
+        assert_eq!(
+            validate_vram_scanout_import(
+                base,
+                bo_off,
+                bo_size,
+                1280,
+                720,
+                5120,
+                0,
+                DRM_FORMAT_XRGB8888,
+                DRM_FORMAT_MOD_LINEAR
+            ),
+            Ok((base + bo_off, 1280))
+        );
+        assert_eq!(
+            validate_vram_scanout_import(
+                base,
+                bo_off,
+                bo_size,
+                1280,
+                720,
+                5120,
+                256,
+                DRM_FORMAT_ARGB8888,
+                DRM_FORMAT_MOD_LINEAR
+            ),
+            Ok((base + bo_off + 256, 1280))
+        );
+        // Reject non-linear modifier, wrong format, unaligned stride/offset, truncated BO.
+        assert!(
+            validate_vram_scanout_import(
+                base,
+                bo_off,
+                bo_size,
+                1280,
+                720,
+                5120,
+                0,
+                DRM_FORMAT_XRGB8888,
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vram_scanout_import(
+                base,
+                bo_off,
+                bo_size,
+                1280,
+                720,
+                5120,
+                0,
+                0x3432_4742, // BGRX8888
+                DRM_FORMAT_MOD_LINEAR
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vram_scanout_import(
+                base,
+                bo_off,
+                bo_size,
+                1280,
+                720,
+                5124, // not 256-byte aligned
+                0,
+                DRM_FORMAT_XRGB8888,
+                DRM_FORMAT_MOD_LINEAR
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vram_scanout_import(
+                base,
+                bo_off,
+                1280 * 720 * 4 - 4096, // truncated BO
+                1280,
+                720,
+                5120,
+                0,
+                DRM_FORMAT_XRGB8888,
+                DRM_FORMAT_MOD_LINEAR
+            )
+            .is_err()
+        );
+        assert!(
+            validate_vram_scanout_import(
+                base,
+                bo_off,
+                bo_size,
+                1280,
+                720,
+                5120,
+                128, // offset not 256-byte aligned
+                DRM_FORMAT_XRGB8888,
+                DRM_FORMAT_MOD_LINEAR
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn desktop_quiesce_refcount_state_machine() {
+        let mut q = DesktopQuiesceState::default();
+        assert!(q.open_render());
+        assert!(q.hw_running);
+        assert!(!q.activate_display());
+        // Closing render client while display is active must NOT quiesce hardware.
+        assert!(!q.close_render());
+        assert!(q.hw_running);
+        // Blanking display with 0 render clients must quiesce hardware.
+        assert!(q.blank_display());
+        assert!(!q.hw_running);
+
+        // Reverse order: display first, render client second.
+        assert!(q.activate_display());
+        assert!(!q.open_render());
+        assert!(!q.blank_display());
+        assert!(q.hw_running);
+        assert!(q.close_render());
+        assert!(!q.hw_running);
     }
 }

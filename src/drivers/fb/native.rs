@@ -1,7 +1,8 @@
 //! Native modesetting sessions and userspace scanout buffers.
 
 use super::{
-    Backend, ControllerState, DisplayState, Mode, PixelOrder, Registered, ScanoutUpdate, registered,
+    Backend, ControllerState, DisplayState, Mode, PixelOrder, Registered, ScanoutUpdate,
+    VramScanout, registered,
 };
 use crate::fs::inode::DeviceMapping;
 use crate::fs::readiness::{POLLERR, POLLHUP, POLLIN};
@@ -85,11 +86,19 @@ impl Output {
     }
 }
 
-/// CPU-only pixels. The per-output charge lives as long as the last mapping.
+enum PixelBacking {
+    Cpu {
+        memory: DmaBuffer,
+        // Field order returns the charge after freeing the memory.
+        _charge: PixelCharge,
+    },
+    #[cfg_attr(not(all(feature = "amdgpu", feature = "iommu")), allow(dead_code))]
+    Vram(Arc<dyn VramScanout>),
+}
+
+/// Scanout pixel backing: either CPU DMA RAM or an imported zero-copy GPU VRAM BO.
 pub(crate) struct ScanoutPixels {
-    memory: DmaBuffer,
-    // Field order returns the charge after freeing the memory.
-    _charge: PixelCharge,
+    backing: PixelBacking,
 }
 
 struct PixelCharge {
@@ -104,16 +113,32 @@ impl Drop for PixelCharge {
 }
 
 impl ScanoutPixels {
+    pub(super) fn is_vram(&self) -> bool {
+        matches!(self.backing, PixelBacking::Vram(_))
+    }
+    #[cfg(all(feature = "amdgpu", feature = "iommu"))]
+    pub(crate) fn vram(&self) -> Option<&Arc<dyn VramScanout>> {
+        match &self.backing {
+            PixelBacking::Vram(v) => Some(v),
+            PixelBacking::Cpu { .. } => None,
+        }
+    }
     #[cfg(all(feature = "amdgpu", feature = "iommu"))]
     pub(crate) fn stage(&self, offset: usize, dst: &mut [u8]) {
-        assert!(offset <= self.memory.len() && dst.len() <= self.memory.len() - offset);
+        let PixelBacking::Cpu { memory, .. } = &self.backing else {
+            panic!("cannot CPU-stage VRAM scanout buffer");
+        };
+        assert!(offset <= memory.len() && dst.len() <= memory.len() - offset);
         // SAFETY: the submission pins the source. The staging buffer is private.
         unsafe {
-            core::ptr::copy_nonoverlapping(self.source().add(offset), dst.as_mut_ptr(), dst.len())
+            core::ptr::copy_nonoverlapping(memory.as_ptr().add(offset), dst.as_mut_ptr(), dst.len())
         };
     }
     pub(super) fn source(&self) -> *const u8 {
-        self.memory.as_ptr()
+        match &self.backing {
+            PixelBacking::Cpu { memory, .. } => memory.as_ptr(),
+            PixelBacking::Vram(_) => core::ptr::null(),
+        }
     }
     fn new(size: usize, pinned_bytes: &Arc<AtomicUsize>) -> FsResult<Arc<Self>> {
         let charge = size
@@ -132,19 +157,30 @@ impl ScanoutPixels {
         let memory = DmaBuffer::new_scatter(size, DmaConstraints::below(1 << 47))
             .map_err(|_| Errno::ENOMEM)?;
         Ok(Arc::new(Self {
-            memory,
-            _charge: charge,
+            backing: PixelBacking::Cpu {
+                memory,
+                _charge: charge,
+            },
         }))
+    }
+
+    pub(super) fn from_vram(vram: Arc<dyn VramScanout>) -> Arc<Self> {
+        Arc::new(Self {
+            backing: PixelBacking::Vram(vram),
+        })
     }
 
     #[cfg(feature = "virtio-gpu")]
     pub(crate) fn copy_rect(&self, target: &mut DmaBuffer, stride: usize, rect: super::Rect) {
-        assert_eq!(self.memory.len(), target.len());
+        let PixelBacking::Cpu { memory, .. } = &self.backing else {
+            return;
+        };
+        assert_eq!(memory.len(), target.len());
         if rect.x == 0 && rect.width * 4 == stride {
             let offset = rect.y * stride;
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    self.memory.as_ptr().add(offset),
+                    memory.as_ptr().add(offset),
                     target.as_ptr().add(offset),
                     stride * rect.height,
                 );
@@ -156,7 +192,7 @@ impl ScanoutPixels {
             let offset = y * stride + rect.x * 4;
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    self.memory.as_ptr().add(offset),
+                    memory.as_ptr().add(offset),
                     target.as_ptr().add(offset),
                     rect.width * 4,
                 );
@@ -191,18 +227,19 @@ impl Buffer {
     }
 
     pub(super) fn mapping(&self, length: u64) -> FsResult<DeviceMapping> {
-        let mapped = (self.pixels.memory.len() as u64).next_multiple_of(PAGE_SIZE);
+        let PixelBacking::Cpu { memory, .. } = &self.pixels.backing else {
+            return Err(Errno::ENODEV);
+        };
+        let mapped = (memory.len() as u64).next_multiple_of(PAGE_SIZE);
         if length == 0 || length > mapped {
             return Err(Errno::EINVAL);
         }
         let page_count = usize::try_from(length.div_ceil(PAGE_SIZE)).map_err(|_| Errno::EINVAL)?;
-        let frames = self
-            .pixels
-            .memory
+        let frames = memory
             .scattered_frames()
             .map(|frames| frames.iter().take(page_count).map(|f| f.0).collect());
         Ok(DeviceMapping {
-            physical: self.pixels.memory.physical_address().0,
+            physical: memory.physical_address().0,
             frames,
             write_combining: false,
             uncacheable: false,
@@ -377,6 +414,29 @@ impl Session {
             pixels,
         });
         Ok(u64::from(handle))
+    }
+
+    pub(super) fn register_vram(
+        &self,
+        owner: &mut Owner,
+        mode_id: u32,
+        mode: ScanoutMode,
+        vram: Arc<dyn VramScanout>,
+    ) -> FsResult<u32> {
+        if owner.buffers.len() >= MAX_BUFFERS {
+            return Err(Errno::ENOSPC);
+        }
+        owner.buffers.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        let handle =
+            u32::try_from(self.next_buffer.load(Ordering::Relaxed)).map_err(|_| Errno::ENOSPC)?;
+        self.next_buffer.fetch_add(1, Ordering::Relaxed);
+        owner.buffers.push(Buffer {
+            handle,
+            mode: mode_id,
+            geometry: mode,
+            pixels: ScanoutPixels::from_vram(vram),
+        });
+        Ok(handle)
     }
 
     pub(super) fn finish_release(&self) {
@@ -568,6 +628,9 @@ impl DisplayFile {
                 let flags = abi::word(record, 2);
                 let id = abi::word(record, 0);
                 let (mode, pixels) = owner.prepare(id, native.mode(id)?, handle)?;
+                if pixels.is_vram() {
+                    return Err(Errno::EOPNOTSUPP);
+                }
                 let pinned = pixels.clone();
                 let update = ScanoutUpdate {
                     head: self.output.head,

@@ -117,9 +117,29 @@ pub(crate) struct ScanoutUpdate<'a> {
     pub damage: Option<Rect>,
 }
 
+/// Imported linear GPU VRAM buffer scanned out directly without a CPU copy.
+pub(crate) trait VramScanout: Send + Sync + Any {
+    #[cfg_attr(not(all(feature = "amdgpu", feature = "iommu")), allow(dead_code))]
+    fn as_any(&self) -> &dyn Any;
+}
+
 pub(crate) trait GpuDriver: Send {
     fn render_driver(&self) -> Option<&'static str> {
         None
+    }
+    fn supports_dmabuf(&self) -> bool {
+        false
+    }
+    fn import_dmabuf(
+        &mut self,
+        _inode: &Arc<dyn Inode>,
+        _mode: ScanoutMode,
+        _stride: u32,
+        _offset: u32,
+        _format: u32,
+        _modifier: u64,
+    ) -> FsResult<Arc<dyn VramScanout>> {
+        Err(Errno::EOPNOTSUPP)
     }
     fn failed(&self) -> bool;
     fn enabled_heads(&self) -> u32;
@@ -142,6 +162,7 @@ enum Backend {
     Busy {
         render: Option<&'static str>,
         enabled: u32,
+        dmabuf: bool,
     },
 }
 
@@ -171,6 +192,14 @@ impl Backend {
             Self::Gpu(driver) => driver.render_driver(),
             Self::Fixed(_) => None,
             Self::Busy { render, .. } => *render,
+        }
+    }
+
+    fn supports_dmabuf(&self) -> bool {
+        match self {
+            Self::Gpu(driver) => driver.supports_dmabuf(),
+            Self::Fixed(_) => false,
+            Self::Busy { dmabuf, .. } => *dmabuf,
         }
     }
 }
@@ -235,6 +264,7 @@ impl Controller {
         let snapshot = Backend::Busy {
             render: state.backend.render_driver(),
             enabled: state.backend.enabled_heads(),
+            dmabuf: state.backend.supports_dmabuf(),
         };
         let mut backend = core::mem::replace(&mut state.backend, snapshot);
         state.sync_commit = true;

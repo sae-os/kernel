@@ -8,6 +8,14 @@ mod vram;
 #[path = "../../src/drivers/gpu/amdgpu/vm.rs"]
 mod vm;
 
+#[path = "../../src/drivers/gpu/amdgpu/drm_abi.rs"]
+mod drm_abi;
+
+use drm_abi::{
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888, DesktopQuiesceState,
+    validate_vram_scanout_import,
+};
+
 use vm::{
     MAX_GPU_MC_ADDR, MAX_IOMMU_IOVA, MAX_VRAM_OFFSET, PAGE_SIZE as VM_PAGE_SIZE, PTE_EXECUTABLE,
     PTE_READABLE, PTE_SNOOPED, PTE_SYSTEM, PTE_VALID, PTE_WRITEABLE, VA_MAX, VA_MIN, VmTable,
@@ -204,4 +212,71 @@ fn va_range_validation_and_vmid_isolation() {
     let b1_bumped = alloc.acquire(c1, 0xf4_0e40_0000, 2);
     assert_eq!(b1_bumped.vmid, b1.vmid);
     assert!(b1_bumped.needs_flush);
+}
+
+#[kani::proof]
+fn vram_scanout_import_enforces_alignment_bounds_and_format() {
+    let vram_mc_base: u64 = 0xf4_0000_0000;
+    let vram_offset: u64 = kani::any();
+    let bo_size: u64 = kani::any();
+    let width: u32 = kani::any();
+    let height: u32 = kani::any();
+    let stride: u32 = kani::any();
+    let offset: u32 = kani::any();
+    let format: u32 = kani::any();
+    let modifier: u64 = kani::any();
+
+    if let Ok((gpu_mc_addr, pitch_pixels)) = validate_vram_scanout_import(
+        vram_mc_base,
+        vram_offset,
+        bo_size,
+        width,
+        height,
+        stride,
+        offset,
+        format,
+        modifier,
+    ) {
+        assert_eq!(modifier, DRM_FORMAT_MOD_LINEAR);
+        assert!(format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888);
+        assert!(width > 0 && height > 0);
+        assert_eq!(stride % 256, 0);
+        assert_eq!(pitch_pixels, stride / 4);
+        assert!(u64::from(stride) >= u64::from(width) * 4);
+        assert_eq!(offset % 256, 0);
+        let surf_bytes = u64::from(stride) * u64::from(height);
+        assert!(u64::from(offset) + surf_bytes <= bo_size);
+        assert_eq!(gpu_mc_addr % 256, 0);
+        assert!(gpu_mc_addr + surf_bytes <= (1u64 << 40));
+    }
+}
+
+#[kani::proof]
+fn desktop_quiesce_state_invariants() {
+    let mut q = DesktopQuiesceState::default();
+    let op1: u8 = kani::any();
+    let op2: u8 = kani::any();
+    let op3: u8 = kani::any();
+    let op4: u8 = kani::any();
+    for op in [op1, op2, op3, op4] {
+        match op % 4 {
+            0 => {
+                let _ = q.open_render();
+            }
+            1 => {
+                let _ = q.close_render();
+            }
+            2 => {
+                let _ = q.activate_display();
+            }
+            _ => {
+                let _ = q.blank_display();
+            }
+        }
+        if q.render_clients > 0 || q.display_active {
+            assert!(q.hw_running);
+        } else {
+            assert!(!q.hw_running);
+        }
+    }
 }
