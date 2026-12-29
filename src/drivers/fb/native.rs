@@ -104,6 +104,14 @@ impl Drop for PixelCharge {
 }
 
 impl ScanoutPixels {
+    #[cfg(all(feature = "amdgpu", feature = "iommu"))]
+    pub(crate) fn stage(&self, offset: usize, dst: &mut [u8]) {
+        assert!(offset <= self.memory.len() && dst.len() <= self.memory.len() - offset);
+        // SAFETY: the submission pins the source. The staging buffer is private.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.source().add(offset), dst.as_mut_ptr(), dst.len())
+        };
+    }
     pub(super) fn source(&self) -> *const u8 {
         self.memory.as_ptr()
     }
@@ -510,10 +518,11 @@ impl DisplayFile {
 
     fn execute(
         &self,
-        state: &mut ControllerState,
+        mut guard: crate::sync::IrqMutexGuard<'_, ControllerState>,
         request: u64,
         record: &mut [u8],
     ) -> FsResult<u64> {
+        let state = &mut *guard;
         let native = &self.output.native;
         match request {
             abi::GET_OUTPUT => {
@@ -559,11 +568,12 @@ impl DisplayFile {
                 let flags = abi::word(record, 2);
                 let id = abi::word(record, 0);
                 let (mode, pixels) = owner.prepare(id, native.mode(id)?, handle)?;
+                let pinned = pixels.clone();
                 let update = ScanoutUpdate {
                     head: self.output.head,
                     handle,
                     mode,
-                    pixels,
+                    pixels: &pinned,
                     damage: None,
                 };
                 if abi::word(record, 3) != 0 || flags & !abi::COMMIT_TEST_ONLY != 0 {
@@ -575,7 +585,10 @@ impl DisplayFile {
                 if owner.event.is_some() {
                     return Err(Errno::EAGAIN);
                 }
-                state.backend.gpu()?.commit(&[update])?;
+                let mut state = self.output.controller.commit(guard, &[update])?;
+                let owner = self
+                    .session
+                    .owner_mut(&mut state.outputs[self.output.slot])?;
                 let retired = owner.activate(handle);
                 let mut event = [0; abi::EVENT_SIZE];
                 abi::set_wide(&mut event, 0, abi::wide(record, 16));
@@ -608,13 +621,11 @@ impl Inode for DisplayFile {
         }
         let result =
             if request == abi::DESTROY || (request == abi::COMMIT && abi::word(record, 2) == 0) {
-                self.execute(&mut self.output.controller.idle(), request, record)
+                self.execute(self.output.controller.idle(), request, record)
             } else {
-                self.execute(&mut self.output.controller.state.lock(), request, record)
+                self.execute(self.output.controller.state.lock(), request, record)
             };
-        if result == Err(Errno::EIO)
-            || (request == abi::COMMIT && result.is_ok() && abi::word(record, 2) == 0)
-        {
+        if result == Err(Errno::EIO) || (request == abi::COMMIT && abi::word(record, 2) == 0) {
             crate::scheduler::wake_io();
         }
         result

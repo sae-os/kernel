@@ -186,6 +186,7 @@ struct DisplayState {
 }
 
 struct ControllerState {
+    sync_commit: bool,
     backend: Backend,
     outputs: Vec<DisplayState>,
     pending: alloc::collections::VecDeque<gpu::Submission>,
@@ -206,7 +207,7 @@ struct Controller {
 }
 
 impl Controller {
-    fn idle(&self) -> impl core::ops::DerefMut<Target = ControllerState> + '_ {
+    fn idle(&self) -> crate::sync::IrqMutexGuard<'_, ControllerState> {
         loop {
             let state = self.state.lock();
             if state.idle() {
@@ -223,9 +224,32 @@ impl Controller {
         }
     }
 
+    // Keep seat release and destruction serialized through Busy, but allow
+    // interrupts and scheduling while the device waits for a physical latch.
+    fn commit<'a>(
+        &'a self,
+        mut state: crate::sync::IrqMutexGuard<'a, ControllerState>,
+        updates: &[ScanoutUpdate<'_>],
+    ) -> FsResult<crate::sync::IrqMutexGuard<'a, ControllerState>> {
+        debug_assert!(state.idle());
+        let snapshot = Backend::Busy {
+            render: state.backend.render_driver(),
+            enabled: state.backend.enabled_heads(),
+        };
+        let mut backend = core::mem::replace(&mut state.backend, snapshot);
+        state.sync_commit = true;
+        drop(state);
+        let result = backend.gpu().and_then(|driver| driver.commit(updates));
+        let mut state = self.state.lock();
+        state.backend = backend;
+        state.sync_commit = false;
+        result.map(|()| state)
+    }
+
     fn new(backend: Backend, outputs: usize) -> Arc<Self> {
         Arc::new(Self {
             state: IrqSpinMutex::new(ControllerState {
+                sync_commit: false,
                 backend,
                 pending: alloc::collections::VecDeque::new(),
                 host: Default::default(),
@@ -277,7 +301,9 @@ pub(crate) fn console_outside(start: u64, end: u64) -> bool {
         return false;
     };
     let m = console.mode;
-    m.stride.checked_mul(m.height).and_then(|bytes| m.physical.checked_add(bytes as u64))
+    m.stride
+        .checked_mul(m.height)
+        .and_then(|bytes| m.physical.checked_add(bytes as u64))
         .is_some_and(|limit| limit > m.physical && (limit <= start || m.physical >= end))
 }
 
@@ -317,10 +343,10 @@ pub(crate) fn register(address: Option<Address>, display: Box<dyn Display>) -> b
     true
 }
 
-#[cfg(feature = "virtio-gpu")]
+#[cfg(any(feature = "virtio-gpu", all(feature = "amdgpu", feature = "iommu")))]
 pub(crate) type GpuScanoutMode = (u32, Mode, Option<Arc<[u64]>>);
 
-#[cfg(feature = "virtio-gpu")]
+#[cfg(any(feature = "virtio-gpu", all(feature = "amdgpu", feature = "iommu")))]
 pub(crate) fn register_gpu(
     address: Address,
     name: &'static str,
@@ -654,6 +680,10 @@ pub(crate) fn screen_info(index: usize) -> FsResult<ScreenInfo> {
 pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
     let registered = registered(index)?;
     let mode = registered.mode;
+    // Native-only outputs have no legacy linear framebuffer.
+    if mode.mapped == 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
     {
         let mut controller = registered.controller.state.lock();
         let ControllerState {

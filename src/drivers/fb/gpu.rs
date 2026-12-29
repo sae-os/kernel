@@ -175,7 +175,12 @@ impl GpuFile {
         result
     }
 
-    fn commit(&self, state: &mut ControllerState, record: &[u8]) -> FsResult<()> {
+    fn commit(
+        &self,
+        guard: crate::sync::IrqMutexGuard<'_, ControllerState>,
+        record: &[u8],
+    ) -> FsResult<()> {
+        let state = &*guard;
         let flags = abi::word(record, 0);
         let count = abi::word(record, 1) as usize;
         if flags & !abi::COMMIT_TEST_ONLY != 0 || !(1..=abi::GPU_MAX_OUTPUTS).contains(&count) {
@@ -183,11 +188,9 @@ impl GpuFile {
         }
         let entries = &record[16..].as_chunks::<{ abi::GPU_ENTRY_SIZE }>().0[..count];
         let mut seen = 0;
-        let mut updates = Vec::new();
+        let mut pinned = Vec::new();
         let mut slots = [0; abi::GPU_MAX_OUTPUTS];
-        updates
-            .try_reserve_exact(count)
-            .map_err(|_| Errno::ENOMEM)?;
+        pinned.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
         for (entry, slot) in entries.iter().zip(&mut slots) {
             let output = self.output(abi::word(entry, 0))?;
             let bit = 1 << output.head;
@@ -200,23 +203,28 @@ impl GpuFile {
             let handle = abi::word(entry, 2);
             let id = abi::word(entry, 1);
             let (mode, pixels) = owner.prepare(id, Self::mode(state, output, id)?, handle)?;
-            updates.push(ScanoutUpdate {
-                head: output.head,
-                handle,
-                mode,
-                pixels,
-                damage: None,
-            });
+            pinned.push((output.head, handle, mode, pixels.clone()));
         }
         if flags == abi::COMMIT_TEST_ONLY {
             return Ok(());
         }
-        let mut event = self.event.lock();
-        if event.is_some() || self.asynchronous.lock().outstanding != 0 {
+        if self.event.lock().is_some() || self.asynchronous.lock().outstanding != 0 {
             return Err(Errno::EAGAIN);
         }
-        state.backend.gpu()?.commit(&updates)?;
-        drop(updates);
+        let mut updates = Vec::new();
+        updates
+            .try_reserve_exact(count)
+            .map_err(|_| Errno::ENOMEM)?;
+        for (head, handle, mode, pixels) in &pinned {
+            updates.push(ScanoutUpdate {
+                head: *head,
+                handle: *handle,
+                mode: *mode,
+                pixels,
+                damage: None,
+            });
+        }
+        let mut state = self.controller.commit(guard, &updates)?;
         let mut completion = [0; abi::GPU_EVENT_SIZE];
         abi::set_wide(&mut completion, 0, abi::wide(record, 8));
         abi::set_words(&mut completion[8..], &[count as u32]);
@@ -233,7 +241,7 @@ impl GpuFile {
                 .activate(handle);
             abi::set_words(event_entry, &[head, handle, retired]);
         }
-        *event = Some(completion);
+        *self.event.lock() = Some(completion);
         Ok(())
     }
 
@@ -344,10 +352,11 @@ impl GpuFile {
 
     fn execute(
         &self,
-        state: &mut ControllerState,
+        mut guard: crate::sync::IrqMutexGuard<'_, ControllerState>,
         request: u64,
         record: &mut [u8],
     ) -> FsResult<u64> {
+        let state = &mut *guard;
         match request {
             abi::GPU_INFO => {
                 let mut caps = abi::CAP_MODESET | abi::CAP_ASYNC;
@@ -460,7 +469,7 @@ impl GpuFile {
                 let owner = self.session.owner_mut(&mut state.outputs[slot])?;
                 owner.destroy(&mut state.backend, head, handle)?;
             }
-            abi::GPU_COMMIT => self.commit(state, record)?,
+            abi::GPU_COMMIT => self.commit(guard, record)?,
             abi::GPU_SUBMIT => self.submit(state, record)?,
             _ => return Err(Errno::ENOTTY),
         }
@@ -489,12 +498,12 @@ impl Inode for GpuFile {
         let result = if request == abi::DESTROY
             || (request == abi::GPU_COMMIT && abi::word(record, 0) == 0)
         {
-            self.execute(&mut self.controller.idle(), request, record)
+            self.execute(self.controller.idle(), request, record)
         } else {
-            self.execute(&mut self.controller.state.lock(), request, record)
+            self.execute(self.controller.state.lock(), request, record)
         };
         if result == Err(Errno::EIO)
-            || (request == abi::GPU_COMMIT && result.is_ok() && abi::word(record, 0) == 0)
+            || (request == abi::GPU_COMMIT && abi::word(record, 0) == 0)
             || (matches!(request, abi::GPU_SUBMIT | abi::GPU_RESULT) && result.is_ok())
         {
             crate::scheduler::wake_io();
@@ -648,8 +657,9 @@ impl Submission {
 }
 
 fn queue_has_room(state: &ControllerState) -> bool {
-    state.pending.len() + usize::from(matches!(state.backend, Backend::Busy { .. }))
-        < abi::GPU_ASYNC_DEPTH
+    !state.sync_commit
+        && state.pending.len() + usize::from(matches!(state.backend, Backend::Busy { .. }))
+            < abi::GPU_ASYNC_DEPTH
 }
 
 pub fn start() {
@@ -668,6 +678,9 @@ fn worker() -> ! {
     loop {
         let (mut backend, submission) = crate::scheduler::wait_io(|| {
             let mut state = controller.state.lock();
+            if state.sync_commit {
+                return ControlFlow::Continue(None);
+            }
             if state.pending.is_empty() && crate::time::now_ns() < next_probe {
                 return ControlFlow::Continue(Some(next_probe));
             }
