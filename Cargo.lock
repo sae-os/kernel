@@ -7,6 +7,10 @@ name = "kani-buddy"
 version = "0.1.0"
 
 [[package]]
+name = "kani-gpuvm"
+version = "0.1.0"
+
+[[package]]
 name = "kani-mapping"
 version = "0.1.0"
 

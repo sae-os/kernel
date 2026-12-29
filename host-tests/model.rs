@@ -199,3 +199,12 @@ mod amdgpu_hotplug;
 #[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/link.rs"]
 mod amdgpu_link;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/drm_abi.rs"]
+mod amdgpu_drm_abi;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/vram.rs"]
+mod amdgpu_vram;
+#[cfg(test)]
+#[path = "../src/drivers/gpu/amdgpu/vm.rs"]
+mod amdgpu_vm;
