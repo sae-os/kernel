@@ -264,6 +264,15 @@ pub trait Inode: Send + Sync + Any {
         false
     }
 
+    /// Whether a UNIX socket can carry it to another process. This excludes
+    /// socket cycles and borrowed device sessions.
+    fn passable(&self) -> bool {
+        matches!(
+            self.kind(),
+            InodeKind::File | InodeKind::Directory | InodeKind::Pipe
+        )
+    }
+
     /// Stream I/O can block and has no file offset to serialize.
     fn is_stream(&self) -> bool {
         self.is_terminal()
