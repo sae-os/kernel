@@ -155,6 +155,7 @@ pub fn signal_name(signal: i32) -> &'static str {
     match signal {
         4 => "SIGILL",
         5 => "SIGTRAP",
+        6 => "SIGABRT",
         7 => "SIGBUS",
         8 => "SIGFPE",
         11 => "SIGSEGV",

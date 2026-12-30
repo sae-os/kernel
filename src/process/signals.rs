@@ -3,6 +3,7 @@
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
+pub const SIGABRT: i32 = 6;
 pub const SIGBUS: i32 = 7;
 pub const SIGKILL: i32 = 9;
 pub const SIGUSR1: i32 = 10;
@@ -22,6 +23,7 @@ pub const SA_NODEFER: u64 = 0x4000_0000;
 const CATCHABLE: u64 = bit(SIGHUP)
     | bit(SIGINT)
     | bit(SIGQUIT)
+    | bit(SIGABRT)
     | bit(SIGBUS)
     | bit(SIGUSR1)
     | bit(SIGPIPE)
@@ -35,8 +37,8 @@ const CATCHABLE: u64 = bit(SIGHUP)
 const SUPPORTED: u64 = CATCHABLE | bit(SIGKILL) | bit(SIGSTOP);
 const STOP_MASK: u64 = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
 
-const ALL_CATCHABLE: [i32; 13] = [
-    SIGHUP, SIGINT, SIGQUIT, SIGBUS, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGCONT, SIGTSTP,
+const ALL_CATCHABLE: [i32; 14] = [
+    SIGHUP, SIGINT, SIGQUIT, SIGABRT, SIGBUS, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGCONT, SIGTSTP,
     SIGTTIN, SIGTTOU, SIGWINCH,
 ];
 
@@ -319,5 +321,22 @@ mod tests {
         assert_eq!(signals.next_pending(), None);
         signals.reset_for_exec();
         assert_eq!(signals.action(SIGWINCH), SignalAction::default());
+    }
+
+    #[test]
+    fn abort_can_be_caught_and_ignored() {
+        let mut signals = Signals::default();
+        assert!(!SignalAction::default().ignores(SIGABRT));
+        let caught = SignalAction {
+            handler: 100,
+            ..Default::default()
+        };
+        signals.set_action(SIGABRT, caught);
+        // Its neighbours in the action table keep their own entries.
+        assert_eq!(signals.action(SIGABRT), caught);
+        assert_eq!(signals.action(SIGQUIT), SignalAction::default());
+        assert_eq!(signals.action(SIGBUS), SignalAction::default());
+        signals.queue(SIGABRT);
+        assert_eq!(signals.take_pending().map(|item| item.0), Some(SIGABRT));
     }
 }
