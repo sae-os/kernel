@@ -353,6 +353,8 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         #[cfg(not(host_model))]
         LISTEN if local::is_socket(context, a0) => local::listen(context, a0, a1),
         #[cfg(not(host_model))]
+        SHUTDOWN if local::is_socket(context, a0) => local::shutdown(context, a0, a1),
+        #[cfg(not(host_model))]
         ACCEPT if local::is_socket(context, a0) => local::accept(context, a0, a1, a2, 0),
         #[cfg(not(host_model))]
         ACCEPT4 if local::is_socket(context, a0) => local::accept(context, a0, a1, a2, a3),

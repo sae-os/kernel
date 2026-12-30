@@ -44,7 +44,6 @@ pub mod initramfs;
 pub mod inode;
 #[cfg(not(host_model))]
 pub(crate) mod kmsg;
-#[cfg(not(host_model))]
 pub(crate) mod local;
 pub mod lock;
 pub mod path;

@@ -205,6 +205,19 @@ pub fn listen<M: UserMemory>(ctx: &Context<M>, number: u64, backlog: u64) -> FsR
     Ok(0)
 }
 
+pub fn shutdown<M: UserMemory>(ctx: &Context<M>, number: u64, how: u64) -> FsResult<u64> {
+    let file = socket_file(ctx, number)?;
+    if how > 2 {
+        return Err(Errno::EINVAL);
+    }
+    file.inode
+        .as_any()
+        .downcast_ref::<Socket>()
+        .unwrap()
+        .shutdown(how != 1, how != 0)?;
+    Ok(0)
+}
+
 pub fn accept<M: UserMemory>(
     ctx: &Context<M>,
     number: u64,
