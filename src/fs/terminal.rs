@@ -211,6 +211,18 @@ pub(super) fn background_job_control(job: Job, signal: i32) -> Errno {
     Errno::EINTR
 }
 
+/// POSIX job-control check for changing a terminal from the background. Unlike
+/// a write, it applies without `TOSTOP`, and ignoring or blocking `SIGTTOU`
+/// allows the change. Call outside any terminal lock.
+#[cfg(not(host_model))]
+fn background_change(job: Job) -> FsResult<()> {
+    use crate::process::signals::SIGTTOU;
+    if crate::scheduler::signal_ignored_or_blocked(SIGTTOU) {
+        return Ok(());
+    }
+    Err(background_job_control(job, SIGTTOU))
+}
+
 pub(crate) trait Terminal {
     fn with_terminal<T>(
         &self,
@@ -218,6 +230,17 @@ pub(crate) trait Terminal {
     ) -> FsResult<T>;
 
     fn attach_controlling(&self, pid: ProcessId, job: Job) -> FsResult<()>;
+
+    /// Stop a background caller that is about to change the terminal.
+    fn permit_change(&self) -> FsResult<()> {
+        #[cfg(not(host_model))]
+        if let Some(job) = crate::scheduler::current_job()
+            && self.with_terminal(|state| Ok(state.is_background_same_session(Some(job))))?
+        {
+            return background_change(job);
+        }
+        Ok(())
+    }
 
     fn echo(&self) -> FsResult<bool> {
         self.with_terminal(|state| Ok(state.echo()))

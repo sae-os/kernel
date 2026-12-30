@@ -1235,7 +1235,20 @@ fn ioctl<M: UserMemory>(
             ))
             .map(u64::from);
     }
+    let changes_terminal = matches!(
+        request,
+        abi::TCSETS
+            | abi::TCSETSW
+            | abi::TCSETSF
+            | abi::TCFLSH
+            | abi::TCSBRK
+            | abi::TCXONC
+            | abi::TIOCSPGRP
+    );
     if let Some(console) = inode.downcast_ref::<crate::fs::devfs::ConsoleFile>() {
+        if changes_terminal {
+            console.permit_change()?;
+        }
         #[cfg(not(host_model))]
         if request == abi::display::VT_ACQUIRE {
             let seat = console.graphical(context.process.job(0)?)?;
@@ -1330,6 +1343,9 @@ fn ioctl<M: UserMemory>(
         return Ok(0);
     }
     if let Some(slave) = inode.downcast_ref::<crate::fs::pty::PtySlave>() {
+        if changes_terminal {
+            slave.permit_change()?;
+        }
         match request {
             abi::TCGETS => context.memory.write(argument, &slave.settings()?)?,
             abi::TCSETS | abi::TCSETSW | abi::TCSETSF => {
