@@ -2371,10 +2371,7 @@ impl Inode for RenderClient {
     }
 
     fn mmap(&self, offset: u64, length: u64) -> FsResult<DeviceMapping> {
-        if length == 0
-            || !offset.is_multiple_of(vm::PAGE_SIZE)
-            || !length.is_multiple_of(vm::PAGE_SIZE)
-        {
+        if length == 0 || !offset.is_multiple_of(vm::PAGE_SIZE) {
             return Err(Errno::EINVAL);
         }
         let bo = self
@@ -2398,9 +2395,13 @@ fn map_bo(
     offset_in_bo: u64,
     length: u64,
 ) -> FsResult<DeviceMapping> {
+    // RADV maps descriptor pools by byte size. Match VMA rounding before
+    // checking the full span against the page-backed allocation.
+    let length = length
+        .checked_next_multiple_of(vm::PAGE_SIZE)
+        .ok_or(Errno::EINVAL)?;
     if length == 0
         || !offset_in_bo.is_multiple_of(vm::PAGE_SIZE)
-        || !length.is_multiple_of(vm::PAGE_SIZE)
         || offset_in_bo
             .checked_add(length)
             .is_none_or(|end| end > bo.size)
