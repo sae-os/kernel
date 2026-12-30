@@ -35,7 +35,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::ControlFlow;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const MAX_BO_BYTES: u64 = 512 << 20;
 const MAX_GTT_TOTAL_BYTES: u64 = 1024 << 20;
@@ -91,6 +91,11 @@ impl SyncObjState {
 
     fn is_signaled(&self) -> bool {
         self.signaled.load(Ordering::Acquire)
+    }
+
+    fn is_armed(&self) -> bool {
+        !self.is_signaled()
+            && (self.gfx_seq.load(Ordering::Acquire) | self.sdma_seq.load(Ordering::Acquire)) != 0
     }
 
     fn signal_now(&self) {
@@ -751,9 +756,17 @@ impl Drop for RenderClient {
     }
 }
 
-fn wait_for_gpu_event(seen_delivery: u32, deadline_ns: Option<u64>) -> FsResult<bool> {
+/// CPU-side syncobj signals. They raise no interrupt, so waiters watch these too.
+static SOFT_SIGNALS: AtomicU32 = AtomicU32::new(0);
+
+/// Snapshot before checking a wait condition, then pass to [`wait_for_gpu_event`].
+fn gpu_event_count() -> u32 {
+    ih::delivery_count().wrapping_add(SOFT_SIGNALS.load(Ordering::Acquire))
+}
+
+fn wait_for_gpu_event(seen_events: u32, deadline_ns: Option<u64>) -> FsResult<bool> {
     crate::scheduler::wait_io(|| {
-        if ih::delivery_count() != seen_delivery {
+        if gpu_event_count() != seen_events {
             return ControlFlow::Break(Ok(true));
         }
         if crate::scheduler::signal_pending() {
@@ -979,6 +992,7 @@ impl RenderClient {
             }
         }
         if signal {
+            SOFT_SIGNALS.fetch_add(1, Ordering::Release);
             crate::scheduler::wake_io();
         }
         Ok(0)
@@ -1006,17 +1020,16 @@ impl RenderClient {
             v
         };
         let wait_all = (flags & drm_abi::DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
-        let deadline = if timeout_nsec <= 0 {
-            Some(0u64)
-        } else {
-            let now = crate::time::now_ns();
-            let capped = now.saturating_add(MAX_WAIT_NS);
-            Some((timeout_nsec as u64).min(capped))
-        };
+        let deadline = u64::try_from(timeout_nsec).unwrap_or(0);
+        let mut stall = None;
 
         loop {
-            let seen = ih::delivery_count();
-            self.dev.state.lock().poll_and_retire();
+            let seen = gpu_event_count();
+            let completed = {
+                let mut st = self.dev.state.lock();
+                st.poll_and_retire();
+                (st.gfx_completed_u64, st.sdma_completed_u64)
+            };
             if wait_all {
                 if objs.iter().all(|s| s.is_signaled()) {
                     drm_abi::write_u32(&mut buf, 24, 0);
@@ -1028,12 +1041,28 @@ impl RenderClient {
                 io.write_user(arg, &buf)?;
                 return Ok(0);
             }
-            if timeout_nsec <= 0 {
-                return Err(Errno::ETIMEDOUT);
+            let now = crate::time::now_ns();
+            if now >= deadline {
+                // Mesa maps ETIME, and only ETIME, to VK_TIMEOUT.
+                return Err(Errno::ETIME);
             }
-            if !wait_for_gpu_event(seen, deadline)? {
-                return Err(Errno::ETIMEDOUT);
-            }
+            // An unsubmitted object may wait forever for another thread. Work
+            // already on a ring must progress, or a hung GPU would never return.
+            let limit = if objs.iter().any(|s| s.is_armed()) {
+                let (since, last) = stall.get_or_insert((now, completed));
+                if *last != completed {
+                    (*since, *last) = (now, completed);
+                }
+                let limit = since.saturating_add(MAX_WAIT_NS);
+                if now >= limit {
+                    return Err(Errno::EIO);
+                }
+                limit
+            } else {
+                stall = None;
+                now.saturating_add(MAX_WAIT_NS)
+            };
+            let _ = wait_for_gpu_event(seen, Some(deadline.min(limit)))?;
         }
     }
 
@@ -1603,7 +1632,7 @@ impl RenderClient {
         let deadline = Some(timeout_ns.min(crate::time::now_ns().saturating_add(MAX_WAIT_NS)));
 
         loop {
-            let seen = ih::delivery_count();
+            let seen = gpu_event_count();
             let busy = {
                 let mut st = self.dev.state.lock();
                 st.poll_and_retire();
@@ -1931,7 +1960,7 @@ impl RenderClient {
             };
             let deadline = Some(crate::time::now_ns().saturating_add(MAX_WAIT_NS));
             loop {
-                let seen = ih::delivery_count();
+                let seen = gpu_event_count();
                 let ready = {
                     let mut st = self.dev.state.lock();
                     st.poll_and_retire();
@@ -2175,7 +2204,7 @@ impl RenderClient {
         let deadline = Some(timeout.min(crate::time::now_ns().saturating_add(MAX_WAIT_NS)));
 
         loop {
-            let seen = ih::delivery_count();
+            let seen = gpu_event_count();
             let done = {
                 let mut st = self.dev.state.lock();
                 st.poll_and_retire();
@@ -2225,7 +2254,7 @@ impl RenderClient {
         }
         let deadline = Some(timeout_ns.min(crate::time::now_ns().saturating_add(MAX_WAIT_NS)));
         loop {
-            let seen = ih::delivery_count();
+            let seen = gpu_event_count();
             let hit = {
                 let mut st = self.dev.state.lock();
                 st.poll_and_retire();
@@ -2457,7 +2486,7 @@ fn map_bo(
 fn wait_bo_fences(dev: &RenderDevice, bo: &BoBacking) -> FsResult<()> {
     let start = crate::time::now_ns();
     loop {
-        let seen = ih::delivery_count();
+        let seen = gpu_event_count();
         let done = {
             let mut st = dev.state.lock();
             if st.quarantined {
@@ -2713,7 +2742,7 @@ impl DesktopOutput {
 
         let start = crate::time::now_ns();
         loop {
-            let seen = ih::delivery_count();
+            let seen = gpu_event_count();
             let latched = {
                 let mut st = self.dev.state.lock();
                 if !st.hw_running || st.quarantined {
