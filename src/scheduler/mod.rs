@@ -406,6 +406,13 @@ pub fn reaper_task() -> ! {
                     } else {
                         Vec::new()
                     };
+                    if let Some(parent) = parent
+                        && table
+                            .process(parent)
+                            .is_some_and(|parent| parent.signals.discards_children())
+                    {
+                        table.disown(parent, process);
+                    }
                     table.reap_if_empty(process);
                     signaled
                 };

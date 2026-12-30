@@ -1057,6 +1057,16 @@ impl ProcessTable {
         Ok(status)
     }
 
+    /// Drop the status of an exited child whose parent does not want it.
+    pub fn disown(&mut self, parent: ProcessId, child: ProcessId) {
+        if let Some(parent) = self.process_mut(parent) {
+            parent.children.retain(|id| *id != child);
+        }
+        if let Some(child) = self.process_mut(child) {
+            child.parent = None;
+        }
+    }
+
     /// A child of `parent` that has exited and whose last thread is gone
     /// (ready for `wait4`), the oldest first.
     pub fn exited_child(&self, parent: ProcessId) -> Option<ProcessId> {

@@ -1,7 +1,7 @@
 use super::{Context, UserMemory, check_range};
 use crate::fs::{Errno, FsResult};
 use crate::process::signals::{
-    SA_NODEFER, SA_RESTART, SA_RESTORER, SA_SIGINFO, SignalAction, supported,
+    SA_NOCLDWAIT, SA_NODEFER, SA_RESTART, SA_RESTORER, SA_SIGINFO, SignalAction, supported,
 };
 
 pub(super) fn action<M: UserMemory>(
@@ -29,7 +29,7 @@ pub(super) fn action<M: UserMemory>(
             restorer: word(16),
             mask: word(24),
         };
-        if action.flags & !(SA_RESTORER | SA_RESTART | SA_SIGINFO | SA_NODEFER) != 0 {
+        if action.flags & !(SA_RESTORER | SA_RESTART | SA_SIGINFO | SA_NODEFER | SA_NOCLDWAIT) != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
         if action.handler > 1 {

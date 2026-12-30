@@ -18,6 +18,7 @@ pub const SIGTTOU: i32 = 22;
 pub const SIGWINCH: i32 = 28;
 pub const SA_SIGINFO: u64 = 0x0000_0004;
 pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_NOCLDWAIT: u64 = 2;
 pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
 const CATCHABLE: u64 = bit(SIGHUP)
@@ -169,6 +170,12 @@ impl Signals {
         (ignored, caught)
     }
 
+    /// Children leave no status to wait for.
+    pub fn discards_children(&self) -> bool {
+        let action = self.action(SIGCHLD);
+        action.handler == 1 || action.flags & SA_NOCLDWAIT != 0
+    }
+
     /// Queued for the whole process.
     pub fn pending(&self) -> u64 {
         self.pending
@@ -281,9 +288,18 @@ impl Signals {
 
     pub fn reset_for_exec(&mut self) {
         for signal in ALL_CATCHABLE {
-            if self.action(signal).handler > 1 {
-                self.set_action(signal, SignalAction::default());
-            }
+            let handler = match self.action(signal).handler {
+                1 => 1,
+                _ => 0,
+            };
+            // Flags such as SA_NOCLDWAIT are not for the new program.
+            self.set_action(
+                signal,
+                SignalAction {
+                    handler,
+                    ..Default::default()
+                },
+            );
         }
     }
 }
@@ -321,6 +337,29 @@ mod tests {
         assert_eq!(signals.next_pending(), None);
         signals.reset_for_exec();
         assert_eq!(signals.action(SIGWINCH), SignalAction::default());
+    }
+
+    #[test]
+    fn exec_keeps_only_ignored_signals() {
+        let mut signals = Signals::default();
+        let discard = SignalAction {
+            flags: SA_NOCLDWAIT,
+            ..Default::default()
+        };
+        signals.set_action(SIGCHLD, discard);
+        signals.set_action(
+            SIGPIPE,
+            SignalAction {
+                handler: 1,
+                ..Default::default()
+            },
+        );
+        assert!(signals.discards_children());
+        assert!(signals.fork().discards_children());
+        signals.reset_for_exec();
+        assert!(!signals.discards_children());
+        assert_eq!(signals.action(SIGCHLD), SignalAction::default());
+        assert!(signals.action(SIGPIPE).ignores(SIGPIPE));
     }
 
     #[test]
