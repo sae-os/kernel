@@ -1288,7 +1288,7 @@ impl RenderClient {
         }
         let align = if req_align == 0 {
             vm::PAGE_SIZE
-        } else if req_align.is_power_of_two() && req_align <= (2 << 20) {
+        } else if req_align.is_power_of_two() && req_align <= MAX_BO_BYTES {
             req_align.max(vm::PAGE_SIZE)
         } else {
             return Err(Errno::EINVAL);
