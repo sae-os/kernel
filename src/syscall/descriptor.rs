@@ -139,6 +139,7 @@ pub(super) fn poll<M: UserMemory>(
                 .monotonic_ns()
                 .saturating_add(timeout_ms as u64 * 1_000_000)
         });
+        let deadline = ctx.process.wait_deadline(deadline);
         crate::scheduler::wait_io(|| {
             let (ready, fd_deadline) = scan();
             if ready != 0 || timeout_ms == 0 {
@@ -216,6 +217,7 @@ pub(super) fn pselect<M: UserMemory>(
                 .saturating_add(seconds.saturating_mul(1_000_000_000).saturating_add(nanos)),
         )
     };
+    let deadline = ctx.process.wait_deadline(deadline);
     if signal != 0 {
         let mut argument = [0; 16];
         ctx.memory.read(signal, &mut argument)?;

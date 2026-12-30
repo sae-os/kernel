@@ -608,6 +608,32 @@ mod tests {
     }
 
     #[test]
+    fn terminal_signals_stop_only_groups_that_can_be_continued() {
+        use crate::process::signals::{SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU};
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let shell = table.create_child(init, None, TaskId(2)).unwrap();
+        let command = table.create_child(shell, None, TaskId(3)).unwrap();
+        for (pid, group) in [(shell, shell), (command, command)] {
+            table.process_mut(pid).unwrap().job = Job {
+                session: shell,
+                group,
+            };
+        }
+        for signal in [SIGTSTP, SIGTTIN, SIGTTOU] {
+            // Nothing in its session could continue the login shell.
+            assert!(table.stop(shell, signal).is_empty());
+            assert!(!table.process(shell).unwrap().stopped);
+            table.stop(command, signal);
+            let process = table.process_mut(command).unwrap();
+            assert!(process.stopped);
+            process.stopped = false;
+        }
+        table.stop(shell, SIGSTOP);
+        assert!(table.process(shell).unwrap().stopped);
+    }
+
+    #[test]
     fn child_waiter_registration_rejects_duplicates_and_unknown_removal() {
         let mut table = ProcessTable::new();
         let parent = table.create(None, TaskId(1)).unwrap();
@@ -809,6 +835,19 @@ impl ProcessTable {
                     })
                 })
         })
+    }
+
+    /// Take the default action of a stop signal. Nothing can continue an
+    /// orphaned group, so POSIX lets only `SIGSTOP` stop one.
+    pub fn stop(&mut self, pid: ProcessId, signal: i32) -> Vec<TaskId> {
+        if signal != crate::process::signals::SIGSTOP
+            && self
+                .process(pid)
+                .is_some_and(|process| self.is_orphaned_group(process.job))
+        {
+            return Vec::new();
+        }
+        self.mark_stopped(pid, signal)
     }
 
     /// Mark `pid` stopped by `signal`, queueing `SIGCHLD` to its parent.

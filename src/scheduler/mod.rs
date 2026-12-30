@@ -38,7 +38,7 @@ pub use lifecycle::{
     set_current_signal_mask, set_signal_action, set_wait_signal_mask, sigint_ignored, signal_group,
     has_pending_signal_matching, signal_ignored_or_blocked, signal_pending, signal_process,
     take_pending_signal_matching, terminate_child, tgkill,
-    thread_should_stop,
+    thread_should_stop, wait_deadline,
 };
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};

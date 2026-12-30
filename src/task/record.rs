@@ -89,6 +89,10 @@ pub struct TaskControlBlock {
     /// The mask restored when a temporary pselect mask leaves the kernel.
     #[cfg(not(host_model))]
     pub(crate) saved_wait_mask: Option<u64>,
+    /// When the last timed wait ends; `None` waits forever.
+    pub(crate) wait_deadline: Option<u64>,
+    /// The next timed wait continues the last one, with its deadline.
+    pub(crate) wait_resumes: bool,
     /// Per-thread directed pending signals (`tgkill`).
     pub pending_signals: u64,
     /// Saved signal delivery frames belonging strictly to this thread.
@@ -158,6 +162,8 @@ impl TaskControlBlock {
             signal_mask: 0,
             #[cfg(not(host_model))]
             saved_wait_mask: None,
+            wait_deadline: None,
+            wait_resumes: false,
             pending_signals: 0,
             #[cfg(not(host_model))]
             signal_frames: alloc::vec::Vec::new(),

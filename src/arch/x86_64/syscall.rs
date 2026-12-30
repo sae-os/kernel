@@ -189,7 +189,18 @@ extern "sysv64" fn saeos_syscall_rust(frame: &mut UserFrame) {
         ];
         frame.rax = crate::syscall::dispatch_current(frame.rax, args) as u64;
         if frame.rax as i64 == -i64::from(crate::fs::Errno::EINTR.code())
-            && matches!(number, READ | WRITE | WAIT4)
+            && matches!(
+                number,
+                READ | READV
+                    | WRITE
+                    | WRITEV
+                    | IOCTL
+                    | WAIT4
+                    | NANOSLEEP
+                    | CLOCK_NANOSLEEP
+                    | POLL
+                    | PSELECT6
+            )
         {
             restart = Some(number);
         }

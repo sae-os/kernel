@@ -363,6 +363,43 @@ pub fn set_wait_signal_mask(mask: u64) {
     });
 }
 
+/// The end of a timed wait that starts now. A wait that continues after a
+/// stop keeps the deadline it had. Every restartable timed call must ask, even
+/// one that waits forever.
+pub fn wait_deadline(deadline: Option<u64>) -> Option<u64> {
+    with_scheduler(|scheduler| {
+        let Some(task) = scheduler
+            .current()
+            .and_then(|current| scheduler.task_mut(current))
+        else {
+            return deadline;
+        };
+        if !core::mem::take(&mut task.wait_resumes) {
+            task.wait_deadline = deadline;
+        }
+        task.wait_deadline
+    })
+}
+
+/// These calls end when a handler runs, even with `SA_RESTART`.
+fn is_timed_wait(number: u64) -> bool {
+    use crate::syscall::numbers::{CLOCK_NANOSLEEP, NANOSLEEP, POLL, PSELECT6};
+    matches!(number, NANOSLEEP | CLOCK_NANOSLEEP | POLL | PSELECT6)
+}
+
+/// Finish deciding on a signal that ran no handler: the temporary mask of an
+/// interrupted `pselect` still has to be undone.
+fn keep_wait_mask(mask: u64) {
+    with_scheduler(|scheduler| {
+        if let Some(task) = scheduler
+            .current()
+            .and_then(|current| scheduler.task_mut(current))
+        {
+            task.saved_wait_mask = Some(mask);
+        }
+    });
+}
+
 pub fn set_clear_child_tid(uaddr: Option<u64>) -> u64 {
     with_scheduler(|scheduler| {
         let Some(current) = scheduler.current() else {
@@ -772,6 +809,9 @@ pub fn prepare_user_return(
     if !from_user(frame.cs) {
         return;
     }
+    // A signal that only stopped the process, or was discarded, does not end
+    // the interrupted call.
+    let mut resumed = false;
     loop {
         let decision = with_scheduler(|scheduler| {
             let Some(current) = scheduler.current() else {
@@ -810,7 +850,21 @@ pub fn prepare_user_return(
         });
 
         let (pid, signal, action, mask) = match decision {
-            UserReturnAction::Continue => return,
+            UserReturnAction::Continue => {
+                if resumed && let Some(number) = restart_syscall {
+                    with_scheduler(|scheduler| {
+                        if let Some(task) = scheduler
+                            .current()
+                            .and_then(|current| scheduler.task_mut(current))
+                        {
+                            task.wait_resumes = is_timed_wait(number);
+                        }
+                    });
+                    frame.rip -= 2;
+                    frame.rax = number;
+                }
+                return;
+            }
             UserReturnAction::ExitThread(status) => exit_thread(status),
             UserReturnAction::ParkStopped(pid) => {
                 wait_event(&JOB_STOP_WAIT, || {
@@ -818,17 +872,21 @@ pub fn prepare_user_return(
                         !p.stopped || p.group_exit_status.is_some() || p.exit_status.is_some()
                     })
                 });
+                resumed = true;
                 continue;
             }
             UserReturnAction::Signal(pid, signal, action, mask) => (pid, signal, action, mask),
         };
         if action.ignores(signal) {
+            keep_wait_mask(mask);
             continue;
         }
         if action.handler == 0 {
             if crate::process::signals::is_stop_signal(signal) {
-                let wake = PROCESSES.lock().mark_stopped(pid, signal);
+                let wake = PROCESSES.lock().stop(pid, signal);
                 wake_signaled(&wake);
+                keep_wait_mask(mask);
+                resumed = true;
                 continue;
             }
             exit_group(ExitStatus::killed(signal));
@@ -853,6 +911,7 @@ pub fn prepare_user_return(
         };
         if action.flags & crate::process::signals::SA_RESTART != 0
             && let Some(number) = restart_syscall
+            && !is_timed_wait(number)
         {
             // SYSCALL is two bytes. Replay it after the handler, with the
             // original arguments still in the saved registers.
@@ -868,6 +927,7 @@ pub fn prepare_user_return(
             let Some(task) = scheduler.task_mut(current) else {
                 return false;
             };
+            task.wait_resumes = false;
             if task.signal_frames.len() == MAX_SIGNAL_DEPTH
                 || task.signal_frames.try_reserve(1).is_err()
             {

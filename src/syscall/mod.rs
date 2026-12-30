@@ -191,6 +191,11 @@ pub trait ProcessOps {
     }
     /// Sleep until `monotonic_ns()` reaches `deadline` (at least that long).
     fn sleep_until_ns(&self, deadline: u64);
+    /// The deadline for a timed wait: the given one, or the original when the
+    /// call continues after a stop.
+    fn wait_deadline(&self, deadline: Option<u64>) -> Option<u64> {
+        deadline
+    }
     /// The calling thread's unique ID.
     fn gettid(&self) -> u64 {
         self.getpid()
@@ -2414,6 +2419,10 @@ mod kernel {
                         }),
                 )
             })
+        }
+
+        fn wait_deadline(&self, deadline: Option<u64>) -> Option<u64> {
+            crate::scheduler::wait_deadline(deadline)
         }
 
         fn sleep_until_ns(&self, deadline: u64) {

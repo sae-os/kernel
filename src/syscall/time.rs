@@ -91,6 +91,10 @@ pub fn clock_getres<M: UserMemory>(
 }
 
 fn sleep<M: UserMemory>(context: &Context<M>, deadline: u64, remainder: u64) -> Result<u64, Errno> {
+    let deadline = context
+        .process
+        .wait_deadline(Some(deadline))
+        .unwrap_or(deadline);
     context.process.sleep_until_ns(deadline);
     let remaining = deadline.saturating_sub(context.process.monotonic_ns());
     if remaining == 0 {
