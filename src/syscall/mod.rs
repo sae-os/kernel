@@ -1424,8 +1424,8 @@ fn ioctl<M: UserMemory>(
         file.inode.ioctl_in(request, &bytes)?;
         return Ok(0);
     }
-    if ((request >> 8) & 0xff) == u64::from(b'd')
-        || ((request >> 8) & 0xff) == u64::from(b'b')
+    // DRM, DMA-BUF and sync file requests
+    if matches!((request >> 8) as u8, b'd' | b'b' | b'>')
         || request == abi::display::GPU_IMPORT_DMABUF
     {
         struct Adapter<'a, M: UserMemory> {

@@ -142,6 +142,12 @@ pub fn render_available() -> bool {
     false
 }
 
+/// Start reporting finished GPU jobs, if there is a render device.
+pub fn start_render_worker() {
+    #[cfg(feature = "iommu")]
+    render_dev::start_worker();
+}
+
 #[cfg(feature = "iommu")]
 pub fn render_pci_address() -> Option<Address> {
     render_dev::pci_address()

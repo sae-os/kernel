@@ -375,6 +375,8 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     firmware::start();
     fs::cache::start_writeback_worker();
     drivers::fb::start_workers();
+    #[cfg(feature = "amdgpu")]
+    drivers::gpu::amdgpu::start_render_worker();
     drivers::seat::start();
     random::start();
     #[cfg(feature = "gpm")]

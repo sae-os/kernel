@@ -15,14 +15,31 @@ pub const DRM_IOCTL_PRIME_HANDLE_TO_FD: u64 = 0xc00c_642d;
 pub const DRM_IOCTL_PRIME_FD_TO_HANDLE: u64 = 0xc00c_642e;
 pub const DRM_IOCTL_SYNCOBJ_CREATE: u64 = 0xc008_64bf;
 pub const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = 0xc008_64c0;
+pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u64 = 0xc010_64c1;
+pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u64 = 0xc010_64c2;
 pub const DRM_IOCTL_SYNCOBJ_WAIT: u64 = 0xc028_64c3;
+/// Before Linux 6.6, the wait requests had no deadline hint.
+pub const DRM_IOCTL_SYNCOBJ_WAIT_OLD: u64 = 0xc020_64c3;
 pub const DRM_IOCTL_SYNCOBJ_RESET: u64 = 0xc010_64c4;
 pub const DRM_IOCTL_SYNCOBJ_SIGNAL: u64 = 0xc010_64c5;
+pub const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: u64 = 0xc030_64ca;
+pub const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT_OLD: u64 = 0xc028_64ca;
+pub const DRM_IOCTL_SYNCOBJ_QUERY: u64 = 0xc018_64cb;
+pub const DRM_IOCTL_SYNCOBJ_TRANSFER: u64 = 0xc020_64cc;
+pub const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: u64 = 0xc018_64cd;
+pub const DRM_IOCTL_SYNCOBJ_EVENTFD: u64 = 0xc018_64cf;
 
 // Linux DMA-BUF ioctl numbers (type 'b' = 0x62).
 pub const DMA_BUF_IOCTL_SYNC: u64 = 0x4008_6200;
 pub const DMA_BUF_SET_NAME_A: u64 = 0x4004_6201;
 pub const DMA_BUF_SET_NAME_B: u64 = 0x4008_6201;
+pub const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u64 = 0xc008_6202;
+pub const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u64 = 0x4008_6203;
+pub const DMA_BUF_SYNC_RW: u32 = 3;
+
+// Linux sync file ioctl numbers (type '>' = 0x3e).
+pub const SYNC_IOC_MERGE: u64 = 0xc030_3e03;
+pub const SYNC_IOC_FILE_INFO: u64 = 0xc038_3e04;
 
 // DRM PRIME capabilities & fourcc/modifier constants for linear scanout import.
 pub const DRM_PRIME_CAP_IMPORT: u64 = 1;
@@ -70,6 +87,11 @@ pub const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 20;
 pub const DRM_SYNCOBJ_CREATE_SIGNALED: u32 = 1 << 0;
 pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL: u32 = 1 << 0;
 pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT: u32 = 1 << 1;
+pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE: u32 = 1 << 2;
+pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE: u32 = 1 << 3;
+pub const DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED: u32 = 1 << 0;
+/// For both directions between a handle and a file descriptor.
+pub const DRM_SYNCOBJ_FD_SYNC_FILE: u32 = 1 << 0;
 
 // GEM domains.
 pub const AMDGPU_GEM_DOMAIN_CPU: u64 = 0x1;
@@ -143,6 +165,8 @@ pub const AMDGPU_CHUNK_ID_SYNCOBJ_IN: u32 = 0x04;
 pub const AMDGPU_CHUNK_ID_SYNCOBJ_OUT: u32 = 0x05;
 pub const AMDGPU_CHUNK_ID_BO_HANDLES: u32 = 0x06;
 pub const AMDGPU_CHUNK_ID_SCHEDULED_DEPENDENCIES: u32 = 0x07;
+pub const AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT: u32 = 0x08;
+pub const AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL: u32 = 0x09;
 
 // IB flags.
 pub const AMDGPU_IB_FLAG_CE: u32 = 1 << 0;
@@ -151,6 +175,8 @@ pub const AMDGPU_IB_FLAGS_SECURE: u32 = 1 << 5;
 
 // Fence to handle.
 pub const AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ: u32 = 0;
+pub const AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD: u32 = 1;
+pub const AMDGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD: u32 = 2;
 
 // AMDGPU_INFO query IDs.
 pub const AMDGPU_INFO_ACCEL_WORKING: u32 = 0x00;
