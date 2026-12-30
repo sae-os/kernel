@@ -272,6 +272,8 @@ pub struct VtScreen {
     csi_private: u8,
     csi_params: [u16; MAX_CSI_PARAMS],
     csi_param_count: usize,
+    /// Bit `i` is set if a colon, not a semicolon, came before parameter `i`.
+    csi_subparams: u32,
     csi_current: u16,
     csi_has_digit: bool,
     osc_buf: Vec<u8>,
@@ -328,6 +330,7 @@ impl VtScreen {
             csi_private: 0,
             csi_params: [0; MAX_CSI_PARAMS],
             csi_param_count: 0,
+            csi_subparams: 0,
             csi_current: 0,
             csi_has_digit: false,
             osc_buf: Vec::new(),
@@ -938,6 +941,7 @@ impl VtScreen {
                 self.parser = ParserState::CsiEntry;
                 self.csi_private = 0;
                 self.csi_param_count = 0;
+                self.csi_subparams = 0;
                 self.csi_current = 0;
                 self.csi_has_digit = false;
             }
@@ -1039,6 +1043,9 @@ impl VtScreen {
             b';' | b':' => {
                 self.parser = ParserState::CsiParam;
                 self.push_csi_param();
+                if byte == b':' && self.csi_param_count < MAX_CSI_PARAMS {
+                    self.csi_subparams |= 1 << self.csi_param_count;
+                }
             }
             0x20..=0x2f => {
                 // Intermediate byte (e.g. CSI ... SP q); ignore final cleanly.
@@ -1402,6 +1409,14 @@ impl VtScreen {
         }
         let mut i = 0;
         while i < self.csi_param_count {
+            let end = (i + 1..self.csi_param_count)
+                .find(|&next| self.csi_subparams & (1 << next) == 0)
+                .unwrap_or(self.csi_param_count);
+            if end > i + 1 {
+                self.apply_sgr_subparams(i, end);
+                i = end;
+                continue;
+            }
             match self.csi_params[i] {
                 0 => {
                     self.fg = ColorSpec::DefaultFg;
@@ -1438,11 +1453,38 @@ impl VtScreen {
                     }
                 }
                 49 => self.bg = ColorSpec::DefaultBg,
+                // Underlines have no color of their own here.
+                58 => {
+                    if let Some((_, consumed)) = self.parse_extended_color(i + 1) {
+                        i += consumed;
+                    }
+                }
                 90..=97 => self.fg = ColorSpec::Indexed((self.csi_params[i] - 90 + 8) as u8),
                 100..=107 => self.bg = ColorSpec::Indexed((self.csi_params[i] - 100 + 8) as u8),
                 _ => {}
             }
             i += 1;
+        }
+    }
+
+    /// Apply one SGR parameter that has colon-separated subparameters, such as
+    /// `4:3` (curly underline) or `38:2::r:g:b`.
+    fn apply_sgr_subparams(&mut self, start: usize, end: usize) {
+        let color = match &self.csi_params[start + 1..end] {
+            [5, index, ..] => Some(ColorSpec::Indexed(*index as u8)),
+            // The standard form names a color space first; the common short
+            // form leaves it out.
+            [2, r, g, b] | [2, _, r, g, b, ..] => {
+                Some(ColorSpec::Rgb(*r as u8, *g as u8, *b as u8))
+            }
+            _ => None,
+        };
+        match (self.csi_params[start], color) {
+            (4, _) if self.csi_params[start + 1] == 0 => self.attrs.remove(CellAttrs::UNDERLINE),
+            (4, _) => self.attrs.insert(CellAttrs::UNDERLINE),
+            (38, Some(color)) => self.fg = color,
+            (48, Some(color)) => self.bg = color,
+            _ => {}
         }
     }
 

@@ -85,6 +85,32 @@ fn sgr_colors_attributes_and_truecolor() {
 }
 
 #[test]
+fn sgr_colon_subparameters() {
+    let mut vt = VtScreen::new(10, 2);
+    vt.write_bytes(b"\x1b[1;4:3;38:2::10:20:30;48:5:200mA\x1b[4:0mB\x1b[38:2:1:2:3mC");
+    let a = vt.visible_cell(0, 0);
+    assert!(a.attrs.contains(CellAttrs::BOLD));
+    assert!(a.attrs.contains(CellAttrs::UNDERLINE));
+    assert_eq!(a.fg, ColorSpec::Rgb(10, 20, 30));
+    assert_eq!(a.bg, ColorSpec::Indexed(200));
+    // `4:0` ends only the underline.
+    let b = vt.visible_cell(1, 0);
+    assert!(b.attrs.contains(CellAttrs::BOLD));
+    assert!(!b.attrs.contains(CellAttrs::UNDERLINE));
+    assert_eq!(b.fg, a.fg);
+    assert_eq!(vt.visible_cell(2, 0).fg, ColorSpec::Rgb(1, 2, 3));
+    // An underline color is skipped, not read as other attributes.
+    vt.write_bytes(b"\x1b[0;58;2;7;8;4mD\x1b[58:2::7:8:4;31mE");
+    assert_eq!(vt.visible_cell(3, 0).attrs, CellAttrs::EMPTY);
+    assert_eq!(vt.visible_cell(4, 0).fg, ColorSpec::Indexed(1));
+    // More parameters than fit must not overflow the marker bits.
+    vt.write_bytes(b"\x1b[0m\x1b[");
+    vt.write_bytes(&b"4:".repeat(40));
+    vt.write_bytes(b"mF");
+    assert_eq!(vt.visible_cell(5, 0).ch, 'F');
+}
+
+#[test]
 fn alternate_screen_and_saved_cursor() {
     let mut vt = VtScreen::new(10, 3);
     vt.write_bytes(b"main\r\nline2");
