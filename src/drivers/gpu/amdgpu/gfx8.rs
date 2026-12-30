@@ -697,6 +697,11 @@ impl PersistentGfxRing {
         Ok(seq)
     }
 
+    /// Make a job wait for everything already on the ring.
+    pub fn sync_pipeline(&self, cmd: &mut CommandBuf) -> Res<()> {
+        cmd.emit_pipeline_sync(WB + GFX_FENCE_OFF as u64, self.seq)
+    }
+
     fn submit_words(&mut self, s: &Session<'_>, words: &[u32]) -> Res<()> {
         let (end, next) = padded_span(self.wptr, words.len(), RENDER_RING_WORDS, GFX_ALIGN_WORDS)?;
         let padded = end - self.wptr;

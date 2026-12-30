@@ -57,6 +57,7 @@ mod scratch;
 #[cfg(feature = "iommu")]
 mod sdma;
 mod smu;
+mod sync;
 mod ucode;
 mod vbios;
 mod vm;

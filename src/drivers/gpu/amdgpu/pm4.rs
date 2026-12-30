@@ -49,6 +49,7 @@ const WRITE_DATA_ENGINE_PFP: u32 = 1 << 30;
 const WAIT_REG_MEM_FUNC_ALWAYS: u32 = 0;
 const WAIT_REG_MEM_FUNC_EQUAL: u32 = 3;
 const WAIT_REG_MEM_OP_WR_WAIT_WR: u32 = 1 << 6;
+const WAIT_REG_MEM_SPACE_MEM: u32 = 1 << 4;
 const WAIT_REG_MEM_ENGINE_PFP: u32 = 1 << 8;
 
 const GPU_HDP_FLUSH_REQ: u32 = 0x1537;
@@ -328,6 +329,21 @@ impl CommandBuf {
         ])
     }
 
+    /// Wait until the job before this one, `seq`, has written its fence and so
+    /// has flushed its caches. Linux v6.12 `gfx_v8_0_ring_emit_pipeline_sync`.
+    pub fn emit_pipeline_sync(&mut self, fence_va: u64, seq: u64) -> Result<(), &'static str> {
+        check_gpu_range(fence_va, 8, 8)?;
+        self.push_slice(&[
+            packet3(PACKET3_WAIT_REG_MEM, 5),
+            WAIT_REG_MEM_SPACE_MEM | WAIT_REG_MEM_FUNC_EQUAL | WAIT_REG_MEM_ENGINE_PFP,
+            fence_va as u32,
+            (fence_va >> 32) as u32,
+            seq as u32,
+            0xffff_ffff,
+            4,
+        ])
+    }
+
     /// Linux v6.12 `gfx_v8_0_ring_emit_vm_flush` for VMID `1..=15`.
     pub fn emit_vm_flush(&mut self, vmid: u32, pd_mc_addr: u64) -> Result<(), &'static str> {
         if !(1..=15).contains(&vmid) || (pd_mc_addr & 0xfff) != 0 || pd_mc_addr >= (1u64 << 40) {
@@ -568,6 +584,18 @@ mod tests {
             &w[14..20],
             &[0xc004_4700, 0x0003_8514, 0x1060, 0x4200_0001, 7, 0]
         );
+    }
+
+    #[test]
+    fn pipeline_sync_encoding() {
+        let mut buf = CommandBuf::new();
+        buf.emit_pipeline_sync(0x1_0000_1060, 0x7_0000_0009)
+            .unwrap();
+        assert_eq!(
+            buf.as_slice(),
+            &[0xc005_3c00, 0x113, 0x1060, 1, 9, 0xffff_ffff, 4]
+        );
+        assert!(buf.emit_pipeline_sync(0x1004, 1).is_err());
     }
 
     #[test]

@@ -14,6 +14,7 @@ use super::{
     ih, inventory, pm4, scratch,
     sdma::PersistentSdmaRing,
     smu::FwVersions,
+    sync::BufferUse,
     vm::{self, Backing, PtOp, VmMapping, VmPerms, VmTable, VmidAllocator},
     vram::{PtPool, VramAlloc, VramAllocator, VramPool},
     *,
@@ -173,8 +174,8 @@ struct BoBacking {
     mmap_offset: u64,
     memory: BoMemory,
     metadata: Mutex<BoMetadata>,
-    last_gfx_seq: AtomicU64,
-    last_sdma_seq: AtomicU64,
+    /// Changed only with the render state locked.
+    uses: SpinMutex<BufferUse>,
 }
 
 #[derive(Clone)]
@@ -197,6 +198,19 @@ impl Default for BoMetadata {
 }
 
 impl BoBacking {
+    /// The newest GFX and SDMA jobs by other clients that a job of `client`
+    /// must follow. Zero means there is none.
+    fn implicit_fences(&self, client: u64) -> (u64, u64) {
+        if self.flags & drm_abi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC != 0 {
+            return (0, 0);
+        }
+        let uses = self.uses.lock();
+        (
+            uses.gfx.last_by_others(client),
+            uses.sdma.last_by_others(client),
+        )
+    }
+
     fn backing(&self) -> Backing {
         match &self.memory {
             BoMemory::Vram { alloc, .. } => Backing::Vram {
@@ -273,6 +287,9 @@ struct RenderState {
     in_flight_sdma: Vec<PendingFence>,
     client_faults: BTreeMap<u64, ClientFaultInfo>,
     total_faults: u64,
+    /// Jobs that waited for another client, on the GPU and in the kernel.
+    pipeline_syncs: u64,
+    ring_waits: u64,
 }
 
 impl RenderState {
@@ -563,14 +580,16 @@ impl RenderState {
             crate::kerror!("amdgpu: renderD128 quiesce shutdown failed: {}", e);
         } else {
             crate::kinfo!(
-                "amdgpu: {} renderD128 quiesced bm=0 pending=0 ih={:?} gfx={:?} sdma={:?} vram_used={} pt_used={} faults={}",
+                "amdgpu: {} renderD128 quiesced bm=0 pending=0 ih={:?} gfx={:?} sdma={:?} vram_used={} pt_used={} faults={} syncs={}/{}",
                 self.session.device.address,
                 ih_res,
                 gfx_res,
                 sdma_res,
                 dev.memory.lock().vram.total_used(),
                 self.pt_pool.used_bytes(),
-                self.total_faults
+                self.total_faults,
+                self.pipeline_syncs,
+                self.ring_waits
             );
         }
     }
@@ -1369,8 +1388,7 @@ impl RenderClient {
             mmap_offset,
             memory,
             metadata: Mutex::new(BoMetadata::default()),
-            last_gfx_seq: AtomicU64::new(0),
-            last_sdma_seq: AtomicU64::new(0),
+            uses: SpinMutex::new(BufferUse::default()),
         });
 
         let handle = {
@@ -1636,8 +1654,9 @@ impl RenderClient {
             let busy = {
                 let mut st = self.dev.state.lock();
                 st.poll_and_retire();
-                bo.last_gfx_seq.load(Ordering::Acquire) > st.gfx_completed_u64
-                    || bo.last_sdma_seq.load(Ordering::Acquire) > st.sdma_completed_u64
+                !bo.uses
+                    .lock()
+                    .is_idle(st.gfx_completed_u64, st.sdma_completed_u64)
             };
             if !busy {
                 drm_abi::write_u32(&mut buf, 0, 0);
@@ -1948,38 +1967,54 @@ impl RenderClient {
             return Err(Errno::EINVAL);
         }
 
-        // Wait for any input syncobjs before enqueueing.
-        if !syncobj_in_handles.is_empty() || !dependencies.is_empty() {
-            let in_objs: Vec<Arc<SyncObjState>> = {
-                let inner = self.inner.lock();
-                let mut v = Vec::with_capacity(syncobj_in_handles.len());
-                for &h in &syncobj_in_handles {
-                    v.push(inner.syncobjs.get(&h).ok_or(Errno::ENOENT)?.clone());
-                }
-                v
+        // Find the BOs and input syncobjs, and wait for the explicit fences.
+        let (mut retained_bos, in_objs) = {
+            let inner = self.inner.lock();
+            let listed = match inline_bo_handles {
+                Some(handles) => Some(handles),
+                None if bo_list_handle != 0 => Some(
+                    inner
+                        .bo_lists
+                        .get(&bo_list_handle)
+                        .ok_or(Errno::ENOENT)?
+                        .clone(),
+                ),
+                None => None,
             };
-            let deadline = Some(crate::time::now_ns().saturating_add(MAX_WAIT_NS));
-            loop {
-                let seen = gpu_event_count();
-                let ready = {
-                    let mut st = self.dev.state.lock();
-                    st.poll_and_retire();
-                    dependencies
-                        .iter()
-                        .all(|&(ip, seq)| Self::is_ring_fence_done(&st, ip, seq))
-                };
-                if ready && in_objs.iter().all(|s| s.is_signaled()) {
-                    break;
-                }
-                if !wait_for_gpu_event(seen, deadline)? {
-                    return Err(Errno::ETIMEDOUT);
-                }
-            }
+            let bos: Vec<Arc<BoBacking>> = match listed {
+                Some(handles) => handles
+                    .iter()
+                    .map(|h| inner.bos.get(h).cloned().ok_or(Errno::ENOENT))
+                    .collect::<FsResult<_>>()?,
+                // Without a list, the job may use every BO of the client.
+                None => inner.bos.values().cloned().collect(),
+            };
+            let syncobjs: Vec<Arc<SyncObjState>> = syncobj_in_handles
+                .iter()
+                .map(|h| inner.syncobjs.get(h).cloned().ok_or(Errno::ENOENT))
+                .collect::<FsResult<_>>()?;
+            (bos, syncobjs)
+        };
+        self.wait_for_jobs(&dependencies, &in_objs)?;
+
+        // Order this job after the jobs of other clients on the same BOs. A GFX
+        // job waits for GFX jobs on the GPU, below. The rings cannot wait for
+        // each other, so do the rest here. Jobs that arrive during the wait are
+        // not ordered with this one, since the clients did not order them.
+        let (gfx, sdma) = self.implicit_fences(&retained_bos);
+        let mut implicit = alloc::vec![(drm_abi::AMDGPU_HW_IP_DMA, sdma)];
+        if target_ip == drm_abi::AMDGPU_HW_IP_DMA {
+            implicit.push((drm_abi::AMDGPU_HW_IP_GFX, gfx));
+        }
+        if self.wait_for_jobs(&implicit, &[])? {
+            self.dev.state.lock().ring_waits += 1;
         }
 
-        // Validate client context, BOs, IB GPUVA mappings, user fence, and output syncobjs.
-        let (vm_gen, ctx_seq, retained_bos, user_fence, syncobj_out) = {
-            let mut inner = self.inner.lock();
+        // Validate client context, IB GPUVA mappings, user fence, and output syncobjs.
+        // Stay locked until the job is on the ring, so that a failed submission
+        // does not use up a context sequence number.
+        let mut inner = self.inner.lock();
+        let (vm_gen, ctx_seq, user_fence, syncobj_out) = {
             if !inner.ctxs.contains_key(&ctx_id) {
                 return Err(Errno::EINVAL);
             }
@@ -1995,38 +2030,16 @@ impl RenderClient {
                 }
             }
 
-            let mut retained: Vec<Arc<BoBacking>> = Vec::new();
-            let bo_handles: Vec<u32> = if let Some(h) = inline_bo_handles {
-                h
-            } else if bo_list_handle != 0 {
-                inner
-                    .bo_lists
-                    .get(&bo_list_handle)
-                    .ok_or(Errno::ENOENT)?
-                    .clone()
-            } else {
-                // Retain all currently owned BOs if no explicit BO list was provided.
-                inner.bos.keys().copied().collect()
-            };
-            for h in bo_handles {
-                let bo = inner.bos.get(&h).ok_or(Errno::ENOENT)?.clone();
-                retained.push(bo);
-            }
-
             let mut out_syncs = Vec::with_capacity(syncobj_out_handles.len());
             for &h in &syncobj_out_handles {
                 out_syncs.push(inner.syncobjs.get(&h).ok_or(Errno::ENOENT)?.clone());
             }
 
-            let ctx = inner.ctxs.get_mut(&ctx_id).unwrap();
+            let ctx = &inner.ctxs[&ctx_id];
             let cseq = if target_ip == drm_abi::AMDGPU_HW_IP_GFX {
-                let s = ctx.next_gfx_seq;
-                ctx.next_gfx_seq += 1;
-                s
+                ctx.next_gfx_seq
             } else {
-                let s = ctx.next_sdma_seq;
-                ctx.next_sdma_seq += 1;
-                s
+                ctx.next_sdma_seq
             };
 
             let uf = if let Some((fh, foff)) = user_fence_spec {
@@ -2038,7 +2051,7 @@ impl RenderClient {
                 if off_bytes.checked_add(8).is_none_or(|e| e > fbo.size) {
                     return Err(Errno::EINVAL);
                 }
-                retained.push(fbo.clone());
+                retained_bos.push(fbo.clone());
                 Some(UserFenceTarget {
                     bo: fbo,
                     offset: off_bytes,
@@ -2048,7 +2061,7 @@ impl RenderClient {
                 None
             };
 
-            (inner.vm.generation(), cseq, retained, uf, out_syncs)
+            (inner.vm.generation(), cseq, uf, out_syncs)
         };
 
         // Enqueue onto hardware ring under RenderState lock.
@@ -2072,7 +2085,12 @@ impl RenderClient {
             st.last_submit_ns = crate::time::now_ns();
             let bind = st.vmids.acquire(self.client_id, self.pd_mc_addr, vm_gen);
             if target_ip == drm_abi::AMDGPU_HW_IP_GFX {
+                let mut gfx = st.gfx.take().ok_or(Errno::EIO)?;
                 let mut cmd = pm4::CommandBuf::new();
+                if self.implicit_fences(&retained_bos).0 > st.gfx_completed_u64 {
+                    gfx.sync_pipeline(&mut cmd).map_err(|_| Errno::EIO)?;
+                    st.pipeline_syncs += 1;
+                }
                 cmd.emit_hdp_flush().map_err(|_| Errno::EIO)?;
                 if bind.needs_flush {
                     cmd.emit_vm_flush(bind.vmid, self.pd_mc_addr)
@@ -2084,7 +2102,6 @@ impl RenderClient {
                     cmd.emit_ib(ib.va_start, ib.ib_bytes / 4, bind.vmid, ce)
                         .map_err(|_| Errno::EINVAL)?;
                 }
-                let mut gfx = st.gfx.take().ok_or(Errno::EIO)?;
                 let seq_res = gfx.enqueue(&st.session, &mut cmd, true);
                 st.gfx = Some(gfx);
                 let seq = seq_res.map_err(|e| {
@@ -2092,7 +2109,7 @@ impl RenderClient {
                     Errno::EIO
                 })?;
                 for bo in &retained_bos {
-                    bo.last_gfx_seq.store(seq, Ordering::Release);
+                    bo.uses.lock().gfx.record(seq, self.client_id);
                 }
                 for so in &syncobj_out {
                     so.arm_gfx(seq);
@@ -2119,7 +2136,7 @@ impl RenderClient {
                     Errno::EINVAL
                 })?;
                 for bo in &retained_bos {
-                    bo.last_sdma_seq.store(seq, Ordering::Release);
+                    bo.uses.lock().sdma.record(seq, self.client_id);
                 }
                 for so in &syncobj_out {
                     so.arm_sdma(seq);
@@ -2136,27 +2153,57 @@ impl RenderClient {
         };
 
         // Record ctx_seq -> ring_seq mapping for WAIT_CS / WAIT_FENCES / FENCE_TO_HANDLE.
-        {
-            let mut inner = self.inner.lock();
-            if let Some(ctx) = inner.ctxs.get_mut(&ctx_id) {
-                let map = if target_ip == drm_abi::AMDGPU_HW_IP_GFX {
-                    &mut ctx.gfx_fences
-                } else {
-                    &mut ctx.sdma_fences
-                };
-                map.insert(ctx_seq, ring_seq);
-                while map.len() > 256 {
-                    if let Some(&oldest) = map.keys().next() {
-                        map.remove(&oldest);
-                    }
-                }
-            }
+        let ctx = inner.ctxs.get_mut(&ctx_id).unwrap();
+        let (map, next_seq) = if target_ip == drm_abi::AMDGPU_HW_IP_GFX {
+            (&mut ctx.gfx_fences, &mut ctx.next_gfx_seq)
+        } else {
+            (&mut ctx.sdma_fences, &mut ctx.next_sdma_seq)
+        };
+        *next_seq += 1;
+        map.insert(ctx_seq, ring_seq);
+        while map.len() > 256 {
+            map.pop_first();
         }
+        drop(inner);
 
         buf.fill(0);
         drm_abi::write_u64(&mut buf, 0, ctx_seq);
         io.write_user(arg, &buf[..8])?;
         Ok(0)
+    }
+
+    /// The newest GFX and SDMA jobs by other clients on any of `bos`.
+    fn implicit_fences(&self, bos: &[Arc<BoBacking>]) -> (u64, u64) {
+        bos.iter().fold((0, 0), |(gfx, sdma), bo| {
+            let (bo_gfx, bo_sdma) = bo.implicit_fences(self.client_id);
+            (gfx.max(bo_gfx), sdma.max(bo_sdma))
+        })
+    }
+
+    /// Wait for jobs, given as an engine and a ring sequence, and for syncobjs.
+    /// Returns whether it had to sleep.
+    fn wait_for_jobs(&self, jobs: &[(u32, u64)], syncobjs: &[Arc<SyncObjState>]) -> FsResult<bool> {
+        if jobs.iter().all(|&(_, seq)| seq == 0) && syncobjs.is_empty() {
+            return Ok(false);
+        }
+        let deadline = Some(crate::time::now_ns().saturating_add(MAX_WAIT_NS));
+        let mut slept = false;
+        loop {
+            let seen = gpu_event_count();
+            let ready = {
+                let mut st = self.dev.state.lock();
+                st.poll_and_retire();
+                jobs.iter()
+                    .all(|&(ip, seq)| Self::is_ring_fence_done(&st, ip, seq))
+            };
+            if ready && syncobjs.iter().all(|s| s.is_signaled()) {
+                return Ok(slept);
+            }
+            slept = true;
+            if !wait_for_gpu_event(seen, deadline)? {
+                return Err(Errno::ETIMEDOUT);
+            }
+        }
     }
 
     fn resolve_fence(&self, ctx_id: u32, ip_type: u32, ctx_seq: u64) -> FsResult<(u32, u64)> {
@@ -2493,8 +2540,9 @@ fn wait_bo_fences(dev: &RenderDevice, bo: &BoBacking) -> FsResult<()> {
                 return Err(Errno::EIO);
             }
             st.poll_and_retire();
-            bo.last_gfx_seq.load(Ordering::Acquire) <= st.gfx_completed_u64
-                && bo.last_sdma_seq.load(Ordering::Acquire) <= st.sdma_completed_u64
+            bo.uses
+                .lock()
+                .is_idle(st.gfx_completed_u64, st.sdma_completed_u64)
         };
         if done {
             return Ok(());
@@ -3090,6 +3138,8 @@ fn create_device(
             in_flight_sdma: Vec::new(),
             client_faults: BTreeMap::new(),
             total_faults: 0,
+            pipeline_syncs: 0,
+            ring_waits: 0,
         }),
     }))
 }
