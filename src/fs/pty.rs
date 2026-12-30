@@ -138,7 +138,7 @@ impl PtyDirectory {
                 slave_opened: false,
                 slave_count: 0,
                 input: VecDeque::new(),
-                input_paused: false,
+                quoted: false,
                 output: VecDeque::new(),
                 pending_echo: VecDeque::new(),
                 output_col: 0,
@@ -408,8 +408,8 @@ struct PtyState {
     slave_count: usize,
     input: VecDeque<InputByte>,
     raw_ready: VecDeque<InputByte>,
-    // Stop at one cooked record, leaving typeahead available to TCSETSF.
-    input_paused: bool,
+    // The last received byte quotes the next one (VLNEXT).
+    quoted: bool,
     output: VecDeque<u8>,
     // Finish a pending echo before processing later input or slave output.
     pending_echo: VecDeque<u8>,
@@ -421,19 +421,20 @@ impl PtyState {
     fn flush_input(&mut self) {
         self.input.clear();
         self.raw_ready.clear();
-        self.input_paused = false;
+        self.quoted = false;
         self.terminal.discipline.flush_input();
     }
 
     fn set_settings(&mut self, settings: Settings, flush: bool) {
         if flush {
             self.flush_input();
-        } else if self.settings.canonical() != settings.canonical() {
+        }
+        if self.settings.canonical() != settings.canonical() {
+            self.quoted = false;
             if settings.canonical() {
                 self.terminal
                     .discipline
                     .queue_record(self.raw_ready.drain(..).map(|byte| byte.value).collect());
-                self.input_paused = self.terminal.discipline.has_input();
             } else {
                 let arrived = now();
                 self.raw_ready.extend(
@@ -443,7 +444,6 @@ impl PtyState {
                         .into_iter()
                         .map(|value| InputByte { value, arrived }),
                 );
-                self.input_paused = false;
             }
         }
         if !settings.ixon() {
@@ -470,10 +470,7 @@ impl PtyState {
                 };
                 self.output.push_back(byte);
             }
-            if !self.pending_echo.is_empty()
-                || self.input_paused
-                || self.raw_ready.len() >= QUEUE_CAPACITY
-            {
+            if !self.pending_echo.is_empty() || self.ready() >= QUEUE_CAPACITY {
                 return;
             }
             let Some(byte) = self.input.pop_front() else {
@@ -486,7 +483,6 @@ impl PtyState {
                 self.terminal
                     .discipline
                     .input_canonical(value, &mut echo, self.settings.editing());
-                self.input_paused = self.terminal.discipline.has_input();
             } else {
                 self.raw_ready.push_back(InputByte { value, ..byte });
                 if self.settings.echo() {
@@ -509,7 +505,7 @@ impl PtyState {
         let arrived = now();
         let mut count = 0;
         for &byte in bytes.iter().take(QUEUE_CAPACITY) {
-            let literal = self.settings.canonical() && self.terminal.discipline.is_literal_next();
+            let literal = self.quoted;
             if !literal && self.settings.ixon() {
                 if self.settings.is_stop(byte) {
                     self.output_stopped = true;
@@ -525,8 +521,9 @@ impl PtyState {
                     self.output_stopped = false;
                 }
             }
+            let mapped = self.settings.map_input(byte);
             if !literal
-                && let Some(value) = self.settings.map_input(byte)
+                && let Some(value) = mapped
                 && let Some(sig) = self.settings.signal_for(value)
             {
                 self.output_stopped = false;
@@ -558,6 +555,9 @@ impl PtyState {
                     value: byte,
                     arrived,
                 });
+                if let Some(value) = mapped {
+                    self.quoted = !literal && self.settings.quotes_next(value);
+                }
             }
             count += 1;
         }
@@ -568,8 +568,13 @@ impl PtyState {
         Some(Ok(count))
     }
 
+    /// Processed input that the slave has not read yet.
+    fn ready(&self) -> usize {
+        self.raw_ready.len() + self.terminal.discipline.queued()
+    }
+
     fn input_space(&self) -> bool {
-        self.input.len() + self.raw_ready.len() < QUEUE_CAPACITY
+        self.input.len() + self.ready() < QUEUE_CAPACITY
     }
 
     fn master_events(&self) -> i16 {
@@ -593,7 +598,7 @@ impl PtyState {
         let mut events = 0;
         if self.terminal.permits_read(job) {
             if self.settings.canonical() {
-                self.prepare_canonical_read();
+                self.pump_input();
                 if self.terminal.discipline.has_input() {
                     events |= POLLIN;
                 }
@@ -606,17 +611,13 @@ impl PtyState {
             }
         }
         // Any single byte other than a mapped newline fits in one slot.
-        if self.pending_echo.is_empty() && self.output.len() < QUEUE_CAPACITY {
+        if !self.output_stopped
+            && self.pending_echo.is_empty()
+            && self.output.len() < QUEUE_CAPACITY
+        {
             events |= POLLOUT;
         }
         events
-    }
-
-    fn prepare_canonical_read(&mut self) {
-        if !self.terminal.discipline.has_input() {
-            self.input_paused = false;
-            self.pump_input();
-        }
     }
 
     fn master_read(&mut self, buffer: &mut [u8]) -> Option<FsResult<usize>> {
@@ -696,7 +697,7 @@ impl PtyMaster {
 
     pub(crate) fn out_queue_bytes(&self) -> FsResult<i32> {
         let state = self.pair.state.lock();
-        Ok((state.input.len() + state.raw_ready.len()).min(i32::MAX as usize) as i32)
+        Ok((state.input.len() + state.ready()).min(i32::MAX as usize) as i32)
     }
 }
 
@@ -877,7 +878,7 @@ impl PtySlave {
             return Err(Errno::EIO);
         }
         let n = if state.settings.canonical() {
-            state.prepare_canonical_read();
+            state.pump_input();
             state.terminal.discipline.queued_bytes()
         } else {
             state.pump_input();
@@ -1018,7 +1019,7 @@ impl Inode for PtySlave {
                     return finish(count);
                 }
                 let queued = state.input.len();
-                state.prepare_canonical_read();
+                state.pump_input();
                 let read = state.terminal.discipline.read(buffer);
                 if read.is_some() || state.input.len() != queued {
                     drop(state);

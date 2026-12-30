@@ -23,14 +23,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// Number of local virtual terminals (`/dev/tty1`..`/dev/tty6`).
 pub const NUM_VTS: usize = 6;
 
+/// Received bytes not processed yet. Interrupt handlers fill this queue, so
+/// its memory is reserved up front.
 #[cfg(host_model)]
 const RAW_CAPACITY: usize = 256;
 #[cfg(not(host_model))]
-const RAW_CAPACITY: usize = if cfg!(feature = "gpm") {
-    crate::drivers::tty::LINE_MAX
-} else {
-    1024
-};
+const RAW_CAPACITY: usize = 2 * crate::drivers::tty::LINE_MAX;
+/// Processed input waiting for a reader. With the received bytes, this is how
+/// much can be typed or pasted while a command runs.
+const READY_CAPACITY: usize = 32 * 1024;
+/// Echo held back while output is stopped.
+const ECHO_CAPACITY: usize = 4096;
 const SIGNAL_CAPACITY: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,7 +129,7 @@ impl PhysicalTtys {
 static SYSTEM: TerminalLock<Option<PhysicalTtys>> = TerminalLock::new(None);
 
 #[cfg(not(host_model))]
-static SIGNAL_WAIT: TerminalLock<WaitQueue> =
+static INPUT_WAIT: TerminalLock<WaitQueue> =
     TerminalLock::new(WaitQueue::new(crate::scheduler::CONSOLE_INTERRUPT_WAIT_ID));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,7 +177,10 @@ struct State {
     generation: u64,
     raw: VecDeque<InputByte>,
     raw_ready: VecDeque<InputByte>,
-    input_paused: bool,
+    /// The last received byte quotes the next one (`VLNEXT`).
+    quoted: bool,
+    /// Processed echo that is not on the terminal yet.
+    echo: Vec<u8>,
     output_col: usize,
     output_stopped: bool,
     #[cfg(not(host_model))]
@@ -189,7 +195,7 @@ impl State {
     fn flush_input(&mut self) {
         self.raw.clear();
         self.raw_ready.clear();
-        self.input_paused = false;
+        self.quoted = false;
         self.terminal.discipline.flush_input();
     }
 
@@ -200,6 +206,7 @@ impl State {
         self.clipboard.clear();
         self.signals.clear();
         self.output_stopped = false;
+        self.echo.clear();
         self.flush_input();
     }
 
@@ -214,12 +221,16 @@ impl State {
     fn set_settings(&mut self, settings: TermiosSettings, flush: bool) {
         if flush {
             self.flush_input();
-        } else if self.settings.canonical() != settings.canonical() {
+        } else {
+            // Input that already arrived belongs to the old settings.
+            self.pump();
+        }
+        if self.settings.canonical() != settings.canonical() {
+            self.quoted = false;
             if settings.canonical() {
                 self.terminal
                     .discipline
                     .queue_record(self.raw_ready.drain(..).map(|b| b.value).collect());
-                self.input_paused = self.terminal.discipline.has_input();
             } else {
                 let arrived = now();
                 self.raw_ready.extend(
@@ -229,7 +240,6 @@ impl State {
                         .into_iter()
                         .map(|value| InputByte { value, arrived }),
                 );
-                self.input_paused = false;
             }
         }
         if !settings.ixon() {
@@ -240,9 +250,9 @@ impl State {
     }
 
     /// Push a single byte from IRQ/input context (zero allocation).
-    /// Returns `true` if a job-control signal was queued for `signal_worker`.
+    /// Returns `true` if a job-control signal was queued for `input_worker`.
     fn push_input(&mut self, byte: u8, arrived: u64) -> bool {
-        let literal = self.settings.canonical() && self.terminal.discipline.is_literal_next();
+        let literal = self.quoted;
         if !literal && self.settings.ixon() {
             if self.settings.is_stop(byte) {
                 self.output_stopped = true;
@@ -256,8 +266,9 @@ impl State {
                 self.output_stopped = false;
             }
         }
+        let mapped = self.settings.map_input(byte);
         if !literal
-            && let Some(mapped) = self.settings.map_input(byte)
+            && let Some(mapped) = mapped
             && let Some(sig) = self.settings.signal_for(mapped)
             && let Some(job) = self.terminal.foreground
         {
@@ -285,6 +296,9 @@ impl State {
                 value: byte,
                 arrived,
             });
+            if let Some(mapped) = mapped {
+                self.quoted = !literal && self.settings.quotes_next(mapped);
+            }
         }
         false
     }
@@ -311,50 +325,70 @@ impl State {
         out
     }
 
-    fn pump_canonical(&mut self, echo_raw: &mut Vec<u8>) {
-        if !self.terminal.discipline.has_input() {
-            self.input_paused = false;
-        }
-        let settings = self.settings;
-        while !self.input_paused && !self.terminal.discipline.has_input() {
-            let Some(byte) = self.raw.pop_front() else {
-                break;
-            };
-            if let Some(value) = settings.map_input(byte.value) {
-                self.terminal
-                    .discipline
-                    .input_canonical(value, echo_raw, settings.editing());
-                self.input_paused = self.terminal.discipline.has_input();
-            }
-        }
+    /// Queued input that readers have not taken yet.
+    fn ready(&self) -> usize {
+        self.raw_ready.len() + self.terminal.discipline.queued()
     }
 
-    fn pump_raw(&mut self, echo_raw: &mut Vec<u8>) {
+    /// Edit, echo and queue received bytes. Bytes received after a signal
+    /// character wait until `input_worker` has delivered the signal.
+    fn pump(&mut self) {
+        if !self.signals.is_empty() {
+            return;
+        }
         let settings = self.settings;
-        while self.raw_ready.len() < RAW_CAPACITY {
+        let mut echo = Vec::new();
+        while self.ready() < READY_CAPACITY {
             let Some(byte) = self.raw.pop_front() else {
                 break;
             };
             let Some(value) = settings.map_input(byte.value) else {
                 continue;
             };
-            self.raw_ready.push_back(InputByte { value, ..byte });
-            if settings.echo() {
-                echo_raw.push(value);
+            if settings.canonical() {
+                self.terminal
+                    .discipline
+                    .input_canonical(value, &mut echo, settings.editing());
+            } else {
+                self.raw_ready.push_back(InputByte { value, ..byte });
+                if settings.echo() {
+                    echo.push(value);
+                }
             }
         }
+        self.queue_echo(&echo);
     }
 
-    fn poll_events(&mut self, job: Option<Job>, echo_raw: &mut Vec<u8>) -> i16 {
+    fn queue_echo(&mut self, bytes: &[u8]) {
+        if self.output_stopped && self.echo.len() >= ECHO_CAPACITY {
+            return;
+        }
+        let processed = self.format_output(bytes);
+        self.echo.extend_from_slice(&processed);
+    }
+
+    /// Whether `input_worker` has something to do. A program that reads raw
+    /// input without echo takes it itself, unless it falls behind.
+    #[cfg(not(host_model))]
+    fn needs_worker(&self) -> bool {
+        !self.signals.is_empty()
+            || (!self.output_stopped && !self.echo.is_empty())
+            || (!self.raw.is_empty()
+                && self.ready() < READY_CAPACITY
+                && (self.settings.canonical()
+                    || self.settings.echo()
+                    || self.raw.len() >= RAW_CAPACITY / 2))
+    }
+
+    fn poll_events(&mut self, job: Option<Job>) -> i16 {
         let mut events = 0;
         if self.terminal.permits_read(job) && self.signals.is_empty() {
+            self.pump();
             if self.settings.canonical() {
-                self.pump_canonical(echo_raw);
                 if self.terminal.discipline.has_input() {
                     events |= POLLIN;
                 }
             } else {
-                self.pump_raw(echo_raw);
                 let (minimum, interval) = self.settings.read_timing();
                 let threshold = if interval == 0 { minimum.max(1) } else { 1 };
                 if self.raw_ready.len() >= threshold {
@@ -396,8 +430,9 @@ impl PhysicalTty {
                 window: initial_window(backend),
                 generation: 0,
                 raw: VecDeque::with_capacity(RAW_CAPACITY),
-                raw_ready: VecDeque::with_capacity(RAW_CAPACITY),
-                input_paused: false,
+                raw_ready: VecDeque::new(),
+                quoted: false,
+                echo: Vec::new(),
                 output_col: 0,
                 output_stopped: false,
                 #[cfg(not(host_model))]
@@ -471,55 +506,57 @@ impl PhysicalTty {
     }
 
     /// Write raw bytes (already post-processed by `OPOST`) to the physical backend.
+    /// Returns what the terminal emulator answers, which is input to queue.
     #[cfg(not(host_model))]
-    fn write_processed(&self, bytes: &[u8]) {
+    fn write_processed(&self, bytes: &[u8]) -> Vec<u8> {
         use crate::drivers::console;
         if bytes.is_empty() {
-            return;
+            return Vec::new();
         }
-        let text = alloc::string::String::from_utf8_lossy(bytes);
         #[cfg(feature = "boot-test")]
         crate::boot_test::capture_terminal(bytes);
-        match self.backend {
-            Backend::Shared => {
-                console::write_serial(format_args!("{text}"));
-                self.feed_vt(bytes);
-            }
-            Backend::Serial => console::write_serial(format_args!("{text}")),
-            Backend::Display(_) => self.feed_vt(bytes),
+        if matches!(self.backend, Backend::Shared | Backend::Serial) {
+            console::write_serial_bytes(bytes);
         }
+        self.feed_vt(bytes)
     }
 
     #[cfg(not(host_model))]
-    fn feed_vt(&self, bytes: &[u8]) {
+    fn feed_vt(&self, bytes: &[u8]) -> Vec<u8> {
         let Some(vt_lock) = &self.vt else {
-            return;
+            return Vec::new();
         };
-        let responses = {
-            let mut vt = vt_lock.lock();
-            vt.write_bytes(bytes);
-            let replies = vt.take_responses();
-            if self.is_visible() {
-                crate::drivers::console::render_vt(&mut vt);
-            }
-            replies
-        };
-        if !responses.is_empty() {
-            let arrived = now();
-            self.state.lock().push_input_slice(&responses, arrived);
+        let mut vt = vt_lock.lock();
+        vt.write_bytes(bytes);
+        let replies = vt.take_responses();
+        if self.is_visible() {
+            crate::drivers::console::render_vt(&mut vt);
+        }
+        replies
+    }
+
+    #[cfg(not(host_model))]
+    fn queue_replies(&self, replies: &[u8]) {
+        if !replies.is_empty() {
+            self.state.lock().push_input_slice(replies, now());
             wake_io();
         }
     }
 
-    fn write_echo_raw(&self, echo_raw: &[u8]) {
-        if echo_raw.is_empty() {
+    /// Put pending echo on the terminal, unless output is stopped. Holding
+    /// the state keeps echo in the order of the input.
+    fn flush_echo(&self, state: &mut State) {
+        if state.output_stopped || state.echo.is_empty() {
             return;
         }
-        let processed = self.state.lock().format_output(echo_raw);
+        let echo = core::mem::take(&mut state.echo);
         #[cfg(host_model)]
-        self.state.lock().output.extend_from_slice(&processed);
+        state.output.extend_from_slice(&echo);
         #[cfg(not(host_model))]
-        self.write_processed(&processed);
+        {
+            let replies = self.write_processed(&echo);
+            state.push_input_slice(&replies, now());
+        }
     }
 }
 
@@ -596,6 +633,7 @@ impl ConsoleFile {
         let mut state = self.tty.state.lock();
         self.check(&state)?;
         state.set_settings(settings, flush);
+        self.tty.flush_echo(&mut state);
         drop(state);
         wake_io();
         Ok(())
@@ -605,8 +643,12 @@ impl ConsoleFile {
         let mut state = self.tty.state.lock();
         self.check(&state)?;
         match queue {
-            TCIFLUSH | TCIOFLUSH => state.flush_input(),
-            TCOFLUSH => {}
+            TCIFLUSH => state.flush_input(),
+            TCOFLUSH => state.echo.clear(),
+            TCIOFLUSH => {
+                state.flush_input();
+                state.echo.clear();
+            }
             _ => return Err(Errno::EINVAL),
         }
         drop(state);
@@ -623,25 +665,22 @@ impl ConsoleFile {
             2 | 3 => {}                        // TCIOFF / TCION
             _ => return Err(Errno::EINVAL),
         }
+        self.tty.flush_echo(&mut state);
         drop(state);
         wake_io();
         Ok(())
     }
 
     pub(crate) fn in_queue_bytes(&self) -> FsResult<i32> {
-        let mut echo_raw = Vec::new();
-        let n = {
-            let mut state = self.tty.state.lock();
-            self.check(&state)?;
-            if state.settings.canonical() {
-                state.pump_canonical(&mut echo_raw);
-                state.terminal.discipline.queued_bytes()
-            } else {
-                state.pump_raw(&mut echo_raw);
-                state.raw_ready.len()
-            }
+        let mut state = self.tty.state.lock();
+        self.check(&state)?;
+        state.pump();
+        self.tty.flush_echo(&mut state);
+        let n = if state.settings.canonical() {
+            state.terminal.discipline.queued_bytes()
+        } else {
+            state.raw_ready.len()
         };
-        self.tty.write_echo_raw(&echo_raw);
         Ok(n.min(i32::MAX as usize) as i32)
     }
 
@@ -725,94 +764,93 @@ impl ConsoleFile {
         }
 
         wait_read(nonblocking, || {
-            let mut echo_raw = Vec::new();
-            let outcome = {
-                let mut state = self.tty.state.lock();
-                if let Err(err) = self.check(&state) {
+            let mut state = self.tty.state.lock();
+            if let Err(err) = self.check(&state) {
+                return ControlFlow::Break(Err(err));
+            }
+            let job = current_job();
+            if !state.terminal.permits_read(job) {
+                if count != 0 {
+                    return ControlFlow::Break(Ok(count));
+                }
+                #[cfg(not(host_model))]
+                if let Some(caller_job) = job
+                    && state.terminal.is_background_same_session(job)
+                {
+                    drop(state);
+                    let err = super::terminal::background_job_control(
+                        caller_job,
+                        crate::process::signals::SIGTTIN,
+                    );
                     return ControlFlow::Break(Err(err));
                 }
-                let job = current_job();
-                if !state.terminal.permits_read(job) {
+                return ControlFlow::Break(Err(Errno::EIO));
+            }
+            let interrupted = state.terminal.take_interrupted_read(job);
+            #[cfg(not(host_model))]
+            let interrupted = interrupted && crate::scheduler::sigint_ignored();
+            #[cfg(not(host_model))]
+            let sig_pending = crate::scheduler::signal_pending();
+            #[cfg(host_model)]
+            let sig_pending = false;
+            if sig_pending || interrupted {
+                return if count != 0 {
+                    ControlFlow::Break(Ok(count))
+                } else {
+                    ControlFlow::Break(Err(Errno::EINTR))
+                };
+            }
+            state.pump();
+            self.tty.flush_echo(&mut state);
+            if !state.signals.is_empty() {
+                ControlFlow::Continue(None)
+            } else if state.settings.canonical() {
+                if count != 0 {
+                    ControlFlow::Break(Ok(count))
+                } else {
+                    match state.terminal.discipline.read(buffer) {
+                        Some(n) => ControlFlow::Break(Ok(n)),
+                        None if nonblocking => ControlFlow::Break(Err(Errno::EAGAIN)),
+                        None => ControlFlow::Continue(None),
+                    }
+                }
+            } else {
+                let current = state.settings.read_timing();
+                if timing != Some(current) {
                     if count != 0 {
                         return ControlFlow::Break(Ok(count));
                     }
-                    #[cfg(not(host_model))]
-                    if let Some(caller_job) = job
-                        && state.terminal.is_background_same_session(job)
-                    {
-                        drop(state);
-                        let err = super::terminal::background_job_control(
-                            caller_job,
-                            crate::process::signals::SIGTTIN,
-                        );
-                        return ControlFlow::Break(Err(err));
+                    if timing.is_some() {
+                        started = now();
                     }
-                    return ControlFlow::Break(Err(Errno::EIO));
+                    timer = Some(ReadTimer::new(started, buffer.len(), current));
+                    timing = Some(current);
                 }
-                let interrupted = state.terminal.take_interrupted_read(job);
-                #[cfg(not(host_model))]
-                let sig_pending = crate::scheduler::signal_pending();
-                #[cfg(host_model)]
-                let sig_pending = false;
-                if sig_pending || interrupted {
-                    return if count != 0 {
-                        ControlFlow::Break(Ok(count))
-                    } else {
-                        ControlFlow::Break(Err(Errno::EINTR))
+                let timer = timer.as_mut().expect("raw read has timer state");
+                while count < buffer.len() {
+                    if state.raw_ready.is_empty() && !state.raw.is_empty() {
+                        state.pump();
+                        self.tty.flush_echo(&mut state);
+                    }
+                    let Some(byte) = state.raw_ready.front() else {
+                        break;
                     };
-                }
-                if !state.signals.is_empty() {
-                    ControlFlow::Continue(None)
-                } else if state.settings.canonical() {
-                    if count != 0 {
-                        ControlFlow::Break(Ok(count))
-                    } else {
-                        state.pump_canonical(&mut echo_raw);
-                        match state.terminal.discipline.read(buffer) {
-                            Some(n) => ControlFlow::Break(Ok(n)),
-                            None if nonblocking => ControlFlow::Break(Err(Errno::EAGAIN)),
-                            None => ControlFlow::Continue(None),
-                        }
+                    if !nonblocking && !timer.accepts(byte.arrived) {
+                        break;
                     }
+                    buffer[count] = byte.value;
+                    timer.received(byte.arrived);
+                    state.raw_ready.pop_front();
+                    count += 1;
+                }
+                if nonblocking && count == 0 {
+                    ControlFlow::Break(Err(Errno::EAGAIN))
+                } else if nonblocking || timer.complete(now(), count) {
+                    ControlFlow::Break(Ok(count))
                 } else {
-                    let current = state.settings.read_timing();
-                    if timing != Some(current) {
-                        if count != 0 {
-                            return ControlFlow::Break(Ok(count));
-                        }
-                        if timing.is_some() {
-                            started = now();
-                        }
-                        timer = Some(ReadTimer::new(started, buffer.len(), current));
-                        timing = Some(current);
-                    }
-                    let timer = timer.as_mut().expect("raw read has timer state");
-                    while count < buffer.len() {
-                        if state.raw_ready.is_empty() && !state.raw.is_empty() {
-                            state.pump_raw(&mut echo_raw);
-                        }
-                        let Some(byte) = state.raw_ready.front() else {
-                            break;
-                        };
-                        if !nonblocking && !timer.accepts(byte.arrived) {
-                            break;
-                        }
-                        buffer[count] = byte.value;
-                        timer.received(byte.arrived);
-                        state.raw_ready.pop_front();
-                        count += 1;
-                    }
-                    if nonblocking && count == 0 {
-                        ControlFlow::Break(Err(Errno::EAGAIN))
-                    } else if nonblocking || timer.complete(now(), count) {
-                        ControlFlow::Break(Ok(count))
-                    } else {
-                        ControlFlow::Continue(timer.deadline)
-                    }
+                    ControlFlow::Continue(timer.deadline)
                 }
-            };
-            self.tty.write_echo_raw(&echo_raw);
-            outcome
+            }
         })
     }
 
@@ -859,6 +897,7 @@ impl ConsoleFile {
         let processed = {
             let mut state = self.tty.state.lock();
             self.check(&state)?;
+            self.tty.flush_echo(&mut state);
             state.format_output(bytes)
         };
         #[cfg(host_model)]
@@ -867,7 +906,8 @@ impl ConsoleFile {
         }
         #[cfg(not(host_model))]
         {
-            self.tty.write_processed(&processed);
+            let replies = self.tty.write_processed(&processed);
+            self.tty.queue_replies(&replies);
         }
         Ok(bytes.len())
     }
@@ -890,7 +930,7 @@ impl Terminal for ConsoleFile {
             use core::sync::atomic::AtomicBool;
             static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
             if !WORKER_STARTED.swap(true, Ordering::Relaxed) {
-                crate::scheduler::spawn_kernel_task(signal_worker, "terminal-signal");
+                crate::scheduler::spawn_kernel_task(input_worker, "terminal-input");
             }
             wake_io();
         }
@@ -938,15 +978,12 @@ impl Inode for ConsoleFile {
         let job = crate::scheduler::current_job();
         #[cfg(host_model)]
         let job = None;
-        let mut echo_raw = Vec::new();
-        let events = {
-            let mut state = self.tty.state.lock();
-            if self.check(&state).is_err() {
-                return POLLHUP;
-            }
-            state.poll_events(job, &mut echo_raw)
-        };
-        self.tty.write_echo_raw(&echo_raw);
+        let mut state = self.tty.state.lock();
+        if self.check(&state).is_err() {
+            return POLLHUP;
+        }
+        let events = state.poll_events(job);
+        self.tty.flush_echo(&mut state);
         events
     }
 
@@ -999,10 +1036,15 @@ pub(crate) fn push_input_slice(backend: Backend, bytes: &[u8]) {
         {
             crate::drivers::console::render_vt(&mut vt);
         }
-        let signaled = tty.state.lock().push_input_slice(bytes, now());
-        if signaled {
-            crate::scheduler::wake_one(&SIGNAL_WAIT);
-        } else {
+        let (signaled, work) = {
+            let mut state = tty.state.lock();
+            let signaled = state.push_input_slice(bytes, now());
+            (signaled, state.needs_worker())
+        };
+        if work {
+            crate::scheduler::wake_one(&INPUT_WAIT);
+        }
+        if !signaled {
             wake_io();
         }
     }
@@ -1058,7 +1100,8 @@ pub(crate) fn write_kernel_log(text: &str) -> bool {
     let Some(tty) = tty.filter(|tty| tty.vt.is_some()) else {
         return false;
     };
-    tty.feed_vt(text.replace('\n', "\r\n").as_bytes());
+    let replies = tty.feed_vt(text.replace('\n', "\r\n").as_bytes());
+    tty.queue_replies(&replies);
     true
 }
 
@@ -1101,7 +1144,9 @@ pub(crate) fn mouse_input(update: impl FnOnce(&mut Vec<u8>) -> bool) {
             for &value in clipboard.iter() {
                 raw.push_back(InputByte { value, arrived });
             }
+            state.quoted = false;
             drop(state);
+            crate::scheduler::wake_one(&INPUT_WAIT);
             wake_io();
         }
     }
@@ -1162,55 +1207,47 @@ pub(crate) fn input_lock_masks_interrupts() -> bool {
     !crate::arch::x86_64::cpu::interrupts_enabled()
 }
 
+/// Echo input as it arrives, even while no program reads it, and deliver the
+/// signals typed on physical terminals.
 #[cfg(not(host_model))]
-fn signal_worker() -> ! {
+fn input_worker() -> ! {
     let ttys = SYSTEM.lock().clone().expect("devfs has physical terminals");
     let endpoints = ttys.endpoints();
     loop {
-        crate::scheduler::wait_event(&SIGNAL_WAIT, || {
-            endpoints
-                .iter()
-                .any(|tty| !tty.state.lock().signals.is_empty())
+        crate::scheduler::wait_event(&INPUT_WAIT, || {
+            endpoints.iter().any(|tty| tty.state.lock().needs_worker())
         });
         for tty in &endpoints {
-            let (event, echo) = {
-                let state = tty.state.lock();
-                (state.signals.front().copied(), state.terminal.echo())
-            };
-            let Some(event) = event else { continue };
-            // Keep readers asleep until the signal echo is written.
-            if echo {
-                let echo_bytes: [u8; 3] = if event.echo_ctl && event.echo_byte < 32 {
-                    [b'^', event.echo_byte + 64, b'\n']
-                } else if event.echo_ctl && event.echo_byte == 127 {
-                    *b"^?\n"
-                } else {
-                    [event.echo_byte, b'\n', 0]
-                };
-                let slice = if echo_bytes[2] == 0 {
-                    &echo_bytes[..2]
-                } else {
-                    &echo_bytes[..3]
-                };
-                tty.write_echo_raw(slice);
-            }
             let mut state = tty.state.lock();
-            if state.signals.front() != Some(&event) {
+            if !state.needs_worker() {
                 continue;
             }
-            state.signals.pop_front();
-            if state.generation == event.generation
-                && state
-                    .terminal
-                    .foreground
-                    .is_some_and(|job| job.session == event.job.session)
-            {
-                if !event.noflsh {
-                    state.terminal.interrupt(event.job);
+            // Readers sleep until the signal is echoed and delivered.
+            if let Some(event) = state.signals.front().copied() {
+                if state.terminal.echo() {
+                    if event.echo_ctl && (event.echo_byte < 32 || event.echo_byte == 127) {
+                        state.queue_echo(&[b'^', event.echo_byte ^ 64, b'\n']);
+                    } else {
+                        state.queue_echo(&[event.echo_byte, b'\n']);
+                    }
+                    tty.flush_echo(&mut state);
                 }
-                // Serialize signal delivery against renewal of this terminal.
-                crate::scheduler::signal_group(event.job, event.signal);
+                state.signals.pop_front();
+                if state.generation == event.generation
+                    && state
+                        .terminal
+                        .foreground
+                        .is_some_and(|job| job.session == event.job.session)
+                {
+                    if !event.noflsh {
+                        state.terminal.interrupt(event.job);
+                    }
+                    // Serialize signal delivery against renewal of this terminal.
+                    crate::scheduler::signal_group(event.job, event.signal);
+                }
             }
+            state.pump();
+            tty.flush_echo(&mut state);
             drop(state);
             wake_io();
         }
@@ -1385,6 +1422,65 @@ mod tests {
             screen.with_terminal(|tty| tty.foreground(screen_job)),
             Ok(screen_job.group)
         );
+    }
+
+    #[test]
+    fn typeahead_survives_a_busy_reader_and_keeps_its_order() {
+        let devices = DevFs::with_terminals(false, false, true);
+        let serial = file(&devices, "ttyS0");
+        let port = as_console(&serial);
+        let mut state = port.tty.state.lock();
+        // Lines typed while nothing reads are all echoed and kept.
+        let line = b"echo a line that is pasted while a command runs\n";
+        let lines = READY_CAPACITY / line.len();
+        for _ in 0..lines {
+            assert!(!state.push_input_slice(line, 0));
+            state.pump();
+            port.tty.flush_echo(&mut state);
+        }
+        assert_eq!(state.output.len(), lines * (line.len() + 1));
+        // Readers bound what is kept.
+        for _ in 0..100 {
+            state.push_input_slice(line, 0);
+            state.pump();
+        }
+        assert!(state.ready() < READY_CAPACITY + line.len());
+        assert!(state.raw.len() <= RAW_CAPACITY);
+        state.flush_input();
+        assert_eq!(state.ready(), 0);
+
+        // Echo waits while output is stopped, in order, and TCOFLUSH drops it.
+        state.echo.clear();
+        state.output.clear();
+        state.push_input_slice(b"\x13ab", 0);
+        state.pump();
+        port.tty.flush_echo(&mut state);
+        assert!(state.output.is_empty());
+        state.push_input_slice(b"\x11c", 0);
+        state.pump();
+        port.tty.flush_echo(&mut state);
+        assert_eq!(state.output, b"abc");
+    }
+
+    #[test]
+    fn quoted_control_characters_in_a_burst_do_not_signal() {
+        let devices = DevFs::with_terminals(false, false, true);
+        let serial = file(&devices, "ttyS0");
+        let port = as_console(&serial);
+        let job = Job {
+            session: ProcessId(2),
+            group: ProcessId(2),
+        };
+        port.attach_controlling(job.session, job).unwrap();
+        // Nothing processes the bytes between ^V and the ones it quotes.
+        port.feed_input(b"a\x16\x03\x16\x16\x16\x13b\n");
+        assert!(port.tty.state.lock().signals.is_empty());
+        assert!(!port.tty.state.lock().output_stopped);
+        let mut buffer = [0; 16];
+        assert_eq!(port.read_as(&mut buffer, false, || Some(job)), Ok(6));
+        assert_eq!(&buffer[..6], b"a\x03\x16\x13b\n");
+        port.feed_input(b"\x16\x03\x03");
+        assert_eq!(port.tty.state.lock().signals.len(), 1);
     }
 
     #[test]

@@ -1132,7 +1132,7 @@ fn termios_stty_and_pty_ioctls_roundtrip() {
 }
 
 #[test]
-fn termios_echo_control_flushes_typeahead_without_echoing_it() {
+fn termios_echo_control_applies_to_later_input() {
     use crate::fs::devfs::ConsoleFile;
 
     let world = World::new();
@@ -1141,7 +1141,8 @@ fn termios_echo_control_flushes_typeahead_without_echoing_it() {
     let device = file.inode.as_any().downcast_ref::<ConsoleFile>().unwrap();
     device.feed_input(b"sae\ntypeahead\n");
     assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 4);
-    assert_eq!(device.take_output(), b"sae\r\n");
+    // Typeahead is echoed as it arrives, and TCSETSF still discards it.
+    assert_eq!(device.take_output(), b"sae\r\ntypeahead\r\n");
 
     let off = world.put(400, &abi::terminal_termios(false));
     assert_eq!(world.call(IOCTL, &[console, abi::TCSETSF, off]), 0);
@@ -1160,7 +1161,10 @@ fn termios_echo_control_flushes_typeahead_without_echoing_it() {
     device.feed_input(b"kept\n");
     assert_eq!(world.call(IOCTL, &[console, abi::TCSETS, on]), 0);
     assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 5);
-    assert_eq!(device.take_output(), b"kept\r\n");
+    assert!(device.take_output().is_empty(), "it was typed without echo");
+    device.feed_input(b"shown\n");
+    assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 6);
+    assert_eq!(device.take_output(), b"shown\r\n");
 }
 
 #[test]

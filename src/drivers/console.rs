@@ -320,6 +320,19 @@ pub(crate) fn write_serial(args: fmt::Arguments) {
     let _ = args;
 }
 
+/// Send terminal output to the serial port exactly as written.
+pub(crate) fn write_serial_bytes(bytes: &[u8]) {
+    #[cfg(feature = "serial")]
+    {
+        let port = SERIAL1.lock();
+        for &byte in bytes {
+            port.write_byte(byte);
+        }
+    }
+    #[cfg(not(feature = "serial"))]
+    let _ = bytes;
+}
+
 pub fn _print(args: fmt::Arguments) {
     write_display(args);
     write_serial(args);

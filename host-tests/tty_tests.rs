@@ -134,9 +134,7 @@ fn echoctl_vlnext_vreprint_and_veol() {
     echo.clear();
     tty.input_canonical(b'x', &mut echo, ctrl);
     tty.input_canonical(0x16, &mut echo, ctrl);
-    assert!(tty.is_literal_next());
     tty.input_canonical(0x15, &mut echo, ctrl);
-    assert!(!tty.is_literal_next());
     tty.input_canonical(b'\n', &mut echo, ctrl);
     assert_eq!(tty.read(&mut buf), Some(3));
     assert_eq!(&buf[..3], b"x\x15\n");

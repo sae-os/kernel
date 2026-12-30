@@ -143,6 +143,14 @@ impl Settings {
         }
     }
 
+    /// Whether `value` quotes the byte after it (`VLNEXT`).
+    pub(crate) fn quotes_next(self, value: u8) -> bool {
+        self.canonical()
+            && self.local & IEXTEN != 0
+            && self.chars[15] != 0
+            && value == self.chars[15]
+    }
+
     pub(crate) fn map_input(self, mut byte: u8) -> Option<u8> {
         if self.input & ISTRIP != 0 {
             byte &= 0x7f;

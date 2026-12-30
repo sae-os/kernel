@@ -72,6 +72,8 @@ pub struct LineDiscipline {
     /// so erasing takes back exactly what was drawn.
     widths: Vec<u8>,
     ready: VecDeque<Record>,
+    /// Unread bytes in `ready`, with an end of file counted as one.
+    queued: usize,
     echo_enabled: bool,
     /// `VLNEXT` (`^V`) was pressed: quote the very next input byte literally.
     pending_literal: bool,
@@ -89,6 +91,7 @@ impl LineDiscipline {
             line: Vec::new(),
             widths: Vec::new(),
             ready: VecDeque::new(),
+            queued: 0,
             echo_enabled: true,
             pending_literal: false,
         }
@@ -102,15 +105,25 @@ impl LineDiscipline {
         self.echo_enabled = enabled;
     }
 
-    pub fn is_literal_next(&self) -> bool {
-        self.pending_literal
-    }
-
     pub fn flush_input(&mut self) {
         self.line.clear();
         self.widths.clear();
         self.ready.clear();
+        self.queued = 0;
         self.pending_literal = false;
+    }
+
+    /// How much completed input waits for a reader, to bound typeahead.
+    pub(crate) fn queued(&self) -> usize {
+        self.queued
+    }
+
+    fn push_record(&mut self, record: Record) {
+        self.queued += match &record {
+            Record::Line(line, _) => line.len(),
+            Record::EndOfFile => 1,
+        };
+        self.ready.push_back(record);
     }
 
     /// Whether `read` has something to return.
@@ -161,7 +174,7 @@ impl LineDiscipline {
         let line = core::mem::take(&mut self.line);
         self.widths.clear();
         self.pending_literal = false;
-        self.ready.push_back(Record::Line(line, 0));
+        self.push_record(Record::Line(line, 0));
     }
 
     fn echo_byte(byte: u8, echo_ctl: bool, echo: &mut Vec<u8>) -> u8 {
@@ -306,7 +319,7 @@ impl LineDiscipline {
                 }
             }
             _ if matches(controls.eof) && self.line.is_empty() => {
-                self.ready.push_back(Record::EndOfFile);
+                self.push_record(Record::EndOfFile);
             }
             _ if matches(controls.eof) => self.complete(),
             _ => self.push_text(byte, echo, controls),
@@ -320,6 +333,7 @@ impl LineDiscipline {
                 bytes.extend_from_slice(&line[consumed..]);
             }
         }
+        self.queued = 0;
         bytes.append(&mut self.line);
         self.widths.clear();
         self.pending_literal = false;
@@ -328,7 +342,7 @@ impl LineDiscipline {
 
     pub(crate) fn queue_record(&mut self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
-            self.ready.push_back(Record::Line(bytes, 0));
+            self.push_record(Record::Line(bytes, 0));
         }
     }
 
@@ -339,12 +353,14 @@ impl LineDiscipline {
         match self.ready.front_mut()? {
             Record::EndOfFile => {
                 self.ready.pop_front();
+                self.queued -= 1;
                 Some(0)
             }
             Record::Line(line, consumed) => {
                 let count = (line.len() - *consumed).min(buffer.len());
                 buffer[..count].copy_from_slice(&line[*consumed..*consumed + count]);
                 *consumed += count;
+                self.queued -= count;
                 if *consumed == line.len() {
                     self.ready.pop_front();
                 }

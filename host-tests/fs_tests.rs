@@ -1273,6 +1273,31 @@ fn pty_pair_limit_and_replacement() {
 }
 
 #[test]
+fn pty_quotes_a_burst_and_reports_stopped_output() {
+    use crate::fs::readiness::POLLOUT;
+
+    let (vfs, files) = setup();
+    let master = vfs.open(&files, "/dev/ptmx", RW).unwrap();
+    let slave = vfs
+        .open(&files, &pty_path(&files, master, true), RW)
+        .unwrap();
+    let mut buffer = [0; 64];
+    // One write holds ^V and the characters it quotes.
+    let typed = b"a\x16\x03\x16\x13b\n";
+    assert_eq!(vfs.write(&files, master, typed), Ok(typed.len()));
+    assert_eq!(vfs.read(&files, slave, &mut buffer), Ok(5));
+    assert_eq!(&buffer[..5], b"a\x03\x13b\n");
+
+    let inode = files.get(slave).unwrap().inode.clone();
+    assert_ne!(inode.poll_events() & POLLOUT, 0);
+    assert_eq!(vfs.write(&files, master, b"\x13"), Ok(1));
+    assert_eq!(inode.poll_events() & POLLOUT, 0);
+    assert_eq!(vfs.write(&files, slave, b"held"), Err(Errno::EAGAIN));
+    assert_eq!(vfs.write(&files, master, b"\x11"), Ok(1));
+    assert_ne!(inode.poll_events() & POLLOUT, 0);
+}
+
+#[test]
 fn pty_canonical_echo_flush_and_session_isolation() {
     use crate::fs::pty::PtySlave;
     use crate::fs::terminal::Terminal;
@@ -1297,7 +1322,7 @@ fn pty_canonical_echo_flush_and_session_isolation() {
     assert_eq!(&buffer[..3], b"ab\n");
     terminal.set_echo(false, true).unwrap();
     assert_eq!(vfs.read(&files, slave, &mut buffer), Err(Errno::EAGAIN));
-    let echo = b"az\x08 \x08b\r\n";
+    let echo = b"az\x08 \x08b\r\ndiscard me\r\n";
     assert_eq!(vfs.read(&files, master, &mut buffer), Ok(echo.len()));
     assert_eq!(&buffer[..echo.len()], echo);
     assert_eq!(
