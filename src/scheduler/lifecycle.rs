@@ -353,10 +353,11 @@ pub fn set_current_signal_mask(mask: u64) -> u64 {
     })
 }
 
+/// The mask of a `pselect` or `epoll_pwait`, until the return to user mode.
 pub fn set_wait_signal_mask(mask: u64) {
     with_scheduler(|scheduler| {
-        let current = scheduler.current().expect("pselect without a current task");
-        let task = scheduler.task_mut(current).expect("pselect task");
+        let current = scheduler.current().expect("wait without a current task");
+        let task = scheduler.task_mut(current).expect("waiting task");
         debug_assert!(task.saved_wait_mask.is_none());
         task.saved_wait_mask = Some(task.signal_mask);
         task.signal_mask = crate::process::signals::sanitize_mask(mask);

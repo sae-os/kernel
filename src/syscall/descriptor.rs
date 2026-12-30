@@ -473,28 +473,23 @@ pub(super) fn epoll_wait<M: UserMemory>(
     Ok(ready.len() as u64)
 }
 
+/// As for `pselect`, the temporary mask stays until a signal it lets through
+/// has its handler.
 pub(super) fn epoll_pwait<M: UserMemory>(
     ctx: &Context<'_, M>,
     args: [u64; 6],
 ) -> FsResult<u64> {
     let [epfd, events_ptr, maxevents, timeout_ms, sigmask_ptr, sigsetsize] = args;
-    let saved_mask = if sigmask_ptr != 0 {
+    if sigmask_ptr != 0 {
         if sigsetsize != 8 {
             return Err(Errno::EINVAL);
         }
-        let mut mask_bytes = [0u8; 8];
-        ctx.memory.read(sigmask_ptr, &mut mask_bytes)?;
-        let old = ctx.process.signal_mask();
-        ctx.process.set_signal_mask(u64::from_le_bytes(mask_bytes));
-        Some(old)
-    } else {
-        None
-    };
-    let res = epoll_wait(ctx, epfd, events_ptr, maxevents as i32, timeout_ms as i32);
-    if let Some(old) = saved_mask {
-        ctx.process.set_signal_mask(old);
+        let mut mask = [0u8; 8];
+        ctx.memory.read(sigmask_ptr, &mut mask)?;
+        #[cfg(not(host_model))]
+        crate::scheduler::set_wait_signal_mask(u64::from_le_bytes(mask));
     }
-    res
+    epoll_wait(ctx, epfd, events_ptr, maxevents as i32, timeout_ms as i32)
 }
 
 pub(super) fn timerfd_create<M: UserMemory>(
