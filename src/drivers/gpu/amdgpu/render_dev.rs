@@ -783,7 +783,10 @@ fn gpu_event_count() -> u32 {
     ih::delivery_count().wrapping_add(SOFT_SIGNALS.load(Ordering::Acquire))
 }
 
+/// Returns whether to check again, or `false` after the deadline.
 fn wait_for_gpu_event(seen_events: u32, deadline_ns: Option<u64>) -> FsResult<bool> {
+    // Check again after a while, in case an interrupt got lost.
+    let tick = crate::time::now_ns().saturating_add(1_000_000);
     crate::scheduler::wait_io(|| {
         if gpu_event_count() != seen_events {
             return ControlFlow::Break(Ok(true));
@@ -792,17 +795,13 @@ fn wait_for_gpu_event(seen_events: u32, deadline_ns: Option<u64>) -> FsResult<bo
             return ControlFlow::Break(Err(Errno::EINTR));
         }
         let now = crate::time::now_ns();
-        if let Some(d) = deadline_ns
-            && now >= d
-        {
+        if deadline_ns.is_some_and(|deadline| now >= deadline) {
             return ControlFlow::Break(Ok(false));
         }
-        let tick = now.saturating_add(1_000_000);
-        let next = match deadline_ns {
-            Some(d) => d.min(tick),
-            None => tick,
-        };
-        ControlFlow::Continue(Some(next))
+        if now >= tick {
+            return ControlFlow::Break(Ok(true));
+        }
+        ControlFlow::Continue(Some(deadline_ns.map_or(tick, |deadline| deadline.min(tick))))
     })
 }
 
