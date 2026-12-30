@@ -591,23 +591,23 @@ impl PtyState {
         events
     }
 
-    fn slave_events(&mut self, job: Option<Job>) -> i16 {
+    /// Input counts for a background process as well. Its read then fails or
+    /// stops it, and a shell that lost the terminal takes it back.
+    fn slave_events(&mut self) -> i16 {
         if !self.master_open {
             return POLLIN | POLLHUP;
         }
         let mut events = 0;
-        if self.terminal.permits_read(job) {
-            if self.settings.canonical() {
-                self.pump_input();
-                if self.terminal.discipline.has_input() {
-                    events |= POLLIN;
-                }
-            } else {
-                let (minimum, interval) = self.settings.read_timing();
-                let threshold = if interval == 0 { minimum.max(1) } else { 1 };
-                if self.raw_ready.len() >= threshold {
-                    events |= POLLIN;
-                }
+        if self.settings.canonical() {
+            self.pump_input();
+            if self.terminal.discipline.has_input() {
+                events |= POLLIN;
+            }
+        } else {
+            let (minimum, interval) = self.settings.read_timing();
+            let threshold = if interval == 0 { minimum.max(1) } else { 1 };
+            if self.raw_ready.len() >= threshold {
+                events |= POLLIN;
             }
         }
         // Any single byte other than a mapped newline fits in one slot.
@@ -959,10 +959,9 @@ impl Inode for PtySlave {
     }
 
     fn poll_events(&self) -> i16 {
-        let job = current_job();
         let mut state = self.0.state.lock();
         let previous = state.input.len();
-        let result = state.slave_events(job);
+        let result = state.slave_events();
         if state.input.len() != previous {
             drop(state);
             wake_io();

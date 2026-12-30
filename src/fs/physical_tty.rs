@@ -380,9 +380,11 @@ impl State {
                     || self.raw.len() >= RAW_CAPACITY / 2))
     }
 
-    fn poll_events(&mut self, job: Option<Job>) -> i16 {
+    /// Input counts for a background process as well. Its read then fails or
+    /// stops it, and a shell that lost the terminal takes it back.
+    fn poll_events(&mut self) -> i16 {
         let mut events = 0;
-        if self.terminal.permits_read(job) && self.signals.is_empty() {
+        if self.signals.is_empty() {
             self.pump();
             if self.settings.canonical() {
                 if self.terminal.discipline.has_input() {
@@ -974,15 +976,11 @@ impl Inode for ConsoleFile {
     }
 
     fn poll_events(&self) -> i16 {
-        #[cfg(not(host_model))]
-        let job = crate::scheduler::current_job();
-        #[cfg(host_model)]
-        let job = None;
         let mut state = self.tty.state.lock();
         if self.check(&state).is_err() {
             return POLLHUP;
         }
-        let events = state.poll_events(job);
+        let events = state.poll_events();
         self.tty.flush_echo(&mut state);
         events
     }
