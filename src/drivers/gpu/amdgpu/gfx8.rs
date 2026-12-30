@@ -673,7 +673,7 @@ impl PersistentGfxRing {
             }
         }
         words.extend_from_slice(end);
-        let seq = ring.submit_words(s, &words)?;
+        ring.submit_words(s, &words)?;
         for _ in 0..40000 {
             if Self::completed_seq(s) >= seq {
                 return Ok(ring);
@@ -688,12 +688,16 @@ impl PersistentGfxRing {
     }
 
     pub fn enqueue(&mut self, s: &Session<'_>, cmd: &mut CommandBuf, interrupt: bool) -> Res<u64> {
-        self.seq += 1;
-        cmd.fence_eop(WB + GFX_FENCE_OFF as u64, self.seq, true, interrupt)?;
-        self.submit_words(s, cmd.as_slice())
+        // Consume the number only once the job is on the ring. The next job may
+        // wait for it, and a job that was never sent would not signal it.
+        let seq = self.seq + 1;
+        cmd.fence_eop(WB + GFX_FENCE_OFF as u64, seq, true, interrupt)?;
+        self.submit_words(s, cmd.as_slice())?;
+        self.seq = seq;
+        Ok(seq)
     }
 
-    fn submit_words(&mut self, s: &Session<'_>, words: &[u32]) -> Res<u64> {
+    fn submit_words(&mut self, s: &Session<'_>, words: &[u32]) -> Res<()> {
         let (end, next) = padded_span(self.wptr, words.len(), RENDER_RING_WORDS, GFX_ALIGN_WORDS)?;
         let padded = end - self.wptr;
 
@@ -725,7 +729,7 @@ impl PersistentGfxRing {
         let target = self.wptr as u32;
         s.write(CP_RB0_WPTR, target)?;
         let _ = s.read(CP_RB0_WPTR)?;
-        Ok(self.seq)
+        Ok(())
     }
 
     pub fn halt(s: &Session<'_>) -> Res<()> {
