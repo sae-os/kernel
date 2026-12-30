@@ -414,6 +414,15 @@ impl DevFs {
                 sessions: None,
             }),
         ));
+        // The mount point of the shared memory files.
+        nodes.push((
+            "shm".to_string(),
+            Arc::new(DeviceDirectory {
+                ino: (1u64 << 33) + 8,
+                fs_id,
+                nodes: Vec::new(),
+            }),
+        ));
         // Physical terminals have fixed inodes below the dynamic PTY inodes.
         if let Some(serial) = &ttys.serial {
             nodes.push((

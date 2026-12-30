@@ -56,6 +56,8 @@ pub mod procfs;
 pub(crate) mod pty;
 pub mod ramfs;
 pub mod readiness;
+#[cfg(not(host_model))]
+pub(crate) mod shm;
 pub mod sysfs;
 pub(crate) mod terminal;
 pub mod vfs;

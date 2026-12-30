@@ -115,6 +115,7 @@ pub fn mount_devices(boot_info: &BootInfo) {
         "/dev",
         DevFs::with_terminals(shared, display, cfg!(feature = "serial")),
     );
+    mount_pseudo("/dev/shm", super::ramfs::RamFs::shared_memory());
     mount_pseudo("/sys", sysfs());
     #[cfg(feature = "procfs")]
     mount_pseudo(
@@ -350,10 +351,9 @@ fn generator(function: fn() -> Vec<u8>) -> Generator {
 
 /// Create `path` (unless the initramfs did) and mount `filesystem` there.
 fn mount_pseudo(path: &str, filesystem: Arc<dyn FileSystem>) {
-    if let Err(error) = VFS.mkdir(path).or_else(|error| match error {
-        Errno::EEXIST => Ok(()),
-        error => Err(error),
-    }) {
+    if VFS.stat(path).is_err()
+        && let Err(error) = VFS.mkdir(path)
+    {
         crate::kerror!("fs: cannot create {}: {}", path, error);
     }
     if let Err(error) = VFS.mount(path, filesystem) {

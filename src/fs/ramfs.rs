@@ -41,6 +41,10 @@ struct Shared {
     used: AtomicU64,
     limit: u64,
     realtime_ns: fn() -> Option<u64>,
+    /// Whether files can be mapped shared and writable (`/dev/shm`). They
+    /// have a limit of their own.
+    #[cfg(not(host_model))]
+    shared_memory: bool,
     /// Serializes renames: only rename changes which directory is whose
     /// parent, so ancestry checks stay valid while it is held.
     rename_lock: Mutex<()>,
@@ -89,14 +93,36 @@ impl RamFs {
     }
 
     pub(crate) fn with_limit_and_clock(limit: u64, realtime_ns: fn() -> Option<u64>) -> Arc<Self> {
-        let shared = Arc::new(Shared {
+        Self::build(Shared {
             fs_id: new_fs_id(),
             next_ino: AtomicU64::new(1),
             used: AtomicU64::new(0),
             limit,
             realtime_ns,
+            #[cfg(not(host_model))]
+            shared_memory: false,
+            rename_lock: Mutex::new(()),
+        })
+    }
+
+    /// The filesystem of `/dev/shm`, writable by everyone.
+    #[cfg(not(host_model))]
+    pub fn shared_memory() -> Arc<Self> {
+        let filesystem = Self::build(Shared {
+            fs_id: new_fs_id(),
+            next_ino: AtomicU64::new(1),
+            used: AtomicU64::new(0),
+            limit: super::shm::SHM_BUDGET as u64,
+            realtime_ns: crate::time::realtime_ns,
+            shared_memory: true,
             rename_lock: Mutex::new(()),
         });
+        *filesystem.root.permissions.lock() = Permissions::root(0o1777);
+        filesystem
+    }
+
+    fn build(shared: Shared) -> Arc<Self> {
+        let shared = Arc::new(shared);
         let root = RamDir::new(
             &shared,
             Weak::new(),
@@ -118,6 +144,10 @@ impl FileSystem for RamFs {
     }
 
     fn name(&self) -> &'static str {
+        #[cfg(not(host_model))]
+        if self.shared.shared_memory {
+            return "tmpfs";
+        }
         "ramfs"
     }
 
@@ -481,6 +511,13 @@ impl Inode for RamDir {
         }
         let mtime_ns = self.shared.mtime_now();
         let inode: Arc<dyn Inode> = match kind {
+            #[cfg(not(host_model))]
+            InodeKind::File if self.shared.shared_memory => super::shm::SharedMemory::file(
+                self.shared.fs_id,
+                self.shared.allocate_ino(),
+                mtime_ns,
+                permissions,
+            ),
             InodeKind::File => Arc::new(RamFile {
                 ino: self.shared.allocate_ino(),
                 shared: self.shared.clone(),
