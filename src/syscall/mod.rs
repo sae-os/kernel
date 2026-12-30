@@ -2607,6 +2607,7 @@ mod kernel {
     /// Run a syscall for the current task against its own address space and
     /// file table. Returns the value for rax; `exit` does not return.
     pub fn dispatch_current(number: u64, args: [u64; 6]) -> i64 {
+        use crate::syscall::numbers::{SENDMSG, WRITE, WRITEV};
         let files = match crate::fs::current_files() {
             Ok(files) => files,
             Err(error) => return -i64::from(error.code()),
@@ -2618,7 +2619,17 @@ mod kernel {
             process: &CurrentProcess,
         };
         match dispatch(&context, number, args) {
-            Outcome::Return(value) => value,
+            Outcome::Return(value) => {
+                let signals = match number {
+                    WRITE | WRITEV => true,
+                    SENDMSG => args[2] & crate::syscall::local::NOSIGNAL == 0,
+                    _ => false,
+                };
+                if signals && value == -i64::from(Errno::EPIPE.code()) {
+                    crate::scheduler::raise_sigpipe();
+                }
+                value
+            }
             Outcome::ExitThread(code) => {
                 drop(files);
                 crate::scheduler::exit_thread(crate::task::ExitStatus(code))

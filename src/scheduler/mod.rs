@@ -34,6 +34,7 @@ pub use lifecycle::{
 pub use lifecycle::{
     current_address_space, current_job, current_process, current_signal_mask, exit_if_termination_pending,
     hangup_terminal, interrupt_group, is_orphaned_group, kill_process_group, prepare_user_return,
+    raise_sigpipe,
     resize_group, return_from_signal, saeos_prepare_user_return, set_clear_child_tid,
     set_current_signal_mask, set_signal_action, set_wait_signal_mask, sigint_ignored, signal_group,
     has_pending_signal_matching, signal_ignored_or_blocked, signal_pending, signal_process,

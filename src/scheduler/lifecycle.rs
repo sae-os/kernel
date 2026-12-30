@@ -764,6 +764,31 @@ pub fn signal_process(target: ProcessId, signal: i32) -> Result<(), crate::fs::E
     Ok(())
 }
 
+/// Tell the current thread that it wrote to a pipe or socket without a reader.
+/// Init is spared, like from any signal whose default action would end it.
+pub fn raise_sigpipe() {
+    use crate::process::signals::{SIGPIPE, bit};
+
+    with_scheduler(|scheduler| {
+        let Some(task) = scheduler
+            .current()
+            .and_then(|current| scheduler.task_mut(current))
+        else {
+            return;
+        };
+        let deliverable = task.process_id.is_some_and(|pid| {
+            pid != crate::process::INIT_PID
+                || PROCESSES
+                    .lock()
+                    .process(pid)
+                    .is_some_and(|process| process.signals.action(SIGPIPE).handler != 0)
+        });
+        if deliverable {
+            task.pending_signals |= bit(SIGPIPE);
+        }
+    });
+}
+
 pub(super) fn wake_signaled(tasks: &[TaskId]) {
     if tasks.is_empty() {
         return;
