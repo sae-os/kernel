@@ -506,3 +506,32 @@ pub fn rmdir(path: &str) -> FsResult<()> {
 pub fn rename(old: &str, new: &str) -> FsResult<()> {
     VFS.rename(old, new)
 }
+
+/// Match the boot image ID before opening a live filesystem. Keep /dev,
+/// /proc, /sys and writable session directories on the original mounts.
+pub fn mount_live(id: &str) -> FsResult<()> {
+    use super::iso9660::Volume;
+    use super::squashfs::SquashFs;
+    let (name, volume) = Volume::find_live(id, super::block::registered_devices())?;
+    let root = SquashFs::mount(Arc::new(volume.file("SAEOS/ROOT.SQF")?))?;
+    let mut mounts = Vec::new();
+    for dir in ["bin", "sbin", "lib", "lib64", "usr", "opt", "etc"] {
+        match root.subtree(dir) {
+            Ok(tree) => mounts.push((format!("/{dir}"), tree)),
+            Err(Errno::ENOENT) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if mounts.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    for (path, tree) in mounts {
+        match VFS.mkdir(&path) {
+            Ok(()) | Err(Errno::EEXIST) => (),
+            Err(e) => return Err(e),
+        }
+        VFS.mount(&path, tree)?;
+    }
+    crate::kinfo!("live: mounted SquashFS from {} (media {})", name, id);
+    Ok(())
+}

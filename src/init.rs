@@ -26,6 +26,29 @@ pub fn kernel_init() -> ! {
     if params.flag("saeos.perf") {
         crate::perf::enable();
     }
+    #[cfg(feature = "user-test")]
+    if params.flag("saeos.iso-test") {
+        crate::fs::iso9660::verify_fixture();
+    }
+    if let Some(id) = params.get("saeos.live") {
+        crate::drivers::atapi::discover();
+        // See every drive of the first scan, so that duplicates are refused.
+        #[cfg(feature = "usb-storage")]
+        if !crate::drivers::xhci::wait_for_storage() {
+            crate::kerror!("live: USB discovery timed out");
+        }
+        // A stick can connect after the first scan of its port.
+        let until = crate::time::ticks().saturating_add(10_000);
+        loop {
+            match crate::fs::mount_live(id) {
+                Ok(()) => break,
+                Err(Errno::ENOENT) if crate::time::ticks() < until => {
+                    crate::scheduler::sleep_ms(100);
+                }
+                Err(e) => panic!("live: cannot mount media {id}: {e}"),
+            }
+        }
+    }
     crate::fs::auto_mount_cmdline();
     if params.flag("saeos.kshell") {
         #[cfg(feature = "kernel-shell")]
