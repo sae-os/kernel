@@ -762,6 +762,17 @@ fn worker() -> ! {
             }
             state.generation
         };
+        let unused = {
+            let state = controller.state.lock();
+            state.pending.is_empty() && state.outputs.iter().all(|output| output.owner.is_none())
+        };
+        if submission.is_none()
+            && unused
+            && let Ok(driver) = backend.gpu()
+        {
+            // A driver that fails says so itself.
+            let _ = driver.show_console();
+        }
         let completion = submission.map(|submission| {
             let result = if submission.generation == generation {
                 submission.apply(&mut backend)

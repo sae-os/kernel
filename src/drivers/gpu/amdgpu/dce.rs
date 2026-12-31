@@ -107,6 +107,19 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// Verify no other DCE CRTC (CRTC0..5) is currently active before taking display ownership.
+/// Let CRTC0 show `target` from the next VBlank on.
+pub fn show_surface(
+    s: &Session<'_>,
+    target: scanout::SurfaceAddress,
+    pitch_pixels: u32,
+) -> Res<()> {
+    s.change(GRPH_FLIP_CONTROL, 0x11, 0x20)?;
+    s.write(GRPH_PITCH, pitch_pixels)?;
+    s.write(GRPH_PRIMARY_SURFACE_ADDRESS_HIGH, target.high32)?;
+    s.write(GRPH_PRIMARY_SURFACE_ADDRESS, target.low32)?;
+    s.read(GRPH_PRIMARY_SURFACE_ADDRESS).map(|_| ())
+}
+
 pub fn assert_all_crtcs_idle(s: &Session<'_>) -> Res<()> {
     for (idx, &reg) in CRTC_CONTROL_REGS.iter().enumerate() {
         let v = s.read(u64::from(reg))?;
@@ -849,11 +862,7 @@ impl ActivePipe {
         pitch_pixels: u32,
     ) -> Res<u32> {
         let frame_before = s.read(CRTC_STATUS_FRAME_COUNT)?;
-        s.change(GRPH_FLIP_CONTROL, 0x11, 0x20)?;
-        s.write(GRPH_PITCH, pitch_pixels)?;
-        s.write(GRPH_PRIMARY_SURFACE_ADDRESS_HIGH, target.high32)?;
-        s.write(GRPH_PRIMARY_SURFACE_ADDRESS, target.low32)?;
-        let _ = s.read(GRPH_PRIMARY_SURFACE_ADDRESS)?;
+        show_surface(s, target, pitch_pixels)?;
         Ok(frame_before)
     }
 

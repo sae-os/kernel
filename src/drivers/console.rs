@@ -78,6 +78,32 @@ pub fn release_screen_keep_vt() {
     GRAPHICS.store(false, Ordering::Release);
 }
 
+/// The screen is about to go away: draw nothing until [`attach`].
+#[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+pub fn detach() {
+    take_screen();
+    let _state = CONSOLE_STATE.lock();
+    // Not even a panic may draw on the old one.
+    *GOP_WRITER.lock() = super::framebuffer::GopWriter::empty();
+}
+
+/// Move the console to the memory of a graphics card and draw the log there.
+/// For drivers that start before the terminals exist, which take their size
+/// from the screen.
+#[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+pub fn attach(info: crate::boot::boot_info::FramebufferInfo) -> bool {
+    {
+        let mut state = CONSOLE_STATE.lock();
+        if !GOP_WRITER.lock().init_shadowed(info) {
+            return false;
+        }
+        state.kind = ConsoleKind::Gop;
+        GRAPHICS.store(false, Ordering::Release);
+    }
+    crate::klog::redraw_early_screen();
+    true
+}
+
 /// Active console dimensions `(rows, cols, x_pixels, y_pixels)`.
 pub fn dimensions() -> (u16, u16, u16, u16) {
     let state = CONSOLE_STATE.lock();

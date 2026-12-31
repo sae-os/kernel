@@ -173,6 +173,39 @@ pub fn open_render(
     Err(crate::fs::Errno::ENODEV)
 }
 
+#[cfg(all(feature = "iommu", feature = "framebuffer"))]
+pub use render_dev::show_console_for_panic;
+
+/// Whether the text console moves to the HDMI port in desktop mode.
+#[cfg(all(feature = "iommu", feature = "framebuffer"))]
+fn moves_console() -> bool {
+    crate::cmdline::params().get("saeos.console") != Some("boot")
+}
+
+/// The card may be the firmware's display. Take the console off it before the
+/// reset, or leave the card alone if the console could not come back.
+fn free_console(device: &PciDevice, mode: Mode) -> Result<(), &'static str> {
+    #[cfg(feature = "iommu")]
+    {
+        let bar = inventory_profile(device)?;
+        let end = bar + (256 << 20);
+        if crate::drivers::fb::console_inside(bar, end) {
+            #[cfg(feature = "framebuffer")]
+            if mode == Mode::Desktop
+                && moves_console()
+                && crate::arch::x86_64::iommu::translates_device(device.address)
+            {
+                crate::kinfo!("amdgpu: the screen goes dark until the display starts");
+                crate::drivers::fb::evict_console(bar, end);
+                return Ok(());
+            }
+            return Err("the text console is on this card");
+        }
+    }
+    let _ = (device, mode);
+    Ok(())
+}
+
 fn active_mode() -> Option<Mode> {
     match crate::cmdline::params().get("saeos.amdgpu") {
         Some("probe") => Some(Mode::Probe),
@@ -886,6 +919,10 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
                 vm.iio_count(),
                 vm.scratch_len_bytes()
             );
+
+            if mode != Mode::Post {
+                free_console(device, mode)?;
+            }
 
             // Bounded writable BAR5 window strictly for BACO/PCI reset + ASIC_Init.
             let stats = {

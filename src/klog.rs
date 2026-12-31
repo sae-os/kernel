@@ -245,6 +245,13 @@ pub fn start_early_screen() {
     draw_directly();
 }
 
+/// The console moved to an empty screen: draw the log again.
+#[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+pub fn redraw_early_screen() {
+    *SCREEN.lock() = LOG.lock().oldest();
+    draw_directly();
+}
+
 /// Draw every new record that fits the console level, unless the screen is
 /// busy: then a later message or [`start_screen_task`] draws them.
 fn draw_directly() {

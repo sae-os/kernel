@@ -2460,6 +2460,11 @@ struct DesktopOutput {
     release: bool,
     first_flip_logged: bool,
     link: link::Link,
+    /// Video memory that the text console draws on.
+    console: Option<scanout::SurfaceAddress>,
+    console_shown: bool,
+    /// The program let go of the screen.
+    released: bool,
 }
 
 impl DesktopOutput {
@@ -2485,8 +2490,35 @@ impl DesktopOutput {
         host
     }
 
+    /// Put the text console on the screen in place of the last frame.
+    fn draw_console(&mut self, target: scanout::SurfaceAddress) -> Res<()> {
+        if self.active.is_none() {
+            self.enable_pipe(target, DESKTOP_SIZE.0)?;
+        } else {
+            self.flip_to_surface(target, DESKTOP_SIZE.0)?;
+        }
+        self.console_shown = true;
+        self.release = false;
+        self.released = false;
+        self.free_frames();
+        Ok(())
+    }
+
+    /// Free what the screen showed. Call it without the state lock.
+    fn free_frames(&mut self) {
+        drop(self.pinned_bo.take());
+        if let Some(bufs) = self.cpu_fallback_bufs.take() {
+            let mut mem = self.dev.memory.lock();
+            for alloc in bufs {
+                let _ = mem.vram.free(alloc);
+            }
+        }
+    }
+
     fn stop(&mut self, suspend_hw: bool) -> Res<()> {
         self.release = false;
+        self.released = false;
+        self.console_shown = false;
         let mut result = Ok(());
         {
             let st = self.dev.state.lock();
@@ -2496,16 +2528,8 @@ impl DesktopOutput {
                 result = result.and(mask.map(|_| ()));
             }
         }
-        // Release pinned scanout BO and CPU fallback surfaces outside state lock
-        // before potentially quiescing hardware so final vram_used reports 0.
-        let old_bo = self.pinned_bo.take();
-        drop(old_bo);
-        if let Some(bufs) = self.cpu_fallback_bufs.take() {
-            let mut mem = self.dev.memory.lock();
-            for alloc in bufs {
-                let _ = mem.vram.free(alloc);
-            }
-        }
+        // Before potentially quiescing hardware, so final vram_used reports 0.
+        self.free_frames();
         let mut st = self.dev.state.lock();
         let should_quiesce = st.quiesce.blank_display();
         if should_quiesce || suspend_hw {
@@ -2516,7 +2540,7 @@ impl DesktopOutput {
 
     fn poll(&mut self) -> Res<()> {
         if self.release {
-            self.stop(false)?;
+            self.finish_release()?;
         }
         let now = crate::time::now_ns();
         let high = {
@@ -2579,6 +2603,17 @@ impl DesktopOutput {
             );
         }
         Ok(())
+    }
+
+    /// Go back to the console without turning the screen off, if a program
+    /// let go of it. A program that turns its output off gets a dark screen.
+    fn finish_release(&mut self) -> Res<()> {
+        match self.console {
+            Some(target) if self.released && self.active.is_some() && !self.link.unstable() => {
+                self.draw_console(target)
+            }
+            _ => self.stop(false),
+        }
     }
 
     fn flip_to_surface(&mut self, target: scanout::SurfaceAddress, pitch_pixels: u32) -> Res<()> {
@@ -2775,7 +2810,7 @@ impl fb::GpuDriver for DesktopOutput {
     }
 
     fn enabled_heads(&self) -> u32 {
-        u32::from(self.active.is_some() && !self.release)
+        u32::from(self.active.is_some() && !self.release && !self.console_shown)
     }
 
     fn supports_dmabuf(&self) -> bool {
@@ -2840,7 +2875,22 @@ impl fb::GpuDriver for DesktopOutput {
     }
 
     fn release_scanout(&mut self, _: u32) -> FsResult<()> {
-        self.release = true;
+        if !self.console_shown {
+            self.release = true;
+            self.released = true;
+        }
+        Ok(())
+    }
+
+    fn show_console(&mut self) -> FsResult<()> {
+        let Some(target) = self.console else {
+            return Ok(());
+        };
+        if self.failed || self.console_shown || self.mode.is_none() || self.link.unstable() {
+            return Ok(());
+        }
+        self.draw_console(target).map_err(|e| self.fail(e))?;
+        crate::kinfo!("amdgpu: text console on HDMI");
         Ok(())
     }
 
@@ -2849,7 +2899,8 @@ impl fb::GpuDriver for DesktopOutput {
             return Err(Errno::EIO);
         }
         if updates.is_empty() && disabled == [0] {
-            return self.release_scanout(0);
+            self.release = true;
+            return Ok(());
         }
         let [u] = updates else {
             return Err(Errno::EINVAL);
@@ -2861,7 +2912,7 @@ impl fb::GpuDriver for DesktopOutput {
             return Err(Errno::EAGAIN);
         }
         if self.release {
-            self.stop(false).map_err(|e| self.fail(e))?;
+            self.finish_release().map_err(|e| self.fail(e))?;
         }
         let start = crate::time::now_ns();
         let is_vram = u.pixels.vram().is_some();
@@ -2877,6 +2928,9 @@ impl fb::GpuDriver for DesktopOutput {
             }
             self.draw_cpu(u).map_err(|e| self.fail(e))
         };
+        if result.is_ok() {
+            self.console_shown = false;
+        }
         if result.is_ok() && !self.first_flip_logged {
             self.first_flip_logged = true;
             crate::kinfo!(
@@ -3009,9 +3063,19 @@ pub(super) fn register_desktop(
         release: false,
         first_flip_logged: false,
         link: link::Link::new(connected),
+        console: None,
+        console_shown: false,
+        released: false,
     };
     output.detect();
     let host = output.host();
+    #[cfg(feature = "framebuffer")]
+    if super::moves_console() && (output.mode.is_some() || fb::console_evicted()) {
+        match place_console(&dev) {
+            Ok(target) => output.console = Some(target),
+            Err(e) => crate::kwarn!("amdgpu: no text console: {}", e),
+        }
+    }
     let fb_mode = fb::Mode {
         physical: 0,
         mapped: 0,
@@ -3038,6 +3102,58 @@ pub(super) fn register_desktop(
         host[0]
     );
     Ok(())
+}
+
+/// Give the text console CPU-visible video memory. The display worker puts it
+/// on the screen once the scheduler runs.
+#[cfg(feature = "framebuffer")]
+fn place_console(dev: &RenderDevice) -> Res<scanout::SurfaceAddress> {
+    use crate::boot::boot_info::{FramebufferInfo, PixelFormat};
+    let (width, height) = (DESKTOP_SIZE.0 as usize, DESKTOP_SIZE.1 as usize);
+    let size = ((width * height * 4) as u64).next_multiple_of(vram::PAGE_SIZE);
+    let alloc = dev
+        .memory
+        .lock()
+        .vram
+        .alloc(size, vram::PAGE_SIZE, true)
+        .ok_or("out of visible VRAM")?;
+    let base = dev.info.bar0_phys + alloc.offset;
+    let target = scanout::SurfaceAddress::from_gpu_addr(dev.info.layout.gpu.start + alloc.offset)?;
+    crate::mm::map_console(PhysAddr(base), size)?;
+    if !crate::drivers::console::attach(FramebufferInfo {
+        firmware_gop: false,
+        base_addr: base,
+        size: size as usize,
+        width,
+        height,
+        stride: width,
+        pixel_format: PixelFormat::Bgr,
+    }) {
+        return Err("out of memory");
+    }
+    fb::console_on_gpu();
+    CONSOLE_SURFACE.store(target.gpu_addr, Ordering::Release);
+    Ok(target)
+}
+
+/// Where the text console is in the address space of the GPU, or 0.
+#[cfg(feature = "framebuffer")]
+static CONSOLE_SURFACE: AtomicU64 = AtomicU64::new(0);
+
+/// The fatal path: show the text console instead of the picture of a program.
+/// The other CPUs have stopped, so a held lock means that the display cannot
+/// be used.
+#[cfg(feature = "framebuffer")]
+pub fn show_console_for_panic() {
+    let address = CONSOLE_SURFACE.load(Ordering::Acquire);
+    if address != 0
+        && let Some(slot) = RENDER_DEV.try_lock()
+        && let Some(dev) = slot.as_ref()
+        && let Some(st) = dev.state.try_lock()
+        && let Ok(target) = scanout::SurfaceAddress::from_gpu_addr(address)
+    {
+        let _ = dce::show_surface(&st.session, target, DESKTOP_SIZE.0);
+    }
 }
 
 pub fn available() -> bool {

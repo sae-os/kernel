@@ -371,13 +371,6 @@ fn map_framebuffer(display: crate::boot::DisplayMode) {
     }) else {
         return;
     };
-    let start = base & !(frame::PAGE_SIZE - 1);
-    let Some(end) = base
-        .checked_add(size)
-        .map(|value| value.next_multiple_of(frame::PAGE_SIZE))
-    else {
-        return;
-    };
     // GOP framebuffers are write-combining; legacy VGA text memory stays
     // uncached. Remap: the range may already sit, uncached, inside a
     // direct-mapped MMIO region.
@@ -385,13 +378,27 @@ fn map_framebuffer(display: crate::boot::DisplayMode) {
         crate::boot::DisplayMode::VgaText { .. } => paging::PageFlags::MMIO,
         crate::boot::DisplayMode::GopFramebuffer(_) => paging::PageFlags::FRAMEBUFFER,
     };
-    let mut physical = start;
+    if let Err(error) = map_screen(base, size, flags) {
+        crate::kerror!("Memory: unable to map framebuffer at {base:#x}: {error}");
+    }
+}
+
+/// Map a framebuffer of a graphics card for the console.
+#[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+pub fn map_console(base: PhysAddr, size: u64) -> Result<(), &'static str> {
+    map_screen(base.0, size, paging::PageFlags::FRAMEBUFFER)
+}
+
+fn map_screen(base: u64, size: u64, flags: paging::PageFlags) -> Result<(), &'static str> {
+    let mut physical = base & !(frame::PAGE_SIZE - 1);
+    let end = base
+        .checked_add(size)
+        .and_then(|value| value.checked_next_multiple_of(frame::PAGE_SIZE))
+        .ok_or("invalid framebuffer")?;
     while physical < end {
         let virtual_address = paging::phys_to_virt(PhysAddr(physical));
-        if paging::remap_page(virtual_address, PhysAddr(physical), flags).is_err() {
-            crate::kerror!("Memory: unable to map framebuffer page at {:#x}", physical);
-            break;
-        }
+        paging::remap_page(virtual_address, PhysAddr(physical), flags)?;
         physical += frame::PAGE_SIZE;
     }
+    Ok(())
 }

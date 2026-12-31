@@ -17,6 +17,9 @@ pub struct GopWriter {
     drawn_cursor: Option<(usize, usize)>,
     fg_color: u32,
     bg_color: u32,
+    /// A copy of the pixels in RAM, or empty. Reading the memory of a graphics
+    /// card takes about half a second per screen.
+    shadow: alloc::vec::Vec<u32>,
     #[cfg(feature = "gpm")]
     text: alloc::vec::Vec<u8>,
 }
@@ -36,9 +39,23 @@ impl GopWriter {
             drawn_cursor: None,
             fg_color: 0x00FFFFFF, // White
             bg_color: 0x00000000, // Black
+            shadow: alloc::vec::Vec::new(),
             #[cfg(feature = "gpm")]
             text: alloc::vec::Vec::new(),
         }
+    }
+
+    /// Draw on `info`, a graphics card, through a copy in RAM.
+    #[cfg(all(feature = "amdgpu", feature = "iommu"))]
+    pub fn init_shadowed(&mut self, info: FramebufferInfo) -> bool {
+        let mut shadow = alloc::vec::Vec::new();
+        if shadow.try_reserve_exact(info.stride * info.height).is_err() {
+            return false;
+        }
+        shadow.resize(info.stride * info.height, 0);
+        self.shadow = shadow;
+        self.init(info);
+        true
     }
 
     pub fn init(&mut self, info: FramebufferInfo) {
@@ -122,17 +139,22 @@ impl GopWriter {
     }
 
     #[inline]
-    pub fn draw_pixel(&self, x: usize, y: usize, color: u32) {
+    pub fn draw_pixel(&mut self, x: usize, y: usize, color: u32) {
         if x < self.width && y < self.height {
-            let offset = (y * self.stride + x) * 4;
-            unsafe {
-                let pixel_ptr = (self.mapped_base_addr + offset as u64) as *mut u32;
-                write_volatile(pixel_ptr, color);
-            }
+            self.put(y * self.stride + x, color);
         }
     }
 
-    pub fn draw_char(&self, c: char, col: usize, row: usize, fg: u32, bg: u32) {
+    /// Set the pixel at `index`, which must be on the screen.
+    #[inline]
+    fn put(&mut self, index: usize, color: u32) {
+        if let Some(copy) = self.shadow.get_mut(index) {
+            *copy = color;
+        }
+        unsafe { write_volatile((self.mapped_base_addr as *mut u32).add(index), color) };
+    }
+
+    pub fn draw_char(&mut self, c: char, col: usize, row: usize, fg: u32, bg: u32) {
         let x_start = col * FONT_WIDTH;
         let y_start = row * FONT_HEIGHT;
         let glyph_idx = (c as usize).min(255);
@@ -203,11 +225,20 @@ impl GopWriter {
             let pixel_rows_to_copy = (self.rows() - 1) * FONT_HEIGHT;
             let bytes_per_row = self.stride * 4; // 4 bytes per pixel (32-bit)
 
+            let copied = !self.shadow.is_empty();
+            if copied {
+                self.shadow.copy_within(FONT_HEIGHT * self.stride.., 0);
+            }
+
             for y in 0..pixel_rows_to_copy {
                 let src_offset = ((y + FONT_HEIGHT) * self.stride) * 4;
                 let dst_offset = (y * self.stride) * 4;
                 unsafe {
-                    let src = (self.mapped_base_addr + src_offset as u64) as *const u8;
+                    let src = if copied {
+                        self.shadow.as_ptr().add(y * self.stride).cast()
+                    } else {
+                        (self.mapped_base_addr + src_offset as u64) as *const u8
+                    };
                     let dst = (self.mapped_base_addr + dst_offset as u64) as *mut u8;
                     // Copy one full scanline (stride × 4 bytes) at once
                     core::ptr::copy_nonoverlapping(src, dst, bytes_per_row);
@@ -217,13 +248,9 @@ impl GopWriter {
             // Clear bottom text row (FONT_HEIGHT pixel rows)
             let clear_start_y = pixel_rows_to_copy;
             for y in clear_start_y..self.height {
-                let row_offset = (y * self.stride) * 4;
-                unsafe {
-                    let row_ptr = (self.mapped_base_addr + row_offset as u64) as *mut u32;
-                    // Fill the entire scanline with background colour
-                    for x in 0..self.width {
-                        core::ptr::write_volatile(row_ptr.add(x), self.bg_color);
-                    }
+                // Fill the entire scanline with background colour
+                for x in 0..self.width {
+                    self.put(y * self.stride + x, self.bg_color);
                 }
             }
         }
@@ -315,7 +342,6 @@ impl GopWriter {
         let y_start = row * FONT_HEIGHT;
         let glyph = glyph_for(cell.ch);
         let underline = cell.attrs.contains(CellAttrs::UNDERLINE);
-        let base = self.mapped_base_addr as *mut u32;
         for (dy, &row_byte) in glyph.iter().enumerate() {
             let y = y_start + dy;
             if y >= self.height {
@@ -336,9 +362,7 @@ impl GopWriter {
                 } else {
                     bg
                 };
-                unsafe {
-                    write_volatile(base.add(row_offset + dx), color);
-                }
+                self.put(row_offset + dx, color);
             }
         }
     }
@@ -403,10 +427,12 @@ impl super::text_mouse::Screen for GopWriter {
         let base = self.mapped_base_addr as *mut u32;
         for row in y..y + FONT_HEIGHT {
             for col in x..x + FONT_WIDTH {
-                unsafe {
-                    let pixel = base.add(row * self.stride + col);
-                    write_volatile(pixel, core::ptr::read_volatile(pixel) ^ 0x00ff_ffff);
-                }
+                let index = row * self.stride + col;
+                let color = match self.shadow.get(index) {
+                    Some(&copy) => copy,
+                    None => unsafe { core::ptr::read_volatile(base.add(index)) },
+                };
+                self.put(index, color ^ 0x00ff_ffff);
             }
         }
     }

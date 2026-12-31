@@ -151,6 +151,11 @@ pub(crate) trait GpuDriver: Send {
         self.apply(updates, &[])
     }
     fn apply(&mut self, updates: &[ScanoutUpdate<'_>], disabled: &[u32]) -> FsResult<()>;
+    /// No program uses the outputs: show the text console, if it is on this
+    /// GPU.
+    fn show_console(&mut self) -> FsResult<()> {
+        Ok(())
+    }
     fn destroy_scanout(&mut self, head: u32, handle: u32) -> FsResult<()>;
     fn release_scanout(&mut self, head: u32) -> FsResult<()>;
 }
@@ -313,6 +318,8 @@ struct Registry {
     displays: Vec<Arc<Registered>>,
     gpus: Vec<(Option<Address>, Arc<Controller>)>,
     finalized: bool,
+    /// The text console left the firmware's screen for a GPU.
+    console_moved: bool,
 }
 
 // Keep the displays and their mappings alive for the boot, even after the
@@ -321,6 +328,7 @@ static DISPLAYS: IrqSpinMutex<Registry> = IrqSpinMutex::new(Registry {
     displays: Vec::new(),
     gpus: Vec::new(),
     finalized: false,
+    console_moved: false,
 });
 
 /// Early GPU diagnostics must never borrow storage from the boot console.
@@ -328,13 +336,49 @@ static DISPLAYS: IrqSpinMutex<Registry> = IrqSpinMutex::new(Registry {
 pub(crate) fn console_outside(start: u64, end: u64) -> bool {
     let registry = DISPLAYS.lock();
     let Some(console) = registry.displays.iter().find(|d| d.shares_console) else {
-        return false;
+        return registry.console_moved;
     };
     let m = console.mode;
     m.stride
         .checked_mul(m.height)
         .and_then(|bytes| m.physical.checked_add(bytes as u64))
         .is_some_and(|limit| limit > m.physical && (limit <= start || m.physical >= end))
+}
+
+/// The firmware's screen is in `start..end`, which is about to be reset.
+/// Forget it and stop the console.
+#[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+pub(crate) fn evict_console(start: u64, end: u64) {
+    let mut registry = DISPLAYS.lock();
+    registry.displays.retain(|display| {
+        !(display.shares_console && (start..end).contains(&display.mode.physical))
+    });
+    registry.console_moved = true;
+    drop(registry);
+    super::console::detach();
+}
+
+/// The console draws on a GPU now, so opening the firmware's screen must not
+/// stop it.
+#[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+pub(crate) fn console_on_gpu() {
+    DISPLAYS.lock().console_moved = true;
+}
+
+/// The firmware's screen, if it is in `start..end`.
+#[cfg(all(feature = "amdgpu", feature = "iommu"))]
+pub(crate) fn console_inside(start: u64, end: u64) -> bool {
+    DISPLAYS
+        .lock()
+        .displays
+        .iter()
+        .any(|display| display.shares_console && (start..end).contains(&display.mode.physical))
+}
+
+/// Whether the console lost its screen and has no other.
+#[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+pub(crate) fn console_evicted() -> bool {
+    DISPLAYS.lock().console_moved
 }
 
 /// Whether firmware already supplied the console's framebuffer.
@@ -553,6 +597,7 @@ pub fn finalize(selection: Option<&str>) {
         );
     }
     registry.gpus.sort_by_key(|(address, _)| *address);
+    let console_moved = registry.console_moved;
     let displays = &mut registry.displays;
     displays.sort_by_key(|display| {
         (
@@ -576,6 +621,13 @@ pub fn finalize(selection: Option<&str>) {
             displays[..=index].rotate_right(1);
         } else {
             crate::kwarn!("fb: saeos.fb={selection} unavailable, using default display");
+        }
+    }
+    if console_moved {
+        for display in displays.iter_mut() {
+            if let Some(display) = Arc::get_mut(display) {
+                display.shares_console = false;
+            }
         }
     }
     for (index, display) in displays.iter().enumerate() {
@@ -927,6 +979,8 @@ impl Drop for FbHandle {
 
 /// For the fatal path: back to a screen the console can draw on.
 pub fn reclaim_for_panic() {
+    #[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+    crate::drivers::gpu::amdgpu::show_console_for_panic();
     if let Some(registry) = DISPLAYS.try_lock()
         && let Some(console) = registry.displays.iter().find(|entry| entry.shares_console)
         && let Some(mut state) = console.controller.state.try_lock()
