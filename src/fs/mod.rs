@@ -42,6 +42,7 @@ pub mod file;
 pub mod gzip;
 pub mod initramfs;
 pub mod inode;
+pub mod iso9660;
 #[cfg(not(host_model))]
 pub(crate) mod kmsg;
 pub(crate) mod local;
@@ -58,6 +59,7 @@ pub mod ramfs;
 pub mod readiness;
 #[cfg(not(host_model))]
 pub(crate) mod shm;
+pub mod squashfs;
 pub mod sysfs;
 pub(crate) mod terminal;
 pub mod vfs;

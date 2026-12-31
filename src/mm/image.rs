@@ -2,7 +2,7 @@
 
 use super::{PhysAddr, PhysFrame, frame, paging::phys_to_virt};
 use crate::exec::elf::{LoadPlan, PAGE_SIZE};
-use crate::fs::{Errno, Inode, ext2::Ext2Inode, ramfs::FileSnapshot};
+use crate::fs::{Errno, Inode, ext2::Ext2Inode, ramfs::FileSnapshot, squashfs};
 use crate::perf;
 use crate::sync::IrqSpinMutex;
 use alloc::{string::String, sync::Arc, vec::Vec};
@@ -273,7 +273,19 @@ impl Image {
                         return Ok((frame, !self.shared));
                     }
                 }
-                // Partial edge page (e.g. `.data`/`.bss` boundary) or non-ext2 inode:
+                if first == 0
+                    && (end == PAGE_SIZE as usize || self.shared)
+                    && let Some(node) = inode.as_any().downcast_ref::<squashfs::Node>()
+                {
+                    if self.shared && segment.flags.write {
+                        return Err(Errno::EROFS);
+                    }
+                    if let Some(frame) = node.page(file_page / PAGE_SIZE)?.retain_phys_frame() {
+                        perf::HITS.add(1);
+                        return Ok((frame, !self.shared));
+                    }
+                }
+                // Partial edge page (e.g. `.data`/`.bss` boundary) or another inode:
                 // populate a private frame via `read_at`.
                 let frame = frame::alloc_frame_zeroed().ok_or(Errno::ENOMEM)?;
                 perf::EXEC_FRAMES.add(1);

@@ -36,7 +36,7 @@ pub enum GzipError {
 /// Fast canonical Huffman decoder using a 9-bit primary lookup table and
 /// canonical fallback for codes of length 10..=15.
 struct Huffman {
-    fast: [u32; 512], // low 16 = symbol, high 16 = bitlen (0 = slow path)
+    fast: Vec<u32>, // low 16 = symbol, high 16 = bitlen (0 = slow path)
     counts: [u16; MAX_BITS + 1],
     first_code: [u32; MAX_BITS + 1],
     first_sym: [u16; MAX_BITS + 1],
@@ -73,7 +73,7 @@ impl Huffman {
             total += counts[bits];
         }
         let mut syms = alloc::vec![0u16; usize::from(total)];
-        let mut fast = [0u32; 512];
+        let mut fast = alloc::vec![0u32; 512];
         for (sym, &len) in lengths.iter().enumerate() {
             let l = usize::from(len);
             if l == 0 {
@@ -297,6 +297,151 @@ fn skip_cstring(data: &[u8], pos: &mut usize) -> Result<(), GzipError> {
     Err(GzipError::Truncated)
 }
 
+fn inflate_member(
+    reader: &mut BitReader<'_>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    fixed_lit: &mut Option<Huffman>,
+    fixed_dist: &mut Option<Huffman>,
+) -> Result<(), GzipError> {
+    let member_start = out.len();
+    loop {
+        let bfinal = reader.read_bits(1)?;
+        let btype = reader.read_bits(2)?;
+        match btype {
+            0 => {
+                let len = reader.read_u16_le()?;
+                let nlen = reader.read_u16_le()?;
+                if len != !nlen {
+                    return Err(GzipError::CorruptStream);
+                }
+                let count = usize::from(len);
+                let chunk = reader
+                    .data
+                    .get(reader.pos..reader.pos + count)
+                    .ok_or(GzipError::Truncated)?;
+                reader.pos += count;
+                if out.len().saturating_add(count) > max_bytes {
+                    return Err(GzipError::TooLarge);
+                }
+                out.extend_from_slice(chunk);
+            }
+            1 => {
+                if fixed_lit.is_none() {
+                    let mut ll = [0u8; 288];
+                    ll[..144].fill(8);
+                    ll[144..256].fill(9);
+                    ll[256..280].fill(7);
+                    ll[280..288].fill(8);
+                    *fixed_lit = Some(Huffman::build(&ll)?);
+                    *fixed_dist = Some(Huffman::build(&[5u8; 32])?);
+                }
+                inflate_huffman(
+                    reader,
+                    fixed_lit.as_ref().unwrap(),
+                    fixed_dist.as_ref().unwrap(),
+                    out,
+                    member_start,
+                    max_bytes,
+                )?;
+            }
+            2 => {
+                let hlit = reader.read_bits(5)? as usize + 257;
+                let hdist = reader.read_bits(5)? as usize + 1;
+                let hclen = reader.read_bits(4)? as usize + 4;
+                if hlit > 286 || hdist > 30 {
+                    return Err(GzipError::CorruptStream);
+                }
+                let mut cl_lens = [0u8; 19];
+                for &slot in CODE_LEN_ORDER.iter().take(hclen) {
+                    cl_lens[slot] = reader.read_bits(3)? as u8;
+                }
+                let cl_tree = Huffman::build(&cl_lens)?;
+                let total = hlit + hdist;
+                let mut lens = alloc::vec![0u8; total];
+                let mut i = 0usize;
+                while i < total {
+                    let sym = cl_tree.decode(reader)?;
+                    match sym {
+                        0..=15 => {
+                            lens[i] = sym as u8;
+                            i += 1;
+                        }
+                        16 => {
+                            if i == 0 {
+                                return Err(GzipError::CorruptStream);
+                            }
+                            let rep = reader.read_bits(2)? as usize + 3;
+                            let prev = lens[i - 1];
+                            if i + rep > total {
+                                return Err(GzipError::CorruptStream);
+                            }
+                            lens[i..i + rep].fill(prev);
+                            i += rep;
+                        }
+                        17 => {
+                            let rep = reader.read_bits(3)? as usize + 3;
+                            if i + rep > total {
+                                return Err(GzipError::CorruptStream);
+                            }
+                            lens[i..i + rep].fill(0);
+                            i += rep;
+                        }
+                        18 => {
+                            let rep = reader.read_bits(7)? as usize + 11;
+                            if i + rep > total {
+                                return Err(GzipError::CorruptStream);
+                            }
+                            lens[i..i + rep].fill(0);
+                            i += rep;
+                        }
+                        _ => return Err(GzipError::CorruptStream),
+                    }
+                }
+                let lit_tree = Huffman::build(&lens[..hlit])?;
+                let dist_tree = Huffman::build(&lens[hlit..])?;
+                inflate_huffman(reader, &lit_tree, &dist_tree, out, member_start, max_bytes)?;
+            }
+            _ => return Err(GzipError::CorruptStream),
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Decode a single dictionary-free RFC 1950 block, as used by SquashFS.
+pub fn decompress_zlib(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, GzipError> {
+    let &[cmf, flags, ..] = input else {
+        return Err(GzipError::Truncated);
+    };
+    if cmf & 15 != 8
+        || cmf >> 4 > 7
+        || flags & 32 != 0
+        || !u16::from_be_bytes([cmf, flags]).is_multiple_of(31)
+    {
+        return Err(GzipError::BadHeader);
+    }
+    let mut reader = BitReader::new(input, 2);
+    let mut out = Vec::with_capacity(max_bytes);
+    inflate_member(&mut reader, &mut out, max_bytes, &mut None, &mut None)?;
+    let checksum = reader.read_u32_le()?.swap_bytes();
+    if reader.pos != input.len() {
+        return Err(GzipError::CorruptStream);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &out {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    if checksum != (b << 16 | a) {
+        return Err(GzipError::ChecksumMismatch);
+    }
+    Ok(out)
+}
+
 /// Decompress one or more concatenated gzip members (RFC 1952) up to `max_bytes`.
 pub fn decompress(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, GzipError> {
     let mut out = Vec::new();
@@ -340,116 +485,13 @@ pub fn decompress(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, GzipError> 
 
         let member_start = out.len();
         let mut reader = BitReader::new(input, pos);
-        loop {
-            let bfinal = reader.read_bits(1)?;
-            let btype = reader.read_bits(2)?;
-            match btype {
-                0 => {
-                    let len = reader.read_u16_le()?;
-                    let nlen = reader.read_u16_le()?;
-                    if len != !nlen {
-                        return Err(GzipError::CorruptStream);
-                    }
-                    let count = usize::from(len);
-                    let chunk = reader
-                        .data
-                        .get(reader.pos..reader.pos + count)
-                        .ok_or(GzipError::Truncated)?;
-                    reader.pos += count;
-                    if out.len().saturating_add(count) > max_bytes {
-                        return Err(GzipError::TooLarge);
-                    }
-                    out.extend_from_slice(chunk);
-                }
-                1 => {
-                    if fixed_lit.is_none() {
-                        let mut ll = [0u8; 288];
-                        ll[..144].fill(8);
-                        ll[144..256].fill(9);
-                        ll[256..280].fill(7);
-                        ll[280..288].fill(8);
-                        fixed_lit = Some(Huffman::build(&ll)?);
-                        fixed_dist = Some(Huffman::build(&[5u8; 32])?);
-                    }
-                    inflate_huffman(
-                        &mut reader,
-                        fixed_lit.as_ref().unwrap(),
-                        fixed_dist.as_ref().unwrap(),
-                        &mut out,
-                        member_start,
-                        max_bytes,
-                    )?;
-                }
-                2 => {
-                    let hlit = reader.read_bits(5)? as usize + 257;
-                    let hdist = reader.read_bits(5)? as usize + 1;
-                    let hclen = reader.read_bits(4)? as usize + 4;
-                    if hlit > 286 || hdist > 30 {
-                        return Err(GzipError::CorruptStream);
-                    }
-                    let mut cl_lens = [0u8; 19];
-                    for &slot in CODE_LEN_ORDER.iter().take(hclen) {
-                        cl_lens[slot] = reader.read_bits(3)? as u8;
-                    }
-                    let cl_tree = Huffman::build(&cl_lens)?;
-                    let total = hlit + hdist;
-                    let mut lens = alloc::vec![0u8; total];
-                    let mut i = 0usize;
-                    while i < total {
-                        let sym = cl_tree.decode(&mut reader)?;
-                        match sym {
-                            0..=15 => {
-                                lens[i] = sym as u8;
-                                i += 1;
-                            }
-                            16 => {
-                                if i == 0 {
-                                    return Err(GzipError::CorruptStream);
-                                }
-                                let rep = reader.read_bits(2)? as usize + 3;
-                                let prev = lens[i - 1];
-                                if i + rep > total {
-                                    return Err(GzipError::CorruptStream);
-                                }
-                                lens[i..i + rep].fill(prev);
-                                i += rep;
-                            }
-                            17 => {
-                                let rep = reader.read_bits(3)? as usize + 3;
-                                if i + rep > total {
-                                    return Err(GzipError::CorruptStream);
-                                }
-                                lens[i..i + rep].fill(0);
-                                i += rep;
-                            }
-                            18 => {
-                                let rep = reader.read_bits(7)? as usize + 11;
-                                if i + rep > total {
-                                    return Err(GzipError::CorruptStream);
-                                }
-                                lens[i..i + rep].fill(0);
-                                i += rep;
-                            }
-                            _ => return Err(GzipError::CorruptStream),
-                        }
-                    }
-                    let lit_tree = Huffman::build(&lens[..hlit])?;
-                    let dist_tree = Huffman::build(&lens[hlit..])?;
-                    inflate_huffman(
-                        &mut reader,
-                        &lit_tree,
-                        &dist_tree,
-                        &mut out,
-                        member_start,
-                        max_bytes,
-                    )?;
-                }
-                _ => return Err(GzipError::CorruptStream),
-            }
-            if bfinal != 0 {
-                break;
-            }
-        }
+        inflate_member(
+            &mut reader,
+            &mut out,
+            max_bytes,
+            &mut fixed_lit,
+            &mut fixed_dist,
+        )?;
         let want_crc = reader.read_u32_le()?;
         let want_isize = reader.read_u32_le()?;
         let member_slice = &out[member_start..];
@@ -467,6 +509,26 @@ pub fn decompress(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, GzipError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_zlib_block() {
+        let mut block = [
+            120, 156, 43, 78, 76, 205, 47, 46, 30, 37, 70, 18, 1, 0, 14, 140, 210, 141,
+        ];
+        assert_eq!(decompress_zlib(&block, 500).unwrap(), b"saeos".repeat(100));
+        assert!(matches!(
+            decompress_zlib(&block, 499),
+            Err(GzipError::TooLarge)
+        ));
+        for n in 0..block.len() {
+            assert!(decompress_zlib(&block[..n], 500).is_err());
+        }
+        block[17] ^= 1;
+        assert!(matches!(
+            decompress_zlib(&block, 500),
+            Err(GzipError::ChecksumMismatch)
+        ));
+    }
 
     #[test]
     fn decompresses_stored_fixed_dynamic_and_concatenated_gzip() {
