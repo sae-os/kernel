@@ -733,15 +733,14 @@ impl Controller {
         };
         let interfaces = protocol::interfaces(config, low_speed, enabled)
             .ok_or("invalid USB configuration descriptors")?;
+        let configuration = u16::from(config[5]);
+        let shown = config[..config.len().min(96)].to_vec();
         let mut add_flags = 1;
         let pci_address = self.pci_address;
         let context_size = self.regs.context_size;
         let slot = self.input_context(0);
-        for interface in interfaces.into_iter().flatten() {
+        for interface in &interfaces {
             let dci = interface.endpoint * 2 + 1;
-            if add_flags & (1 << dci) != 0 {
-                return Err("duplicate USB boot HID endpoint");
-            }
             add_flags |= 1 << dci;
             let report_size = interface.kind.report_size();
             // A device can send a full packet even with the boot protocol. A
@@ -769,28 +768,82 @@ impl Controller {
             });
         }
         let Some(last) = slot.endpoints.iter().map(|endpoint| endpoint.dci).max() else {
+            crate::kinfo!("xhci: root port {} configuration {:02x?}", port, shown);
             return Ok(false);
         };
         write_word(&mut slot.input, 0, 1, add_flags);
         slot_context(&mut slot.input, context_size, port, speed, last);
         self.context_command(12)?; // Configure Endpoints.
-        let configuration = interfaces
-            .into_iter()
-            .flatten()
-            .next()
-            .unwrap()
-            .configuration;
-        self.control_out(0, 9, u16::from(configuration), 0)?;
-        for interface in interfaces.into_iter().flatten() {
-            self.control_out(0x21, 11, 0, u16::from(interface.number))?; // SET_PROTOCOL(Boot).
+        self.control_out(0, 9, configuration, 0)?;
+        for interface in &interfaces {
+            let dci = interface.endpoint * 2 + 1;
+            if !self.set_format(interface, dci)? {
+                let slot = self.memory.slot.as_mut().unwrap();
+                slot.endpoints.retain(|endpoint| endpoint.dci != dci);
+            }
         }
-        Ok(true)
+        let used = !self.memory.slot.as_ref().unwrap().endpoints.is_empty();
+        if !used {
+            crate::kinfo!("xhci: root port {} configuration {:02x?}", port, shown);
+        }
+        Ok(used)
+    }
+
+    /// Agree on the format of the reports. Returns false if there is none.
+    fn set_format(&mut self, interface: &protocol::Interface, dci: u8) -> Result<bool> {
+        let number = u16::from(interface.number);
+        let size = usize::from(interface.report);
+        // The reset selected the report protocol.
+        if interface.kind == Kind::Mouse && (1..=PAGE).contains(&size) {
+            match self.descriptor_in(0x81, 0x2200, number, size) {
+                Ok(descriptor) => {
+                    let descriptor = descriptor.to_vec();
+                    let slot = self.memory.slot.as_mut().unwrap();
+                    let endpoint = slot.endpoints.iter_mut().find(|e| e.dci == dci).unwrap();
+                    if endpoint.input.set_layout(&descriptor) {
+                        endpoint.report_size = 1;
+                        return Ok(true);
+                    }
+                }
+                Err(error) => self.recover_control(error)?,
+            }
+        }
+        if interface.boot
+            && let Err(error) = self.control_out(0x21, 11, 0, number)
+        {
+            // SET_PROTOCOL(Boot). Receivers without it still send boot reports.
+            self.recover_control(error)?;
+        }
+        Ok(interface.boot)
+    }
+
+    /// Resume endpoint zero after a request that the device refused.
+    fn recover_control(&mut self, error: &'static str) -> Result<()> {
+        if error == EVENT_TIMEOUT {
+            return Err(error);
+        }
+        let slot = self.memory.slot.as_ref().unwrap();
+        let target = u32::from(slot.id) << 24 | 1 << 16;
+        let dequeue = slot.control.resume_address();
+        self.command(Trb::new(14, 0, 0, target))?; // Reset Endpoint.
+        self.command(Trb::new(16, dequeue, 0, target))?; // Set TR Dequeue Pointer.
+        Ok(())
     }
 
     fn control_in(&mut self, value: u16, length: usize) -> Result<&[u8]> {
+        self.descriptor_in(0x80, value, 0, length)
+    }
+
+    fn descriptor_in(
+        &mut self,
+        request_type: u8,
+        value: u16,
+        index: u16,
+        length: usize,
+    ) -> Result<&[u8]> {
         let slot = self.memory.slot.as_mut().unwrap();
         slot.transfer.as_mut_slice()[..length].fill(0);
-        let setup = setup_packet(0x80, 6, value, 0, length as u16);
+        let setup = setup_packet(request_type, 6, value, index, length as u16);
         let addresses = slot.control.submit([
             Trb::new(2, setup, 8, (1 << 6) | (3 << 16)),
             Trb::new(
@@ -889,9 +942,9 @@ impl Controller {
         let residual = event.status & 0xff_ffff;
         if residual <= u32::from(endpoint.length - endpoint.report_size) {
             endpoint.report.sync_for_cpu();
-            endpoint
-                .input
-                .report(&endpoint.report.as_slice()[..usize::from(endpoint.report_size)]);
+            endpoint.input.report(
+                &endpoint.report.as_slice()[..usize::from(endpoint.length) - residual as usize],
+            );
         }
         endpoint.queue(&self.regs, slot.id);
     }

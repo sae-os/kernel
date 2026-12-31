@@ -1,3 +1,5 @@
+#[path = "../src/drivers/xhci/hid.rs"]
+mod hid;
 #[path = "../src/drivers/mouse_packet.rs"]
 mod mouse_packet;
 #[path = "../src/drivers/text_mouse.rs"]
@@ -26,6 +28,55 @@ fn devices_normalize_motion_and_buttons() {
     assert_eq!(serial.feed(42), Some(motion));
     assert_eq!(mouse_packet::usb(&[5, 225, 42, 100]), Some(motion));
     assert_eq!(mouse_packet::usb(&[5, 225]), None);
+}
+
+#[test]
+fn hid_mice_describe_their_reports() {
+    let motion = |dx, dy, buttons| Some(Motion { dx, dy, buttons });
+    // Three buttons and 8-bit axes with a wheel, like the boot protocol.
+    let simple = [
+        5, 1, 9, 2, 0xa1, 1, 9, 1, 0xa1, 0, 5, 9, 0x19, 1, 0x29, 3, 0x15, 0, 0x25, 1, 0x95, 3,
+        0x75, 1, 0x81, 2, 0x95, 1, 0x75, 5, 0x81, 1, 5, 1, 9, 0x30, 9, 0x31, 9, 0x38, 0x15, 0x81,
+        0x25, 0x7f, 0x75, 8, 0x95, 3, 0x81, 6, 0xc0, 0xc0,
+    ];
+    let layout = hid::Layout::parse(&simple).unwrap();
+    assert_eq!(layout.motion(&[5, 225, 42, 1]), motion(-31, 42, 5));
+    assert_eq!(layout.motion(&[5, 225]), None);
+
+    // A receiver: media keys as report 1, then the mouse as report 2 with five
+    // buttons, 12-bit axes and a wheel.
+    let receiver = [
+        5, 0x0c, 9, 1, 0xa1, 1, 0x85, 1, 0x19, 0, 0x2a, 0x3c, 2, 0x15, 0, 0x26, 0x3c, 2, 0x95, 1,
+        0x75, 16, 0x81, 0, 0xc0, 5, 1, 9, 2, 0xa1, 1, 0x85, 2, 9, 1, 0xa1, 0, 5, 9, 0x19, 1, 0x29,
+        5, 0x15, 0, 0x25, 1, 0x95, 5, 0x75, 1, 0x81, 2, 0x95, 1, 0x75, 3, 0x81, 1, 5, 1, 9, 0x30,
+        9, 0x31, 0x16, 1, 0xf8, 0x26, 0xff, 7, 0x75, 12, 0x95, 2, 0x81, 6, 9, 0x38, 0x15, 0x81,
+        0x25, 0x7f, 0x75, 8, 0x95, 1, 0x81, 6, 0xc0, 0xc0,
+    ];
+    let layout = hid::Layout::parse(&receiver).unwrap();
+    // X is -2 and Y is 300, or 0x12c.
+    assert_eq!(
+        layout.motion(&[2, 1, 0xfe, 0xcf, 0x12, 0]),
+        motion(-2, 300, 1)
+    );
+    assert_eq!(layout.motion(&[1, 0xe9, 0]), None);
+    assert_eq!(layout.motion(&[]), None);
+
+    // Absolute axes are not a mouse, and damage never panics.
+    let mut tablet = simple;
+    tablet[49] = 2;
+    assert_eq!(hid::Layout::parse(&tablet), None);
+    for descriptor in [&simple[..], &receiver] {
+        for index in 0..descriptor.len() {
+            let _ = hid::Layout::parse(&descriptor[..index]);
+            for value in 0..=255 {
+                let mut bad = descriptor.to_vec();
+                bad[index] = value;
+                if let Some(layout) = hid::Layout::parse(&bad) {
+                    let _ = layout.motion(&[2; 64]);
+                }
+            }
+        }
+    }
 }
 
 struct TestScreen {

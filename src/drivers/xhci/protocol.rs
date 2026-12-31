@@ -2,6 +2,7 @@
 
 #[cfg_attr(not(host_model), cfg(feature = "usb-keyboard"))]
 use super::super::keymap;
+use alloc::vec::Vec;
 
 pub(super) const CONFIGURATION: u8 = 2;
 pub(super) const CONFIG_HEADER: usize = 9;
@@ -40,60 +41,82 @@ impl Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Interface {
     pub kind: Kind,
-    pub configuration: u8,
+    /// It has the boot protocol. A mouse without it needs its report descriptor.
+    pub boot: bool,
     pub number: u8,
     pub endpoint: u8,
     pub packet_size: u8,
     pub interval: u8,
+    /// Size of the report descriptor, or 0.
+    pub report: u16,
 }
 
+/// The first boot keyboard, the first boot mouse and every HID interface that
+/// can be another mouse. Like other systems, use what comes before damage, as
+/// the descriptors of some receivers are shorter than they claim.
 pub(super) fn interfaces(
     config: &[u8],
     low_speed: bool,
     enabled: impl Fn(Kind) -> bool,
-) -> Option<[Option<Interface>; 2]> {
+) -> Option<Vec<Interface>> {
     let size = configuration_size(config)?;
-    let configuration = *config.get(5)?;
-    if configuration == 0 {
+    if config[5] == 0 {
         return None;
     }
-    let mut descriptors = config.get(CONFIG_HEADER..size)?;
-    let mut interface = None;
-    let mut found = [None; 2];
-    while !descriptors.is_empty() {
-        let length = *descriptors.first()? as usize;
-        if length < 2 {
-            return None;
-        }
-        let (descriptor, remaining) = descriptors.split_at_checked(length)?;
+    let mut descriptors = &config[CONFIG_HEADER..size.min(config.len())];
+    let mut current = None;
+    let mut report = 0;
+    let mut found: Vec<Interface> = Vec::new();
+    while let [length, ..] = *descriptors
+        && length >= 2
+    {
+        let Some((descriptor, remaining)) = descriptors.split_at_checked(length.into()) else {
+            break;
+        };
         descriptors = remaining;
         match descriptor {
-            [_, 4, number, 0, _, 3, 1, protocol @ 1..=2, _, ..] => {
-                let kind = if *protocol == 1 {
-                    Kind::Keyboard
-                } else {
-                    Kind::Mouse
+            [_, 4, number, 0, _, 3, subclass, protocol, _, ..] => {
+                let (kind, boot) = match (subclass, protocol) {
+                    (1, 1) => (Kind::Keyboard, true),
+                    (1, 2) => (Kind::Mouse, true),
+                    _ => (Kind::Mouse, false),
                 };
-                interface = enabled(kind).then_some((*number, kind));
+                current = enabled(kind).then_some((*number, kind, boot));
+                report = 0;
             }
-            [_, 4, ..] => interface = None,
+            [_, 4, ..] => current = None,
+            // The HID descriptor can also follow the endpoint.
+            [_, 0x21, _, _, _, _, 0x22, lo, hi, ..] => {
+                report = u16::from_le_bytes([*lo, *hi]);
+                if let (Some((number, ..)), Some(last)) = (current, found.last_mut())
+                    && last.number == number
+                {
+                    last.report = report;
+                }
+            }
             [_, 5, address, attributes, packet, 0, interval, ..]
                 if address & 0xf0 == 0x80
                     && address & 0x0f != 0
                     && attributes & 3 == 3
                     && *interval != 0 =>
             {
-                if let Some((number, kind)) = interface
+                if let Some((number, kind, boot)) = current
                     && (kind.report_size()..=if low_speed { 8 } else { 64 }).contains(packet)
+                    && found.iter().all(|other| {
+                        other.number != number
+                            && other.endpoint != address & 0xf
+                            && !(boot && other.boot && other.kind == kind)
+                    })
                 {
-                    found[kind as usize].get_or_insert(Interface {
+                    found.push(Interface {
                         kind,
-                        configuration,
+                        boot,
                         number,
                         endpoint: address & 0xf,
                         packet_size: *packet,
                         // xHCI stores the service interval as log2(microframes).
                         interval: interval.ilog2() as u8 + 3,
+                        report,
                     });
                 }
             }

@@ -4,7 +4,9 @@ mod protocol;
 use protocol::{Cursor, Interface, Keys, Kind, configuration_size, interfaces};
 
 fn keyboard(config: &[u8], low_speed: bool) -> Option<Interface> {
-    interfaces(config, low_speed, |kind| kind == Kind::Keyboard)?[0]
+    interfaces(config, low_speed, |kind| kind == Kind::Keyboard)?
+        .first()
+        .copied()
 }
 
 const KEYBOARD: [u8; 25] = [
@@ -113,18 +115,52 @@ fn accepts_mouse_and_keyboard_interfaces_on_the_same_device() {
     config.extend_from_slice(&[9, 4, 1, 0, 1, 3, 1, 2, 0, 7, 5, 0x82, 3, 4, 0, 10]);
     config[2] = config.len() as u8;
     config[4] = 2;
-    let [keyboard, mouse] = interfaces(&config, true, |_| true).unwrap();
-    assert_eq!(keyboard.unwrap().endpoint, 1);
-    let mouse = mouse.unwrap();
+    let found = interfaces(&config, true, |_| true).unwrap();
+    let [keyboard, mouse] = found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(keyboard.endpoint, 1);
     assert_eq!(mouse.kind, Kind::Mouse);
     assert_eq!(mouse.endpoint, 2);
     assert_eq!(mouse.kind.report_size(), 3);
-    assert_eq!(
-        interfaces(&config, true, |kind| kind == Kind::Keyboard).unwrap()[1],
-        None
-    );
+    let keyboards = interfaces(&config, true, |kind| kind == Kind::Keyboard).unwrap();
+    assert_eq!(keyboards, [keyboard]);
     config[38] = 2; // A mouse endpoint must fit all three bytes of the boot report.
-    assert_eq!(interfaces(&config, true, |_| true).unwrap()[1], None);
+    assert_eq!(interfaces(&config, true, |_| true).unwrap(), [keyboard]);
+}
+
+#[test]
+fn accepts_receivers_with_damaged_descriptors() {
+    let mut config = KEYBOARD.to_vec();
+    // A HID mouse without the boot protocol, then a third interface.
+    config.extend_from_slice(&[
+        9, 4, 1, 0, 1, 3, 0, 0, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 79, 0,
+    ]);
+    config.extend_from_slice(&[7, 5, 0x82, 3, 32, 0, 2]);
+    let size = config.len();
+    config[2] = size as u8 + 25;
+    config[4] = 3;
+    let check = |config: &[u8]| {
+        let found = interfaces(config, false, |_| true).unwrap();
+        let [keyboard, mouse] = found[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!((keyboard.kind, keyboard.boot), (Kind::Keyboard, true));
+        assert_eq!(
+            (mouse.kind, mouse.boot, mouse.report),
+            (Kind::Mouse, false, 79)
+        );
+    };
+    check(&config); // Shorter than it claims.
+    for tail in [&[0; 25][..], &[1, 4], &[200, 5, 0x83]] {
+        config.truncate(size);
+        config.extend_from_slice(tail);
+        check(&config);
+    }
+    // The HID descriptor after the endpoint.
+    config.truncate(size);
+    config[size - 16..].rotate_left(9);
+    check(&config);
 }
 
 #[test]

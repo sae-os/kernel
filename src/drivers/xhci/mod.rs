@@ -1,6 +1,8 @@
 //! Polled xHCI driver for directly attached HID and storage devices.
 
 mod controller;
+#[cfg(feature = "usb-mouse")]
+mod hid;
 mod protocol;
 mod quirks;
 mod ring;
@@ -65,7 +67,7 @@ enum Input {
     #[cfg(feature = "usb-keyboard")]
     Keyboard(protocol::Keys),
     #[cfg(feature = "usb-mouse")]
-    Mouse(crate::drivers::mouse::Input),
+    Mouse(crate::drivers::mouse::Input, Option<hid::Layout>),
 }
 
 impl Input {
@@ -74,9 +76,25 @@ impl Input {
             #[cfg(feature = "usb-keyboard")]
             protocol::Kind::Keyboard => Some(Self::Keyboard(protocol::Keys::default())),
             #[cfg(feature = "usb-mouse")]
-            protocol::Kind::Mouse => Some(Self::Mouse(crate::drivers::mouse::Input::new())),
+            protocol::Kind::Mouse => Some(Self::Mouse(crate::drivers::mouse::Input::new(), None)),
             #[allow(unreachable_patterns)]
             _ => None,
+        }
+    }
+
+    /// Use the report descriptor of a mouse instead of the boot protocol.
+    fn set_layout(&mut self, descriptor: &[u8]) -> bool {
+        match self {
+            #[cfg(feature = "usb-mouse")]
+            Self::Mouse(_, layout) => {
+                *layout = hid::Layout::parse(descriptor);
+                layout.is_some()
+            }
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = descriptor;
+                false
+            }
         }
     }
 
@@ -89,13 +107,17 @@ impl Input {
             #[cfg(feature = "usb-keyboard")]
             Self::Keyboard(keys) => {
                 let modes = physical_tty::active_vt_key_modes();
-                keys.report_at(report, time::ticks(), modes, |bytes| {
+                keys.report_at(&report[..8], time::ticks(), modes, |bytes| {
                     physical_tty::push_input_slice(Backend::Display(0), bytes);
                 });
             }
             #[cfg(feature = "usb-mouse")]
-            Self::Mouse(mouse) => {
-                if let Some(motion) = crate::drivers::mouse_packet::usb(report) {
+            Self::Mouse(mouse, layout) => {
+                let motion = match layout {
+                    Some(layout) => layout.motion(report),
+                    None => crate::drivers::mouse_packet::usb(report),
+                };
+                if let Some(motion) = motion {
                     mouse.report(motion);
                 }
             }
@@ -116,7 +138,7 @@ impl Input {
                 });
             }
             #[cfg(feature = "usb-mouse")]
-            Self::Mouse(_) => {
+            Self::Mouse(..) => {
                 let _ = now_ms;
             }
         }
