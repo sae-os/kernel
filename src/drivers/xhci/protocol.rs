@@ -15,6 +15,24 @@ pub(super) fn configuration_size(header: &[u8]) -> Option<usize> {
     (header.len() >= CONFIG_HEADER && size >= CONFIG_HEADER).then_some(size)
 }
 
+/// Whether the descriptors fill the configuration and start with an interface
+/// or an association of interfaces.
+pub(super) fn well_formed(config: &[u8]) -> bool {
+    if configuration_size(config) != Some(config.len())
+        || !matches!(config.get(CONFIG_HEADER + 1), Some(4 | 11))
+    {
+        return false;
+    }
+    let mut rest = config;
+    while let [length, ..] = *rest
+        && length >= 2
+        && let Some(next) = rest.get(length.into()..)
+    {
+        rest = next;
+    }
+    rest.is_empty()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Keyboard,

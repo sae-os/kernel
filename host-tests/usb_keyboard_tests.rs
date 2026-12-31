@@ -130,6 +130,28 @@ fn accepts_mouse_and_keyboard_interfaces_on_the_same_device() {
 }
 
 #[test]
+fn detects_the_leftovers_of_another_descriptor() {
+    // What a receiver sent on a PC. Bytes 8 to 15 are from its device descriptor.
+    let mut config = [
+        9, 2, 0x3b, 0, 2, 1, 0, 0xa0, 0xa7, 0x1e, 0x66, 0, 0, 2, 0, 1, 1, 0, 9, 0x21, 0x10, 1, 0,
+        1, 0x22, 0x43, 0, 7, 5, 0x81, 3, 8, 0, 4, 9, 4, 1, 0, 1, 3, 1, 2, 0, 9, 0x21, 0x10, 1, 0,
+        1, 0x22, 0xb9, 0, 7, 5, 0x82, 3, 8, 0, 2,
+    ];
+    assert!(!protocol::well_formed(&config));
+    config[8..16].copy_from_slice(&[50, 9, 4, 0, 0, 1, 3, 1]);
+    assert!(protocol::well_formed(&config));
+    assert!(!protocol::well_formed(&config[..58]));
+    for low_speed in [false, true] {
+        let found = interfaces(&config, low_speed, |_| true).unwrap();
+        let [keyboard, mouse] = found[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!((keyboard.kind, keyboard.report), (Kind::Keyboard, 67));
+        assert_eq!((mouse.kind, mouse.report), (Kind::Mouse, 185));
+    }
+}
+
+#[test]
 fn accepts_receivers_with_damaged_descriptors() {
     let mut config = KEYBOARD.to_vec();
     // A HID mouse without the boot protocol, then a third interface.

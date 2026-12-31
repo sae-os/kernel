@@ -687,6 +687,7 @@ impl Controller {
             8,
         );
         self.context_command(11)?; // Address Device.
+        scheduler::sleep_ms(10); // Some devices need more than the 2 ms of USB 2.0.
 
         let transfer = self.control_in(0x0100, 8)?;
         let [18, 1, _, _, _, _, _, packet] = transfer else {
@@ -710,6 +711,10 @@ impl Controller {
             self.context_command(13)?; // Evaluate Context updates EP0's packet size.
         }
 
+        // A receiver (1ea7:0066) keeps the part of a descriptor that was not
+        // read and sends it in the next one. Read all of it, as Linux does.
+        self.control_in(0x0100, 18)?;
+
         let header = self.control_in(
             u16::from(protocol::CONFIGURATION) << 8,
             protocol::CONFIG_HEADER,
@@ -719,7 +724,21 @@ impl Controller {
         if size > PAGE {
             return Err("USB configuration exceeds the descriptor buffer");
         }
-        let config = self.control_in(u16::from(protocol::CONFIGURATION) << 8, size)?;
+        let mut config = Vec::new();
+        for attempt in 0..3 {
+            if attempt != 0 {
+                crate::kinfo!("xhci: root port {} sent {:02x?}", port, config);
+                scheduler::sleep_ms(10);
+                self.control_in(0x0100, 18)?;
+            }
+            config = self
+                .control_in(u16::from(protocol::CONFIGURATION) << 8, size)?
+                .to_vec();
+            if protocol::well_formed(&config) {
+                break;
+            }
+        }
+        let config = &config[..];
         if cfg!(feature = "usb-storage")
             && !low_speed
             && let Some(pair) = protocol::bulk_pair(config, speed)
