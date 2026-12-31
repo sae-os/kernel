@@ -109,9 +109,9 @@ impl GopWriter {
         };
 
         match format {
-            PixelFormat::Rgb => ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
+            PixelFormat::Rgb => ((b as u32) << 16) | ((g as u32) << 8) | (r as u32),
             PixelFormat::Bgr | PixelFormat::Unknown => {
-                ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+                ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
             }
         }
     }
@@ -264,9 +264,9 @@ impl GopWriter {
     #[inline]
     fn pack_rgb(&self, (r, g, b): (u8, u8, u8)) -> u32 {
         match self.pixel_format {
-            PixelFormat::Rgb => ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
+            PixelFormat::Rgb => ((b as u32) << 16) | ((g as u32) << 8) | (r as u32),
             PixelFormat::Bgr | PixelFormat::Unknown => {
-                ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+                ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
             }
         }
     }
