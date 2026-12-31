@@ -812,11 +812,18 @@ impl Controller {
     fn set_format(&mut self, interface: &protocol::Interface, dci: u8) -> Result<bool> {
         let number = u16::from(interface.number);
         let size = usize::from(interface.report);
-        // The reset selected the report protocol.
-        if interface.kind == Kind::Mouse && (1..=PAGE).contains(&size) {
-            match self.descriptor_in(0x81, 0x2200, number, size) {
+        // SET_IDLE(0): report only changes. A device may refuse it.
+        if let Err(error) = self.control_out(0x21, 10, 0, number) {
+            self.recover_control(error)?;
+        }
+        // The reset selected the report protocol. Keep it when the format is
+        // known, as receivers can have one protocol for all their interfaces.
+        if (1..=PAGE).contains(&size) {
+            match self.report_descriptor(number, size) {
                 Ok(descriptor) => {
-                    let descriptor = descriptor.to_vec();
+                    if interface.kind == Kind::Keyboard && protocol::is_boot_keyboard(&descriptor) {
+                        return Ok(true);
+                    }
                     let slot = self.memory.slot.as_mut().unwrap();
                     let endpoint = slot.endpoints.iter_mut().find(|e| e.dci == dci).unwrap();
                     if endpoint.input.set_layout(&descriptor) {
@@ -834,6 +841,18 @@ impl Controller {
             self.recover_control(error)?;
         }
         Ok(interface.boot)
+    }
+
+    /// Read a report descriptor again if the device sends only a part of it.
+    fn report_descriptor(&mut self, interface: u16, size: usize) -> Result<Vec<u8>> {
+        let mut descriptor = Vec::new();
+        for _ in 0..3 {
+            descriptor = self.descriptor_in(0x81, 0x2200, interface, size)?.to_vec();
+            if descriptor.len() == size {
+                break;
+            }
+        }
+        Ok(descriptor)
     }
 
     /// Resume endpoint zero after a request that the device refused.

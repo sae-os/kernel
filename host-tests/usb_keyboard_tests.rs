@@ -130,6 +130,27 @@ fn accepts_mouse_and_keyboard_interfaces_on_the_same_device() {
 }
 
 #[test]
+fn hid_keyboards_with_the_boot_format() {
+    // The example of the HID specification, appendix B.1.
+    let boot = [
+        5, 1, 9, 6, 0xa1, 1, 5, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8,
+        0x81, 2, 0x95, 1, 0x75, 8, 0x81, 1, 0x95, 5, 0x75, 1, 5, 8, 0x19, 1, 0x29, 5, 0x91, 2,
+        0x95, 1, 0x75, 3, 0x91, 1, 0x95, 6, 0x75, 8, 0x15, 0, 0x25, 0x65, 5, 7, 0x19, 0, 0x29,
+        0x65, 0x81, 0, 0xc0,
+    ];
+    assert!(protocol::is_boot_keyboard(&boot));
+    let mut with_id = boot.to_vec();
+    with_id.splice(6..6, [0x85, 1]);
+    assert!(!protocol::is_boot_keyboard(&with_id));
+    let mut more_keys = boot;
+    more_keys[47] = 7;
+    assert!(!protocol::is_boot_keyboard(&more_keys));
+    for end in 0..61 {
+        assert!(!protocol::is_boot_keyboard(&boot[..end]));
+    }
+}
+
+#[test]
 fn detects_the_leftovers_of_another_descriptor() {
     // What a receiver sent on a PC. Bytes 8 to 15 are from its device descriptor.
     let mut config = [

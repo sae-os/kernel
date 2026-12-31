@@ -144,6 +144,51 @@ pub(super) fn interfaces(
     Some(found)
 }
 
+/// Whether the only report of a keyboard is the one of the boot protocol: eight
+/// modifier bits, a reserved byte and six keys.
+pub(super) fn is_boot_keyboard(descriptor: &[u8]) -> bool {
+    let (mut page, mut minimum, mut size, mut count) = (0, 0, 0, 0);
+    let mut inputs = 0;
+    let mut rest = descriptor;
+    while let [prefix, after @ ..] = rest {
+        let length = [0, 1, 2, 4][usize::from(prefix & 3)];
+        let Some((data, next)) = after.split_at_checked(length) else {
+            return false;
+        };
+        rest = next;
+        let value = data
+            .iter()
+            .rev()
+            .fold(0u32, |value, byte| value << 8 | u32::from(*byte));
+        match prefix & 0xfc {
+            0x04 => page = value,
+            0x18 => minimum = value,
+            0x74 => size = value,
+            0x94 => count = value,
+            0x80 => {
+                // Bit 0 is a constant and bit 1 separates bits from an array.
+                let expected = match inputs {
+                    0 => (page, minimum, size, count, value & 3) == (7, 0xe0, 1, 8, 2),
+                    1 => size.checked_mul(count) == Some(8) && value & 1 != 0,
+                    2 => (page, minimum, size, count, value & 3) == (7, 0, 8, 6, 0),
+                    _ => false,
+                };
+                if !expected {
+                    return false;
+                }
+                inputs += 1;
+            }
+            // Report IDs, push and pop.
+            0x84 | 0xa4 | 0xb4 => return false,
+            _ => {}
+        }
+        if prefix & 0x0c == 0 {
+            minimum = 0;
+        }
+    }
+    inputs == 3
+}
+
 // HID usages 0x04..=0x38 mapped to the shared US layout's Set 1 indices.
 #[cfg_attr(not(host_model), cfg(feature = "usb-keyboard"))]
 const HID_TO_SET1: [u8; 53] = [
