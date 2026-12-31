@@ -142,8 +142,10 @@ impl<T> SleepRwLock<T> {
     }
 
     pub fn try_read(&self) -> Option<SleepRwLockReadGuard<'_, T>> {
+        // Not `then_some`: it would build a guard after a failure too, and
+        // dropping that guard would release a lock that nobody took.
         self.try_acquire_read(true)
-            .then_some(SleepRwLockReadGuard { lock: self })
+            .then(|| SleepRwLockReadGuard { lock: self })
     }
 
     pub fn read(&self) -> SleepRwLockReadGuard<'_, T> {
