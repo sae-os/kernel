@@ -436,6 +436,8 @@ impl Controller {
     }
 
     fn await_event(&mut self, until: u64, mut accepts: impl FnMut(Trb) -> bool) -> Result<Trb> {
+        // A page of a disk takes about 100 us, much less than a sleep.
+        let started = time::now_ns();
         loop {
             self.check_running()?;
             if let Some(event) = self.next_event() {
@@ -443,6 +445,10 @@ impl Controller {
                     return Ok(event);
                 }
                 self.input_event(event);
+            }
+            if time::now_ns().saturating_sub(started) < 500_000 {
+                core::hint::spin_loop();
+                continue;
             }
             if time::ticks() >= until {
                 return Err(EVENT_TIMEOUT);
