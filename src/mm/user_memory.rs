@@ -155,6 +155,7 @@ pub fn mmap(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn mmap_file(
     id: AddressSpaceId,
     hint: u64,

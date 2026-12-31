@@ -131,11 +131,9 @@ impl BlockCache {
     }
 
     fn maybe_evict_one(&self) {
-        if self.resident.load(Ordering::Relaxed) >= self.max_entries {
-            if self.reclaim_clean(8) == 0 {
-                let _ = self.flush_all();
-                self.reclaim_clean(16);
-            }
+        if self.resident.load(Ordering::Relaxed) >= self.max_entries && self.reclaim_clean(8) == 0 {
+            let _ = self.flush_all();
+            self.reclaim_clean(16);
         }
     }
 
@@ -285,7 +283,7 @@ impl BlockCache {
             let lba = self.dev_lba(start_block)?;
             self.device.write_blocks_vec(lba, &slices)?;
             WRITEBACK_BATCHES.fetch_add(1, Ordering::Relaxed);
-            for (entry, seq) in batch.iter().zip(seqs.into_iter()) {
+            for (entry, seq) in batch.iter().zip(seqs) {
                 entry.clear_dirty_if_unchanged(seq);
             }
             drop(guards);
@@ -315,9 +313,10 @@ impl BlockCache {
                     let idx = shard.clock_hand % shard.entries.len();
                     let evictable = {
                         let entry = &shard.entries[idx];
-                        if entry.dirty.load(Ordering::Acquire) || Arc::strong_count(entry) != 1 {
-                            false
-                        } else if entry.referenced.swap(false, Ordering::AcqRel) && pass == 0 {
+                        if entry.dirty.load(Ordering::Acquire)
+                            || Arc::strong_count(entry) != 1
+                            || (entry.referenced.swap(false, Ordering::AcqRel) && pass == 0)
+                        {
                             false
                         } else if let Some(g) = entry.data.try_read() {
                             g.frame.is_exclusively_owned()

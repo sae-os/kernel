@@ -474,7 +474,7 @@ pub fn program_from_inode(
                 }
             }
             let mut pie = false;
-            for tag in dbuf.chunks_exact(16) {
+            for tag in dbuf.as_chunks::<16>().0 {
                 match u64_at(tag, 0)? {
                     0 => break,
                     1 => return Err(Errno::ENOEXEC),

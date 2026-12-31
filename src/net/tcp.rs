@@ -672,15 +672,13 @@ impl Tcp {
         Ok((self.handle(socket)?.address, None))
     }
     pub fn socket_error(&mut self, socket: &Socket) -> i32 {
-        if let Some(c) = self.connection(socket) {
-            if let Phase::Dead(e) = c.phase
-                && !(e == Errno::ENOTCONN && c.peer_fin)
-            {
-                if !c.error_reported {
-                    c.error_reported = true;
-                    return e as i32;
-                }
-            }
+        if let Some(c) = self.connection(socket)
+            && let Phase::Dead(e) = c.phase
+            && !(e == Errno::ENOTCONN && c.peer_fin)
+            && !c.error_reported
+        {
+            c.error_reported = true;
+            return e as i32;
         }
         0
     }

@@ -143,6 +143,7 @@ pub trait ProcessOps {
         protection: Protection,
         fixed: bool,
     ) -> Result<u64, Errno>;
+    #[allow(clippy::too_many_arguments)]
     fn mmap_file(
         &self,
         _hint: u64,

@@ -199,11 +199,9 @@ impl PageCache {
     }
 
     fn maybe_evict_one(&self) {
-        if self.resident.load(Ordering::Relaxed) >= self.max_entries {
-            if self.reclaim_clean(8) == 0 {
-                let _ = super::writeback_all();
-                self.reclaim_clean(16);
-            }
+        if self.resident.load(Ordering::Relaxed) >= self.max_entries && self.reclaim_clean(8) == 0 {
+            let _ = super::writeback_all();
+            self.reclaim_clean(16);
         }
     }
 
@@ -365,9 +363,10 @@ impl PageCache {
                     let idx = shard.clock_hand % shard.entries.len();
                     let evictable = {
                         let entry = &shard.entries[idx];
-                        if entry.is_dirty() || Arc::strong_count(entry) != 1 {
-                            false
-                        } else if entry.referenced.swap(false, Ordering::AcqRel) && pass == 0 {
+                        if entry.is_dirty()
+                            || Arc::strong_count(entry) != 1
+                            || (entry.referenced.swap(false, Ordering::AcqRel) && pass == 0)
+                        {
                             false
                         } else if let Some(g) = entry.data.try_read() {
                             g.frame.is_exclusively_owned()

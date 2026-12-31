@@ -53,6 +53,12 @@ pub struct Dcache {
     shards: [Mutex<Shard>; SHARDS],
 }
 
+impl Default for Dcache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Dcache {
     pub const fn new() -> Self {
         Self {

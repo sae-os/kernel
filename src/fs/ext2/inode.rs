@@ -1449,13 +1449,13 @@ impl Inode for Ext2Inode {
                     if rec_len < 8 || off + rec_len > EXT2_BLOCK_SIZE {
                         break;
                     }
-                    if ino != 0 && off + 8 + name_len <= EXT2_BLOCK_SIZE {
-                        if let Ok(name) = core::str::from_utf8(&blk[off + 8..off + 8 + name_len])
-                            && name != "."
-                            && name != ".."
-                        {
-                            raw_entries.push((ino, ft, name.to_string()));
-                        }
+                    if ino != 0
+                        && off + 8 + name_len <= EXT2_BLOCK_SIZE
+                        && let Ok(name) = core::str::from_utf8(&blk[off + 8..off + 8 + name_len])
+                        && name != "."
+                        && name != ".."
+                    {
+                        raw_entries.push((ino, ft, name.to_string()));
                     }
                     off += rec_len;
                 }

@@ -327,15 +327,14 @@ impl TimerFdInode {
         if now_ns < expiry {
             return None;
         }
-        if state.interval_ns == 0 {
+        let Some(missed) = (now_ns - expiry).checked_div(state.interval_ns) else {
+            // One-shot: there is no interval.
             state.expiry_ns = None;
-            Some(1)
-        } else {
-            let elapsed = now_ns - expiry;
-            let ticks = elapsed / state.interval_ns + 1;
-            state.expiry_ns = Some(expiry.saturating_add(ticks.saturating_mul(state.interval_ns)));
-            Some(ticks)
-        }
+            return Some(1);
+        };
+        let ticks = missed + 1;
+        state.expiry_ns = Some(expiry.saturating_add(ticks.saturating_mul(state.interval_ns)));
+        Some(ticks)
     }
 }
 

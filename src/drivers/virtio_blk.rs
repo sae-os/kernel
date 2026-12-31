@@ -326,6 +326,7 @@ mod driver {
             }
         }
 
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
         fn execute_staged(
             &self,
             transport: Transport,
@@ -854,6 +855,7 @@ mod driver {
         // Allocate one MSI-X vector per queue with per-CPU affinity; fall back to
         // single-queue MSI-X or polled mode if fewer vectors are available.
         let mut active_queues = num_queues;
+        #[allow(clippy::type_complexity)]
         let mut msix_handlers: Vec<(&'static str, fn(u8), usize)> = (0..active_queues)
             .map(|q| ("virtio-blk", IRQ_HANDLERS[disk_index][q], q % online_cpus))
             .collect();

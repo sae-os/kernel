@@ -166,7 +166,7 @@ pub fn start_writeback_worker() {
             crate::scheduler::sleep_ms(250);
             ticks = ticks.wrapping_add(1);
             let dirty = DIRTY_PAGES.load(Ordering::Relaxed);
-            if dirty >= dirty_bg_limit() || (dirty > 0 && ticks % 8 == 0) {
+            if dirty >= dirty_bg_limit() || (dirty > 0 && ticks.is_multiple_of(8)) {
                 let _ = writeback_all();
             }
         }
