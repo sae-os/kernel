@@ -29,6 +29,14 @@ pub(super) fn layout(
     if visible != base || limit > end {
         return Err("unexpected HDP aperture");
     }
+    // The ROM has no firmware region. Firmware fills it in when it starts the
+    // card, so on a card that it left alone nothing is in use. Keep the end of
+    // VRAM reserved as firmware does, so that both cases have one layout.
+    let (start_kib, fw_kib) = if (start_kib, fw_kib) == (0, 0) {
+        (((end - base) >> 10) as u32 - 32, 32)
+    } else {
+        (start_kib, fw_kib)
+    };
     if fw_kib == 0 || drv_kib == 0 {
         return Err("empty Atom reservation");
     }
@@ -70,6 +78,14 @@ mod tests {
         let l = layout(0x01ff0000, 0, 0, 32, 32).unwrap();
         assert_eq!(l.driver, 0xfff8000..0x10000000);
         assert_eq!(l.firmware, None);
+    }
+    #[test]
+    fn card_that_firmware_did_not_start() {
+        let started = layout(0xf5fff400, 0xf4000000, 8388576, 32, 32).unwrap();
+        let rom = layout(0xf5fff400, 0xf4000000, 0, 0, 32).unwrap();
+        assert_eq!(rom, started);
+        assert_eq!(rom.scratch_offset(), Ok(255 << 20));
+        assert!(layout(0xf5fff400, 0xf4000000, 0, 0, 0).is_err());
     }
     #[test]
     fn reject_invalid_maps() {

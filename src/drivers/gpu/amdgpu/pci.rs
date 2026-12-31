@@ -50,7 +50,8 @@ pub fn check(bars: &[Option<Bar>; 6]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Recheck the live endpoint before BAR5 access. Never change PCI power or decode.
+/// Recheck the live endpoint before BAR5 access. This never changes PCI power or
+/// decode. The probe turns decoding on first.
 pub fn aperture(dev: &PciDevice, read: impl Fn(u8) -> u32) -> Result<(u64, u64), &'static str> {
     if !supported(dev) || read(0) != 0x67df1002 || read(8) != 0x030000ef {
         return Err("unexpected live Polaris identity");

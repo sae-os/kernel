@@ -65,7 +65,8 @@ mod vram;
 use crate::arch::x86_64::acpi;
 use crate::drivers::pci::{
     config::{
-        Address, COMMAND, COMMAND_BUS_MASTER, ConfigSpace, EXPANSION_ROM_BAR, EXPANSION_ROM_ENABLE,
+        Address, COMMAND, COMMAND_BUS_MASTER, COMMAND_MEMORY, ConfigSpace, EXPANSION_ROM_BAR,
+        EXPANSION_ROM_ENABLE,
     },
     config_space,
     device::{Bar, PciDevice, read_expansion_rom},
@@ -791,6 +792,17 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         sdma("amdgpu/polaris10_sdma.bin")?,
         sdma("amdgpu/polaris10_sdma1.bin")?,
     ];
+    // Firmware leaves a card that is not its display closed.
+    if cfg.read16(addr, COMMAND) & COMMAND_MEMORY == 0 {
+        crate::kinfo!("amdgpu: {} turning on PCI memory decoding", addr);
+        crate::drivers::pci::enable(
+            device,
+            crate::drivers::pci::Enable {
+                memory: true,
+                ..Default::default()
+            },
+        );
+    }
 
     let mut window = None;
     let mut vbios_img = None;
