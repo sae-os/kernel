@@ -20,6 +20,9 @@ use alloc::{
 use core::any::Any;
 
 const META: usize = 8192;
+/// Holds the whole tables of a normal image, so that opening files mostly needs
+/// no device reads.
+const META_BLOCKS: usize = 64;
 const RAW: u32 = 1 << 24;
 fn u16at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
@@ -31,9 +34,10 @@ fn u64at(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
 }
 
+#[derive(Clone)]
 struct Cached {
-    offset: u64,
-    encoded: u32,
+    start: u64,
+    next: u64,
     bytes: Arc<Vec<u8>>,
 }
 struct Image {
@@ -42,8 +46,7 @@ struct Image {
     end: u64,
     inodes: u64,
     dirs: u64,
-    ids: u64,
-    num_ids: u16,
+    owners: Vec<u32>,
     block: usize,
     /// Recent metadata blocks. File data goes to `pages`.
     cache: Mutex<VecDeque<Cached>>,
@@ -70,6 +73,18 @@ impl Meta<'_> {
     }
 }
 
+fn inflate(input: Vec<u8>, raw: bool, limit: usize) -> FsResult<Vec<u8>> {
+    let data = if raw {
+        input
+    } else {
+        gzip::decompress_zlib(&input, limit).map_err(|_| EIO)?
+    };
+    if data.is_empty() || data.len() > limit {
+        return Err(EIO);
+    }
+    Ok(data)
+}
+
 impl Image {
     fn raw(&self, offset: u64, n: usize) -> FsResult<Vec<u8>> {
         if offset
@@ -92,62 +107,64 @@ impl Image {
         if len == 0 || len > limit {
             return Err(EIO);
         }
-        let input = self.raw(offset, len)?;
-        let data = if encoded & RAW != 0 {
-            input
-        } else {
-            gzip::decompress_zlib(&input, limit).map_err(|_| EIO)?
-        };
-        if data.is_empty() {
-            return Err(EIO);
-        }
-        Ok(data)
+        inflate(self.raw(offset, len)?, encoded & RAW != 0, limit)
     }
 
-    // Never hold the cache lock across device reads or inflation.
-    fn metadata(&self, offset: u64, encoded: u32) -> FsResult<Arc<Vec<u8>>> {
-        if let Some(hit) = self
-            .cache
-            .lock()
-            .iter()
-            .find(|c| c.offset == offset && c.encoded == encoded)
-        {
-            return Ok(hit.bytes.clone());
-        }
-        let bytes = Arc::new(self.decode(offset, encoded, META)?);
-        let mut cache = self.cache.lock();
-        if cache.len() == 16 {
-            cache.pop_front();
-        }
-        cache.push_back(Cached {
-            offset,
-            encoded,
-            bytes: bytes.clone(),
-        });
-        Ok(bytes)
-    }
+    /// The metadata block at `start`. The lock is never held across a device
+    /// read or inflation.
     fn meta(&self, start: u64, pos: usize) -> FsResult<Meta<'_>> {
-        let tag = u16at(&self.raw(start, 2)?, 0);
-        let len = u32::from(tag & 0x7fff);
-        let raw = if tag & 0x8000 != 0 { RAW } else { 0 };
-        let bytes = self.metadata(start + 2, len | raw)?;
-        if pos >= bytes.len() {
+        let cached = {
+            let mut cache = self.cache.lock();
+            let hit = cache.iter().position(|c| c.start == start);
+            hit.and_then(|i| cache.remove(i)).inspect(|hit| {
+                cache.push_back(hit.clone());
+            })
+        };
+        let block = match cached {
+            Some(block) => block,
+            None => {
+                // One read for the header and the data. The rest of the image
+                // can be shorter than a full block.
+                let left = self.end.saturating_sub(start).min(2 + META as u64);
+                let mut data = self.raw(start, left as usize)?;
+                let tag = u16at(data.get(..2).ok_or(EIO)?, 0);
+                let len = usize::from(tag & 0x7fff);
+                if len > data.len() - 2 {
+                    return Err(EIO);
+                }
+                data.truncate(2 + len);
+                data.drain(..2);
+                let block = Cached {
+                    start,
+                    next: start + 2 + len as u64,
+                    bytes: Arc::new(inflate(data, tag & 0x8000 != 0, META)?),
+                };
+                let mut cache = self.cache.lock();
+                if cache.len() == META_BLOCKS {
+                    cache.pop_front();
+                }
+                cache.push_back(block.clone());
+                block
+            }
+        };
+        if pos >= block.bytes.len() {
             return Err(EIO);
         }
         Ok(Meta {
             fs: self,
-            next: start + 2 + u64::from(len),
-            bytes,
+            next: block.next,
+            bytes: block.bytes,
             pos,
         })
     }
     fn owner(&self, index: u16) -> FsResult<u32> {
-        if index >= self.num_ids {
-            return Err(EIO);
-        }
-        let offset = usize::from(index) * 4;
-        let ptr = u64at(&self.raw(self.ids + (offset / META * 8) as u64, 8)?, 0);
-        Ok(u32at(&self.meta(ptr, offset % META)?.take(4)?, 0))
+        self.owners.get(usize::from(index)).copied().ok_or(EIO)
+    }
+    fn read_owners(&self, ids: u64, count: u16) -> FsResult<Vec<u32>> {
+        let ptr = u64at(&self.raw(ids, 8)?, 0);
+        // Blocks of the table follow each other, as in the other tables.
+        let table = self.meta(ptr, 0)?.take(usize::from(count) * 4)?;
+        Ok(table.chunks(4).map(|id| u32at(id, 0)).collect())
     }
     fn node(self: &Arc<Self>, reference: u64) -> FsResult<Arc<Node>> {
         let mut stream = self.meta(
@@ -448,18 +465,19 @@ impl SquashFs {
         {
             return Err(EINVAL);
         }
-        let fs = Arc::new(Image {
+        let mut fs = Image {
             disk,
             id: new_fs_id(),
             end,
             inodes,
             dirs,
-            ids,
-            num_ids: u16at(&b, 26),
+            owners: Vec::new(),
             block,
             cache: Mutex::new(VecDeque::new()),
             pages: PageCache::new(cache::recommended_page_cache_entries()),
-        });
+        };
+        fs.owners = fs.read_owners(ids, u16at(&b, 26))?;
+        let fs = Arc::new(fs);
         cache::register_participant(Arc::downgrade(&fs) as Weak<dyn CacheParticipant>);
         let root = fs.node(u64at(&b, 32))?;
         if root.stat.kind != InodeKind::Directory {
