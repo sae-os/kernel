@@ -120,7 +120,10 @@ fn build_vdso(manifest_dir: &std::path::Path, out_dir: &std::path::Path) {
         .status()
         .unwrap_or_else(|e| panic!("failed to invoke rustc for vDSO: {e}"));
     if !status.success() {
-        panic!("rustc failed compiling vDSO with exit code: {:?}", status.code());
+        panic!(
+            "rustc failed compiling vDSO with exit code: {:?}",
+            status.code()
+        );
     }
 
     let mut link = if let Some(lld) = find_rust_lld(&rustc) {
@@ -153,7 +156,10 @@ fn build_vdso(manifest_dir: &std::path::Path, out_dir: &std::path::Path) {
         .status()
         .unwrap_or_else(|e| panic!("failed to invoke lld for vDSO: {e}"));
     if !status.success() {
-        panic!("lld failed linking vDSO with exit code: {:?}", status.code());
+        panic!(
+            "lld failed linking vDSO with exit code: {:?}",
+            status.code()
+        );
     }
 
     validate_vdso_elf(&vdso_so);
@@ -167,8 +173,8 @@ fn validate_vdso_elf(path: &std::path::Path) {
     const PF_X: u32 = 1;
     const PF_R: u32 = 4;
 
-    let bytes = std::fs::read(path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    let bytes =
+        std::fs::read(path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
     assert!(
         !bytes.is_empty() && bytes.len() <= VDSO_MAX_BYTES,
         "vDSO ELF size {} exceeds limit {} bytes",

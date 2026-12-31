@@ -437,9 +437,13 @@ mod kernel {
         #[cfg(feature = "amdgpu")]
         pub fn is_translated(&self) -> bool {
             #[cfg(feature = "iommu")]
-            { self.iommu_mapping.is_some() }
+            {
+                self.iommu_mapping.is_some()
+            }
             #[cfg(not(feature = "iommu"))]
-            { false }
+            {
+                false
+            }
         }
 
         /// Where the device reads or writes it (IOVA under strict IOMMU, else physical).

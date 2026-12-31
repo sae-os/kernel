@@ -756,7 +756,9 @@ fn wait_for_gpu_event(seen_events: u32, deadline_ns: Option<u64>) -> FsResult<bo
         if now >= tick {
             return ControlFlow::Break(Ok(true));
         }
-        ControlFlow::Continue(Some(deadline_ns.map_or(tick, |deadline| deadline.min(tick))))
+        ControlFlow::Continue(Some(
+            deadline_ns.map_or(tick, |deadline| deadline.min(tick)),
+        ))
     })
 }
 
@@ -869,10 +871,7 @@ impl RenderClient {
         }
         let handle = {
             let mut inner = self.inner.lock();
-            if let Some((&existing, _)) = inner
-                .bos
-                .iter()
-                .find(|(_, b)| b.bo_id == dmabuf.bo.bo_id)
+            if let Some((&existing, _)) = inner.bos.iter().find(|(_, b)| b.bo_id == dmabuf.bo.bo_id)
             {
                 existing
             } else {
@@ -2609,10 +2608,7 @@ impl DesktopOutput {
                     return Err("desktop hardware stopped during flip");
                 }
                 st.poll_and_retire();
-                let pflip_now = st
-                    .ih
-                    .as_ref()
-                    .map_or(0, |h| h.display_counters().pflip);
+                let pflip_now = st.ih.as_ref().map_or(0, |h| h.display_counters().pflip);
                 pipe.poll_flip_surface(
                     &st.session,
                     target,
@@ -2734,7 +2730,9 @@ impl DesktopOutput {
                         u.pixels
                             .stage(off as usize, &mut st.session.src.as_mut_slice()[..len]);
                         st.session.src.sync_for_device();
-                        if let Err(e) = sdma.copy_vmid0(&mut st.session, packets::SRC, dst_gpu + off, len) {
+                        if let Err(e) =
+                            sdma.copy_vmid0(&mut st.session, packets::SRC, dst_gpu + off, len)
+                        {
                             stage_res = Err(e);
                             break;
                         }

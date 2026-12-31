@@ -193,12 +193,7 @@ impl VramAllocator {
         })
     }
 
-    pub fn alloc(
-        &mut self,
-        size: u64,
-        alignment: u64,
-        cpu_accessible: bool,
-    ) -> Option<VramAlloc> {
+    pub fn alloc(&mut self, size: u64, alignment: u64, cpu_accessible: bool) -> Option<VramAlloc> {
         if cpu_accessible {
             let offset = self.visible.alloc(size, alignment)?;
             Some(VramAlloc {

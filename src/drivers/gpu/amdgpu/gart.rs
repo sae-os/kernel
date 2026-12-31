@@ -261,8 +261,9 @@ pub(super) fn prepare(
     };
     // SAFETY: disjoint from the active SMU firmware region and the saved page.
     // Exclusive boot probe, all prior guards released, display excluded.
-    let (regs, data) =
-        unsafe { paging::map_mmio_pair(PhysAddr(reg), size, PhysAddr(bar + data_start), data_len)? };
+    let (regs, data) = unsafe {
+        paging::map_mmio_pair(PhysAddr(reg), size, PhysAddr(bar + data_start), data_len)?
+    };
     let session = Session {
         device: alloc::borrow::Cow::Owned(device.clone()),
         regs,

@@ -29,7 +29,8 @@ pub(super) fn action<M: UserMemory>(
             restorer: word(16),
             mask: word(24),
         };
-        if action.flags & !(SA_RESTORER | SA_RESTART | SA_SIGINFO | SA_NODEFER | SA_NOCLDWAIT) != 0 {
+        if action.flags & !(SA_RESTORER | SA_RESTART | SA_SIGINFO | SA_NODEFER | SA_NOCLDWAIT) != 0
+        {
             return Err(Errno::EOPNOTSUPP);
         }
         if action.handler > 1 {

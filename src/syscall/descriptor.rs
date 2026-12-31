@@ -336,7 +336,10 @@ pub(super) fn writev<M: UserMemory>(
         let chunk = len.min(super::MAX_TRANSFER);
         let mut buf = alloc::vec![0u8; chunk];
         ctx.memory.read(base, &mut buf)?;
-        let n = match ctx.vfs.write_as(ctx.files, number, &buf, &ctx.process.credentials()) {
+        let n = match ctx
+            .vfs
+            .write_as(ctx.files, number, &buf, &ctx.process.credentials())
+        {
             Ok(n) => n,
             Err(_) if total > 0 => return Ok(total),
             Err(e) => return Err(e),
@@ -475,11 +478,15 @@ pub(super) fn epoll_wait<M: UserMemory>(
 
 /// As for `pselect`, the temporary mask stays until a signal it lets through
 /// has its handler.
-pub(super) fn epoll_pwait<M: UserMemory>(
-    ctx: &Context<'_, M>,
-    args: [u64; 6],
-) -> FsResult<u64> {
-    let [epfd, events_ptr, maxevents, timeout_ms, sigmask_ptr, sigsetsize] = args;
+pub(super) fn epoll_pwait<M: UserMemory>(ctx: &Context<'_, M>, args: [u64; 6]) -> FsResult<u64> {
+    let [
+        epfd,
+        events_ptr,
+        maxevents,
+        timeout_ms,
+        sigmask_ptr,
+        sigsetsize,
+    ] = args;
     if sigmask_ptr != 0 {
         if sigsetsize != 8 {
             return Err(Errno::EINVAL);

@@ -666,7 +666,9 @@ fn check() -> Result<(), &'static str> {
     if HEAP_INITIALIZED.load(Ordering::Acquire) && count == 0 && !allocator.has_small_free() {
         return Err("free list empty after initialization");
     }
-    let dynamic_bytes = SMALL_SLAB_FRAMES.load(Ordering::Relaxed).saturating_mul(4096);
+    let dynamic_bytes = SMALL_SLAB_FRAMES
+        .load(Ordering::Relaxed)
+        .saturating_mul(4096);
     let direct_start = crate::mm::layout::DIRECT_MAP_BASE as usize;
     let direct_end = direct_start.saturating_add(crate::mm::layout::DIRECT_MAP_LIMIT as usize);
     for (class, head) in allocator.small_heads.iter().enumerate() {
@@ -682,8 +684,7 @@ fn check() -> Result<(), &'static str> {
                 return Err("small-class block overflow");
             };
             let in_static = current >= start && node_end <= end;
-            let in_dynamic =
-                dynamic_bytes > 0 && current >= direct_start && node_end <= direct_end;
+            let in_dynamic = dynamic_bytes > 0 && current >= direct_start && node_end <= direct_end;
             if !in_static && !in_dynamic {
                 return Err("small-class block outside heap");
             }

@@ -413,7 +413,11 @@ pub fn shm_create<M: UserMemory>(ctx: &Context<M>, length: u64, options: u64) ->
 /// As in Linux: `NAME_MAX` without "memfd:".
 const MFD_NAME_MAX: usize = 249;
 
-pub fn memfd_create<M: UserMemory>(ctx: &Context<M>, name_ptr: u64, mfd_flags: u64) -> FsResult<u64> {
+pub fn memfd_create<M: UserMemory>(
+    ctx: &Context<M>,
+    name_ptr: u64,
+    mfd_flags: u64,
+) -> FsResult<u64> {
     if mfd_flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 {
         return Err(Errno::EINVAL);
     }

@@ -68,8 +68,7 @@ pub fn init(online_cpus: usize) {
         let vdso_frame = frame::alloc_frame_zeroed().expect("vDSO: out of frames for [vdso]");
         let start = page_idx * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(VDSO_ELF.len());
-        let dst =
-            unsafe { &mut *(phys_to_virt(PhysAddr(vdso_frame.0)).0 as *mut [u8; PAGE_SIZE]) };
+        let dst = unsafe { &mut *(phys_to_virt(PhysAddr(vdso_frame.0)).0 as *mut [u8; PAGE_SIZE]) };
         dst[..end - start].copy_from_slice(&VDSO_ELF[start..end]);
         slot.store(vdso_frame.0, Ordering::Release);
     }

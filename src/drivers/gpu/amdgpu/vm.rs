@@ -69,12 +69,7 @@ pub fn encode_vram_pte(
 }
 
 /// Encode a Polaris10 GTT PTE for an Intel vIOMMU-translated IOVA.
-pub fn encode_gtt_pte(
-    iova: u64,
-    read: bool,
-    write: bool,
-    exec: bool,
-) -> Result<u64, &'static str> {
+pub fn encode_gtt_pte(iova: u64, read: bool, write: bool, exec: bool) -> Result<u64, &'static str> {
     if iova & (PAGE_SIZE - 1) != 0 || iova >= MAX_IOMMU_IOVA {
         return Err("invalid GTT PTE IOVA");
     }
@@ -206,11 +201,7 @@ impl VmTable {
         }
         let mut cursor = va_start;
         // Start from the mapping whose va_start <= cursor (if any).
-        let start_key = self
-            .mappings
-            .range(..=cursor)
-            .next_back()
-            .map(|(&k, _)| k);
+        let start_key = self.mappings.range(..=cursor).next_back().map(|(&k, _)| k);
         if let Some(k) = start_key {
             let m = self.mappings[&k];
             if m.va_end() > cursor {
@@ -599,13 +590,19 @@ mod tests {
 
         // VRAM PTE: 0-based VRAM offset, SYSTEM=0, SNOOPED=0
         let vram = encode_vram_pte(0x1_0000, true, true, true).unwrap();
-        assert_eq!(vram, 0x1_0000 | PTE_VALID | PTE_READABLE | PTE_WRITEABLE | PTE_EXECUTABLE);
+        assert_eq!(
+            vram,
+            0x1_0000 | PTE_VALID | PTE_READABLE | PTE_WRITEABLE | PTE_EXECUTABLE
+        );
         assert_eq!(vram & (PTE_SYSTEM | PTE_SNOOPED), 0);
         assert!(encode_vram_pte(8 << 30, true, false, false).is_err());
 
         // GTT PTE: IOVA < 2^39, SYSTEM=1, SNOOPED=1
         let gtt = encode_gtt_pte(0x20_0000, true, false, false).unwrap();
-        assert_eq!(gtt, 0x20_0000 | PTE_VALID | PTE_SYSTEM | PTE_SNOOPED | PTE_READABLE);
+        assert_eq!(
+            gtt,
+            0x20_0000 | PTE_VALID | PTE_SYSTEM | PTE_SNOOPED | PTE_READABLE
+        );
         assert!(encode_gtt_pte(1 << 39, true, false, false).is_err());
     }
 
@@ -633,14 +630,19 @@ mod tests {
             size: 8192,
             bo_id: 1,
             bo_offset: 0,
-            backing: Backing::Vram { vram_offset: 0x10000 },
+            backing: Backing::Vram {
+                vram_offset: 0x10000,
+            },
             perms,
         };
         let ops = vm.map(m1, &mut pts).unwrap();
         assert_eq!(vm.active_pt_count(), 1);
         assert!(vm.is_range_mapped(0x0020_0000, 8192));
         assert!(!vm.is_range_mapped(0x0020_0000, 12288));
-        assert!(ops.iter().any(|op| matches!(op, PtOp::InstallPt { pde_idx: 1, .. })));
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, PtOp::InstallPt { pde_idx: 1, .. }))
+        );
 
         // Overlapping MAP must fail cleanly without mutating state.
         assert!(vm.map(m1, &mut pts).is_err());
@@ -651,7 +653,9 @@ mod tests {
             size: 4096,
             bo_id: 2,
             bo_offset: 0,
-            backing: Backing::Gtt { iova_base: 0x40_0000 },
+            backing: Backing::Gtt {
+                iova_base: 0x40_0000,
+            },
             perms,
         };
         let (_, _) = vm.replace(m2, &mut pts).unwrap();
@@ -661,7 +665,11 @@ mod tests {
         let (clear_ops, _) = vm.clear(0x0020_0000, 8192).unwrap();
         assert_eq!(vm.mapping_count(), 0);
         assert_eq!(vm.active_pt_count(), 0);
-        assert!(clear_ops.iter().any(|op| matches!(op, PtOp::RemovePt { pde_idx: 1, .. })));
+        assert!(
+            clear_ops
+                .iter()
+                .any(|op| matches!(op, PtOp::RemovePt { pde_idx: 1, .. }))
+        );
     }
 
     #[test]
@@ -669,18 +677,36 @@ mod tests {
         let mut alloc = VmidAllocator::new();
         let a = alloc.acquire(100, 0xf4_0e40_0000, 1);
         let b = alloc.acquire(200, 0xf4_0e40_8000, 1);
-        assert_eq!(a, VmidBinding { vmid: 1, needs_flush: true });
-        assert_eq!(b, VmidBinding { vmid: 2, needs_flush: true });
+        assert_eq!(
+            a,
+            VmidBinding {
+                vmid: 1,
+                needs_flush: true
+            }
+        );
+        assert_eq!(
+            b,
+            VmidBinding {
+                vmid: 2,
+                needs_flush: true
+            }
+        );
 
         // Same generation -> no flush needed.
         assert_eq!(
             alloc.acquire(100, 0xf4_0e40_0000, 1),
-            VmidBinding { vmid: 1, needs_flush: false }
+            VmidBinding {
+                vmid: 1,
+                needs_flush: false
+            }
         );
         // Generation bump -> flush required, same VMID.
         assert_eq!(
             alloc.acquire(100, 0xf4_0e40_0000, 2),
-            VmidBinding { vmid: 1, needs_flush: true }
+            VmidBinding {
+                vmid: 1,
+                needs_flush: true
+            }
         );
 
         // Fill remaining 13 VMIDs (3..=15), then acquire 16th client -> evicts LRU (client 200 on VMID 2).
@@ -689,7 +715,13 @@ mod tests {
             assert!((3..=15).contains(&bind.vmid));
         }
         let evicted = alloc.acquire(999, 0xf4_0e50_0000, 1);
-        assert_eq!(evicted, VmidBinding { vmid: 2, needs_flush: true });
+        assert_eq!(
+            evicted,
+            VmidBinding {
+                vmid: 2,
+                needs_flush: true
+            }
+        );
         assert_eq!(alloc.client_for_vmid(2), Some(999));
         assert_eq!(alloc.release_client(999), Some(2));
         assert_eq!(alloc.active_count(), 14);

@@ -114,7 +114,10 @@ impl EpollInode {
         data: u64,
     ) -> FsResult<()> {
         let file_ptr = Arc::as_ptr(file) as usize;
-        if core::ptr::eq(file.inode.as_ref() as *const dyn Inode as *const (), self as *const Self as *const ()) {
+        if core::ptr::eq(
+            file.inode.as_ref() as *const dyn Inode as *const (),
+            self as *const Self as *const (),
+        ) {
             return Err(Errno::EINVAL);
         }
         let mut entries = self.entries.lock();
@@ -293,9 +296,7 @@ impl TimerFdInode {
     ) -> (u64, u64) {
         let mut state = self.state.lock();
         let old_interval = state.interval_ns;
-        let old_remaining = state
-            .expiry_ns
-            .map_or(0, |exp| exp.saturating_sub(now_ns));
+        let old_remaining = state.expiry_ns.map_or(0, |exp| exp.saturating_sub(now_ns));
         if value_ns == 0 {
             state.expiry_ns = None;
             state.interval_ns = 0;
@@ -316,9 +317,7 @@ impl TimerFdInode {
     /// Returns `(interval_ns, remaining_ns)`.
     pub fn gettime(&self, now_ns: u64) -> (u64, u64) {
         let state = self.state.lock();
-        let remaining = state
-            .expiry_ns
-            .map_or(0, |exp| exp.saturating_sub(now_ns));
+        let remaining = state.expiry_ns.map_or(0, |exp| exp.saturating_sub(now_ns));
         (state.interval_ns, remaining)
     }
 
@@ -663,9 +662,9 @@ pub fn flock_apply(inode: usize, owner: usize, operation: u32) -> FsResult<()> {
     let want_ex = op == LOCK_EX;
     let try_lock = || {
         let mut table = FLOCKS.lock();
-        let conflict = table.iter().any(|e| {
-            e.inode == inode && e.owner != owner && (want_ex || e.exclusive)
-        });
+        let conflict = table
+            .iter()
+            .any(|e| e.inode == inode && e.owner != owner && (want_ex || e.exclusive));
         if conflict {
             return false;
         }
