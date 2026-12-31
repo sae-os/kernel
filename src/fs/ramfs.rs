@@ -30,9 +30,10 @@ pub const DEFAULT_LIMIT: u64 = 64 << 20;
 
 /// The root filesystem's limit on a machine with `usable` bytes of RAM:
 /// half of it, as Linux's tmpfs (a video and its sound can be ~55 MB),
-/// and never less than [`DEFAULT_LIMIT`].
+/// and never less than [`DEFAULT_LIMIT`]. Files live in the page heap, and
+/// the kernel panics if that is full, so they get at most half of it.
 pub fn root_limit(usable: u64) -> u64 {
-    (usable / 2).max(DEFAULT_LIMIT)
+    (usable / 2).clamp(DEFAULT_LIMIT, 2 << 30)
 }
 
 struct Shared {

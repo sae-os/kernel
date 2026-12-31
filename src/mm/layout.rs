@@ -5,9 +5,9 @@
 //!                                                  empty in the kernel root after boot
 //! 0xffff_8000_0000_0000 .. 0xffff_bfff_ffff_ffff  direct map of physical memory, 64 TiB
 //!                                                  (PML4 256..=383)
-//! 0xffff_c000_0000_0000 .. +1 GiB                  page-backed heap        (PML4 384)
-//! 0xffff_c000_4000_0000 .. +512 MiB                kernel stack arena      (PML4 384)
-//! 0xffff_c000_8000_0000 .. +512 MiB                scatter-gather DMA vmap (PML4 384)
+//! 0xffff_c000_0000_0000 .. +4 GiB                  page-backed heap        (PML4 384)
+//! 0xffff_c001_0000_0000 .. +512 MiB                kernel stack arena      (PML4 384)
+//! 0xffff_c001_2000_0000 .. +512 MiB                scatter-gather DMA vmap (PML4 384)
 //! 0xffff_ffff_8000_0000 .. 0xffff_ffff_ffff_ffff  kernel image, top 2 GiB (PML4 511)
 //! ```
 //!
@@ -28,10 +28,11 @@ pub const DIRECT_MAP_LIMIT: u64 = 1 << 46;
 
 pub const KERNEL_VM_BASE: u64 = 0xffff_c000_0000_0000;
 pub const PAGE_HEAP_BASE: u64 = KERNEL_VM_BASE;
-pub const PAGE_HEAP_SIZE: u64 = 1 << 30;
+/// Also holds the files of ramfs, which may use half of it.
+pub const PAGE_HEAP_SIZE: u64 = 4 << 30;
 pub const STACK_ARENA_BASE: u64 = KERNEL_VM_BASE + PAGE_HEAP_SIZE;
 pub const STACK_ARENA_SIZE: u64 = 512 << 20;
-pub const DMA_VMAP_BASE: u64 = 0xffff_c000_8000_0000;
+pub const DMA_VMAP_BASE: u64 = STACK_ARENA_BASE + STACK_ARENA_SIZE;
 pub const DMA_VMAP_SIZE: u64 = 512 << 20;
 
 pub const KERNEL_IMAGE_BASE: u64 = 0xffff_ffff_8000_0000;
