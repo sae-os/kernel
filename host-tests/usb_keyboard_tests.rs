@@ -126,3 +126,35 @@ fn accepts_mouse_and_keyboard_interfaces_on_the_same_device() {
     config[38] = 2; // A mouse endpoint must fit all three bytes of the boot report.
     assert_eq!(interfaces(&config, true, |_| true).unwrap()[1], None);
 }
+
+#[test]
+fn usb_storage_descriptor_requires_matching_bulk_endpoints() {
+    let config = [
+        9, 2, 32, 0, 1, 1, 0, 128, 50, 9, 4, 0, 0, 2, 8, 6, 80, 0, 7, 5, 129, 2, 0, 2, 0, 7, 5, 2,
+        2, 0, 2, 0,
+    ];
+    let pair = protocol::bulk_pair(&config, 3).unwrap();
+    assert_eq!(
+        (pair.config, pair.input, pair.output, pair.packet),
+        (1, 3, 4, 512)
+    );
+    for end in 0..config.len() {
+        assert!(protocol::bulk_pair(&config[..end], 3).is_none());
+    }
+    for (index, value) in [
+        (5, 0),
+        (9, 0),
+        (13, 1),
+        (14, 3),
+        (16, 98),
+        (20, 128),
+        (21, 3),
+        (27, 130),
+        (30, 4),
+    ] {
+        let mut bad = config;
+        bad[index] = value;
+        assert!(protocol::bulk_pair(&bad, 3).is_none());
+    }
+    assert!(protocol::bulk_pair(&config, 4).is_none());
+}

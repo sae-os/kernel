@@ -1,5 +1,7 @@
 #[cfg(feature = "ac97")]
 pub mod ac97;
+mod ahci;
+pub mod atapi;
 #[cfg(feature = "bochs-vbe")]
 pub mod bochs_vbe;
 pub mod console;
@@ -20,6 +22,7 @@ pub mod mouse;
 #[cfg(feature = "gpm")]
 mod mouse_packet;
 pub mod pci;
+pub mod scsi;
 pub(crate) mod seat;
 pub mod serial;
 #[cfg(feature = "gpm")]
@@ -49,7 +52,11 @@ mod virtio_pci;
 #[cfg(feature = "virtio-rng")]
 pub mod virtio_rng;
 
-#[cfg(any(feature = "usb-keyboard", feature = "usb-mouse"))]
+#[cfg(any(
+    feature = "usb-keyboard",
+    feature = "usb-mouse",
+    feature = "usb-storage"
+))]
 pub mod xhci;
 
 pub use console::{backspace, clear_screen, set_color};

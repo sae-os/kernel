@@ -1,6 +1,10 @@
+use crate::sync::SleepMutex;
+use alloc::sync::Arc;
+mod storage;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::ptr::{read_volatile, write_volatile};
+use storage::Bulk;
 
 use crate::drivers::pci::{self, Enable, MappedBar, device::PciDevice};
 use crate::mm::dma::DmaBuffer;
@@ -158,7 +162,7 @@ impl Registers {
             let header = io.read(offset);
             match header as u8 {
                 1 => io.claim_legacy(offset)?,
-                2 if header >> 24 == 2 => {
+                2 if header >> 24 == 2 || (cfg!(feature = "usb-storage") && header >> 24 == 3) => {
                     port_groups.push(Self::usb2_ports(&io, offset, ports)?);
                 }
                 _ => {}
@@ -297,6 +301,7 @@ struct Slot {
     control: Ring,
     transfer: DmaBuffer,
     endpoints: Vec<Endpoint>,
+    bulk: Option<Bulk>,
 }
 
 impl Slot {
@@ -308,6 +313,7 @@ impl Slot {
             control: Ring::new(device, true)?,
             transfer: dma(device, PAGE)?,
             endpoints: Vec::new(),
+            bulk: None,
         })
     }
 }
@@ -330,6 +336,11 @@ pub(super) struct Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
+        for (_, slot) in &self.memory.active {
+            if let Some(bulk) = &slot.bulk {
+                bulk.detach();
+            }
+        }
         if self.regs.stop() {
             // A halted controller cannot access any of its DMA structures.
             unsafe { ManuallyDrop::drop(&mut self.memory) };
@@ -459,7 +470,7 @@ impl Controller {
         Ok(event)
     }
 
-    pub fn run(&mut self) -> Result<()> {
+    pub fn initialize(mut self) -> Result<Arc<SleepMutex<Self>>> {
         for port in 1..=self.regs.ports {
             if self.port_group(port).is_some() {
                 let status = self.regs.port(port);
@@ -481,26 +492,36 @@ impl Controller {
         }) {
             crate::kinfo!("xhci: no supported USB keyboard found");
         }
+        let shared = Arc::new(SleepMutex::new(self));
+        storage::publish(&shared);
+        Ok(shared)
+    }
+
+    pub fn run(shared: Arc<SleepMutex<Self>>) -> Result<()> {
         let mut next_scan = deadline(100);
         loop {
-            self.check_running()?;
+            let mut ctrl = shared.lock();
+            ctrl.check_running()?;
             for _ in 0..256 {
-                let Some(event) = self.next_event() else {
+                let Some(event) = ctrl.next_event() else {
                     break;
                 };
-                self.input_event(event);
+                ctrl.input_event(event);
             }
             if time::ticks() >= next_scan {
-                self.scan_ports(false)?;
+                ctrl.scan_ports(false)?;
                 next_scan = deadline(100);
             }
             let now_ms = time::ticks();
-            for (_, slot) in &mut self.memory.active {
+            for (_, slot) in &mut ctrl.memory.active {
                 for endpoint in &mut slot.endpoints {
                     endpoint.input.tick(now_ms);
                 }
             }
-            if self.memory.active.is_empty() {
+            let idle = ctrl.memory.active.is_empty();
+            drop(ctrl);
+            storage::publish(&shared);
+            if idle {
                 scheduler::sleep_until(next_scan);
             } else {
                 scheduler::sleep_ms(2);
@@ -528,6 +549,9 @@ impl Controller {
                 let id = self.memory.active[index].1.id;
                 self.disable_slot(id)?;
                 let (_, slot) = self.memory.active.swap_remove(index);
+                if let Some(bulk) = &slot.bulk {
+                    bulk.detach();
+                }
                 for endpoint in &slot.endpoints {
                     crate::kinfo!(
                         "xhci: USB {} disconnected from root port {}",
@@ -562,7 +586,9 @@ impl Controller {
         }
         let status = self.regs.port(port);
         let speed = (status >> 10) & 15;
-        if (group.low_speeds | group.full_speeds) & (1 << speed) == 0 {
+        if (group.low_speeds | group.full_speeds) & (1 << speed) == 0
+            && !(cfg!(feature = "usb-storage") && matches!(speed, 3..=5))
+        {
             return Ok(());
         }
         scheduler::sleep_ms(10); // USB reset recovery.
@@ -644,7 +670,11 @@ impl Controller {
             2 * context_size,
             4,
             0,
-            8,
+            match speed {
+                3 => 64,
+                4 | 5 => 512,
+                _ => 8,
+            },
             slot.control.base(),
             8,
         );
@@ -654,10 +684,13 @@ impl Controller {
         let [18, 1, _, _, _, _, _, packet] = transfer else {
             return Err("invalid USB device descriptor");
         };
-        if !matches!(*packet, 8 | 16 | 32 | 64) || (low_speed && *packet != 8) {
+        if speed >= 4 && *packet == 9 {
+            // SuperSpeed encodes EP0 size as log2(512).
+        } else if speed >= 4 || !matches!(*packet, 8 | 16 | 32 | 64) || (low_speed && *packet != 8)
+        {
             return Err("invalid endpoint zero packet size");
         }
-        if *packet != 8 {
+        if speed < 3 && *packet != 8 {
             let packet = *packet;
             let slot = self.input_context(2);
             write_word(
@@ -679,6 +712,13 @@ impl Controller {
             return Err("USB configuration exceeds the descriptor buffer");
         }
         let config = self.control_in(u16::from(protocol::CONFIGURATION) << 8, size)?;
+        if cfg!(feature = "usb-storage")
+            && !low_speed
+            && let Some(pair) = protocol::bulk_pair(config, speed)
+        {
+            self.configure_bulk(port, speed, pair)?;
+            return Ok(true);
+        }
         let enabled = |kind| match kind {
             Kind::Keyboard => cfg!(feature = "usb-keyboard"),
             Kind::Mouse => cfg!(feature = "usb-mouse"),
@@ -703,7 +743,7 @@ impl Controller {
                 (usize::from(dci) + 1) * context_size,
                 7,
                 interface.interval,
-                interface.packet_size,
+                u16::from(interface.packet_size),
                 ring.base(),
                 u32::from(length),
             );
@@ -751,11 +791,12 @@ impl Controller {
             ),
             Trb::new(4, 0, 0, IOC),
         ]);
-        self.regs.ring(slot.id, 1);
+        let id = slot.id;
+        self.regs.ring(id, 1);
         let mut actual = length;
         let until = deadline(TIMEOUT_MS);
         loop {
-            let event = self.transfer_event(until, &addresses)?;
+            let event = self.transfer_event(id, until, &addresses)?;
             match event.completion() {
                 SHORT_PACKET if event.parameter == addresses[1] => {
                     let residual = (event.status & 0xff_ffff) as usize;
@@ -774,25 +815,19 @@ impl Controller {
 
     fn control_out(&mut self, request_type: u8, request: u8, value: u16, index: u16) -> Result<()> {
         let slot = self.memory.slot.as_mut().unwrap();
-        let addresses = slot.control.submit([
-            Trb::new(
-                2,
-                setup_packet(request_type, request, value, index, 0),
-                8,
-                1 << 6,
-            ),
-            Trb::new(4, 0, 0, (1 << 16) | IOC),
-        ]);
-        self.regs.ring(slot.id, 1);
-        let event = self.transfer_event(deadline(TIMEOUT_MS), &addresses)?;
+        let request = submit_control_out(&self.regs, slot, request_type, request, value, index);
+        self.finish_control_out(request)
+    }
+
+    fn finish_control_out(&mut self, (id, addresses): (u8, [u64; 2])) -> Result<()> {
+        let event = self.transfer_event(id, deadline(TIMEOUT_MS), &addresses)?;
         if event.completion() != SUCCESS || event.parameter != addresses[1] {
             return Err("USB configuration request failed");
         }
         Ok(())
     }
 
-    fn transfer_event(&mut self, until: u64, addresses: &[u64]) -> Result<Trb> {
-        let id = self.memory.slot.as_ref().unwrap().id;
+    fn transfer_event(&mut self, id: u8, until: u64, addresses: &[u64]) -> Result<Trb> {
         self.await_event(until, |event| {
             event.kind() == TRANSFER_EVENT
                 && event.slot() == id
@@ -847,6 +882,28 @@ impl Controller {
     }
 }
 
+/// Queue a request without a data phase. Returns the slot and TRB addresses.
+fn submit_control_out(
+    regs: &Registers,
+    slot: &mut Slot,
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+) -> (u8, [u64; 2]) {
+    let addresses = slot.control.submit([
+        Trb::new(
+            2,
+            setup_packet(request_type, request, value, index, 0),
+            8,
+            1 << 6,
+        ),
+        Trb::new(4, 0, 0, (1 << 16) | IOC),
+    ]);
+    regs.ring(slot.id, 1);
+    (slot.id, addresses)
+}
+
 fn setup_packet(request_type: u8, request: u8, value: u16, index: u16, length: u16) -> u64 {
     u64::from(request_type)
         | (u64::from(request) << 8)
@@ -879,7 +936,7 @@ fn endpoint_context(
     offset: usize,
     kind: u32,
     interval: u8,
-    packet: u8,
+    packet: u16,
     ring: u64,
     average_trb: u32,
 ) {

@@ -193,6 +193,7 @@ mod kernel {
     #[cfg(any(
         feature = "amdgpu",
         feature = "usb-keyboard",
+        feature = "usb-storage",
         feature = "usb-mouse",
         feature = "virtio-gpu",
         feature = "virtio-rng"
@@ -216,7 +217,11 @@ mod kernel {
             matches: crate::drivers::gpu::amdgpu::matches,
             probe: crate::drivers::gpu::amdgpu::probe,
         },
-        #[cfg(any(feature = "usb-keyboard", feature = "usb-mouse"))]
+        #[cfg(any(
+            feature = "usb-keyboard",
+            feature = "usb-mouse",
+            feature = "usb-storage"
+        ))]
         PciDriver {
             name: "xhci",
             matches: crate::drivers::xhci::matches,

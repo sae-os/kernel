@@ -645,6 +645,14 @@ pub fn register_device(name: String, device: Arc<dyn BlockDevice>) -> FsResult<(
     Ok(())
 }
 
+/// Remove a detached device from discovery. Existing handles keep their
+/// original identity and the transport returns ENODEV after removal.
+pub fn unregister_device(id: u64) {
+    BLOCK_DEVICES
+        .lock()
+        .retain(|(_, device)| device.device_id() != id);
+}
+
 /// Look up a registered block device by short name (e.g. `"vda"` or `"vda1"`).
 pub fn find_device(name: &str) -> Option<Arc<dyn BlockDevice>> {
     BLOCK_DEVICES

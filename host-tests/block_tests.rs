@@ -294,3 +294,72 @@ fn squashfs_on_iso() {
         }
     }
 }
+
+#[test]
+fn detached_device_disappears_without_reusing_its_identity() {
+    use crate::fs::block::{find_device, register_device, unregister_device};
+    let disk = Arc::new(RamDisk::new(512, 4).unwrap());
+    let name = "test-usb-unplug";
+    register_device(name.into(), disk.clone()).unwrap();
+    let handle = find_device(name).unwrap();
+    unregister_device(disk.device_id());
+    assert!(find_device(name).is_none());
+    let replacement = Arc::new(RamDisk::new(512, 4).unwrap());
+    register_device(name.into(), replacement.clone()).unwrap();
+    unregister_device(handle.device_id());
+    assert_eq!(
+        find_device(name).unwrap().device_id(),
+        replacement.device_id()
+    );
+    unregister_device(replacement.device_id());
+}
+
+#[path = "../src/drivers/scsi.rs"]
+mod scsi;
+
+/// Fails each READ CAPACITY with the next (sense key, code), then succeeds.
+struct Senses {
+    left: std::cell::RefCell<Vec<(u8, u8)>>,
+    pauses: std::cell::Cell<usize>,
+}
+
+impl scsi::Transport for Senses {
+    fn data_in(&self, cdb: &[u8], data: &mut [u8]) -> Result<(), Errno> {
+        let mut left = self.left.borrow_mut();
+        match (cdb[0], left.first().copied()) {
+            (0x25, None) => {
+                data[..4].copy_from_slice(&99u32.to_be_bytes());
+                data[4..].copy_from_slice(&512u32.to_be_bytes());
+                Ok(())
+            }
+            (0x25, Some(_)) => Err(Errno::EIO),
+            (3, Some((key, code))) => {
+                left.remove(0);
+                (data[2], data[12]) = (key, code);
+                Ok(())
+            }
+            _ => panic!("unexpected command {cdb:?}"),
+        }
+    }
+    fn pause(&self) {
+        self.pauses.set(self.pauses.get() + 1);
+    }
+}
+
+#[test]
+fn scsi_capacity_waits_for_the_medium() {
+    let run = |senses: &[(u8, u8)]| {
+        let drive = Senses {
+            left: senses.to_vec().into(),
+            pauses: 0.into(),
+        };
+        (scsi::capacity(&drive), drive.pauses.get())
+    };
+    assert_eq!(run(&[]), (Ok((100, 512)), 0));
+    // Reset, then two reports that the drive is becoming ready.
+    assert_eq!(run(&[(6, 0x29), (2, 4), (2, 4)]), (Ok((100, 512)), 2));
+    // An empty drive and a medium error fail without waiting.
+    assert_eq!(run(&[(2, 0x3a)]), (Err(Errno::EIO), 0));
+    assert_eq!(run(&[(3, 0x11)]), (Err(Errno::EIO), 0));
+    assert_eq!(run(&[(2, 4); 60]), (Err(Errno::EIO), 50));
+}

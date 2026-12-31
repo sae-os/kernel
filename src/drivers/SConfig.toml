@@ -114,3 +114,11 @@ type = "bool"
 default = false
 feature = "amdgpu"
 help = "With saeos.amdgpu=probe, validate RX 570 PCI resources and SDMA files. Use saeos.amdgpu=discover to also read VRAM capacity through protected MMIO. No GPU execution or display support."
+
+[[option]]
+id = "usb_storage"
+name = "USB mass storage"
+type = "bool"
+default = false
+feature = "usb-storage"
+help = "Read directly attached USB mass storage devices using xHCI bulk-only transport."

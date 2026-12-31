@@ -1,4 +1,4 @@
-//! Polled xHCI driver for directly attached USB boot HID devices.
+//! Polled xHCI driver for directly attached HID and storage devices.
 
 mod controller;
 mod protocol;
@@ -31,16 +31,27 @@ pub fn probe(device: &PciDevice) -> Result<()> {
     Ok(())
 }
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+static SCANNING: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "usb-storage")]
+pub fn wait_for_storage() -> bool {
+    wait(15000, || SCANNING.load(Ordering::Acquire) == 0)
+}
+
 pub fn start() {
     let count = DEVICES.lock().len();
+    SCANNING.store(count, Ordering::Release);
     for _ in 0..count {
-        scheduler::spawn_kernel_task(worker, "usb-hid");
+        scheduler::spawn_kernel_task(worker, "xhci");
     }
 }
 
 fn worker() -> ! {
     let device = DEVICES.lock().pop().expect("xHCI worker has a controller");
-    if let Err(error) = Controller::new(&device).and_then(|mut controller| controller.run()) {
+    let ready = Controller::new(&device).and_then(Controller::initialize);
+    SCANNING.fetch_sub(1, Ordering::AcqRel);
+    if let Err(error) = ready.and_then(Controller::run) {
         crate::kinfo!("xhci: {}: {}", device.address, error);
     }
     drop(device);
@@ -48,6 +59,9 @@ fn worker() -> ! {
 }
 
 enum Input {
+    #[cfg(not(any(feature = "usb-keyboard", feature = "usb-mouse")))]
+    #[allow(dead_code)]
+    Disabled,
     #[cfg(feature = "usb-keyboard")]
     Keyboard(protocol::Keys),
     #[cfg(feature = "usb-mouse")]
@@ -68,6 +82,10 @@ impl Input {
 
     fn report(&mut self, report: &[u8]) {
         match self {
+            #[cfg(not(any(feature = "usb-keyboard", feature = "usb-mouse")))]
+            Self::Disabled => {
+                let _ = report;
+            }
             #[cfg(feature = "usb-keyboard")]
             Self::Keyboard(keys) => {
                 let modes = physical_tty::active_vt_key_modes();
@@ -86,6 +104,10 @@ impl Input {
 
     fn tick(&mut self, now_ms: u64) {
         match self {
+            #[cfg(not(any(feature = "usb-keyboard", feature = "usb-mouse")))]
+            Self::Disabled => {
+                let _ = now_ms;
+            }
             #[cfg(feature = "usb-keyboard")]
             Self::Keyboard(keys) => {
                 let modes = physical_tty::active_vt_key_modes();

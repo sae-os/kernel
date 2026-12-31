@@ -338,3 +338,63 @@ impl Cursor {
         None
     }
 }
+
+/// Endpoint context indices and maximum packet size for SCSI bulk-only storage.
+pub(super) struct BulkPair {
+    pub config: u8,
+    pub input: u8,
+    pub output: u8,
+    pub packet: u16,
+}
+pub(super) fn bulk_pair(config: &[u8], speed: u32) -> Option<BulkPair> {
+    if configuration_size(config)? != config.len() || config[5] == 0 {
+        return None;
+    }
+    let mut pair = BulkPair {
+        config: config[5],
+        input: 0,
+        output: 0,
+        packet: 0,
+    };
+    let mut active = false;
+    let mut rest = config;
+    while !rest.is_empty() {
+        let n = *rest.first()? as usize;
+        if n < 2 {
+            return None;
+        }
+        let d = rest.get(..n)?;
+        rest = &rest[n..];
+        match d[1] {
+            4 if active => break,
+            4 => active = d.len() >= 9 && d[3] == 0 && d[4] == 2 && d[5..8] == [8, 6, 0x50],
+            5 if active && n >= 7 && d[3] & 3 == 2 => {
+                let addr = d[2];
+                let packet = u16::from_le_bytes([d[4], d[5]]);
+                if addr & 0x70 != 0
+                    || addr & 15 == 0
+                    || !matches!(
+                        (speed, packet),
+                        (1, 8 | 16 | 32 | 64) | (3, 512) | (4 | 5, 1024)
+                    )
+                    || (pair.packet != 0 && pair.packet != packet)
+                {
+                    return None;
+                }
+                pair.packet = packet;
+                let input = addr & 128 != 0;
+                let dci = if input {
+                    &mut pair.input
+                } else {
+                    &mut pair.output
+                };
+                if *dci != 0 {
+                    return None;
+                }
+                *dci = (addr & 15) * 2 + u8::from(input);
+            }
+            _ => {}
+        }
+    }
+    (pair.input != 0 && pair.output != 0 && pair.config != 0).then_some(pair)
+}

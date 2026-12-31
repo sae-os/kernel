@@ -381,7 +381,11 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     random::start();
     #[cfg(feature = "gpm")]
     drivers::mouse::start();
-    #[cfg(any(feature = "usb-keyboard", feature = "usb-mouse"))]
+    #[cfg(any(
+        feature = "usb-keyboard",
+        feature = "usb-mouse",
+        feature = "usb-storage"
+    ))]
     drivers::xhci::start();
     #[cfg(feature = "net")]
     net::start();

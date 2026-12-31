@@ -57,6 +57,11 @@ impl Ring {
         self.base() + (self.cursor.index * TRB_BYTES) as u64
     }
 
+    /// Dequeue pointer that skips every submitted transfer, with its cycle bit.
+    pub fn resume_address(&self) -> u64 {
+        self.next_address() | u64::from(self.cursor.cycle)
+    }
+
     fn pointer(&self, index: usize) -> *mut u32 {
         unsafe { self.buffer.as_ptr().add(index * TRB_BYTES).cast() }
     }
