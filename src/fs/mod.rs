@@ -37,6 +37,7 @@ pub mod dcache;
 pub mod devfs;
 pub mod errno;
 pub mod event_fds;
+pub mod exfat;
 pub mod ext2;
 pub mod file;
 pub mod gzip;

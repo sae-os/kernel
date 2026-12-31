@@ -186,24 +186,28 @@ fn vfs_symlinks_and_unmount() {
     assert_eq!(vfs.unmount("/mnt"), Err(Errno::EINVAL));
 }
 
+fn iso_number(dst: &mut [u8], n: u32) {
+    let half = dst.len() / 2;
+    dst[..half].copy_from_slice(&n.to_le_bytes()[..half]);
+    dst[half..].copy_from_slice(&n.to_be_bytes()[4 - half..]);
+}
+
+fn iso_entry(dst: &mut [u8], name: &[u8], start: u32, size: u32, flags: u8) {
+    dst[0] = (33 + name.len()).next_multiple_of(2) as u8;
+    iso_number(&mut dst[2..10], start);
+    iso_number(&mut dst[10..18], size);
+    dst[25] = flags;
+    iso_number(&mut dst[28..32], 1);
+    dst[32] = name.len() as u8;
+    dst[33..33 + name.len()].copy_from_slice(name);
+}
+
 #[test]
 fn iso9660_contiguous_image() {
     use crate::fs::Errno::*;
     use crate::fs::iso9660::Volume;
-    fn both(dst: &mut [u8], n: u32) {
-        let half = dst.len() / 2;
-        dst[..half].copy_from_slice(&n.to_le_bytes()[..half]);
-        dst[half..].copy_from_slice(&n.to_be_bytes()[4 - half..]);
-    }
-    fn entry(dst: &mut [u8], name: &[u8], start: u32, size: u32, flags: u8) {
-        dst[0] = (33 + name.len()).next_multiple_of(2) as u8;
-        both(&mut dst[2..10], start);
-        both(&mut dst[10..18], size);
-        dst[25] = flags;
-        both(&mut dst[28..32], 1);
-        dst[32] = name.len() as u8;
-        dst[33..33 + name.len()].copy_from_slice(name);
-    }
+    use iso_entry as entry;
+    use iso_number as both;
     let mut image = vec![0; 24 * 2048];
     let pvd = &mut image[16 * 2048..17 * 2048];
     pvd[..7].copy_from_slice(b"\x01CD001\x01");
@@ -242,6 +246,190 @@ fn iso9660_contiguous_image() {
         volume(2048, image).file("SAEOS/ROOT.SQF"),
         Err(EIO)
     ));
+}
+
+/// An exFAT partition at block 8 with 1 KiB clusters. The heap starts at block
+/// 16 of the partition and the root directory is cluster 2.
+struct ExFatImage(Vec<u8>);
+
+impl ExFatImage {
+    const PART: usize = 8 * 512;
+    const FAT: usize = Self::PART + 4 * 512;
+
+    fn new() -> Self {
+        let mut disk = vec![0; 256 * 1024];
+        disk[446 + 4] = 7;
+        disk[446 + 8] = 8;
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let boot = &mut disk[Self::PART..];
+        boot[3..11].copy_from_slice(b"EXFAT   ");
+        boot[80] = 4;
+        boot[88] = 16;
+        boot[92] = 200;
+        boot[96] = 2;
+        boot[108..110].copy_from_slice(&[9, 1]);
+        boot[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let mut image = Self(disk);
+        image.chain(&[2]);
+        image
+    }
+
+    fn cluster(&mut self, n: u32) -> &mut [u8] {
+        let at = Self::PART + 16 * 512 + (n as usize - 2) * 1024;
+        &mut self.0[at..at + 1024]
+    }
+
+    fn link(&mut self, from: u32, to: u32) {
+        let at = Self::FAT + from as usize * 4;
+        self.0[at..at + 4].copy_from_slice(&to.to_le_bytes());
+    }
+
+    fn chain(&mut self, clusters: &[u32]) {
+        for pair in clusters.windows(2) {
+            self.link(pair[0], pair[1]);
+        }
+        self.link(*clusters.last().unwrap(), u32::MAX);
+    }
+
+    /// Add an entry to the directory in `parent` and store `data`. A file
+    /// without a chain in the FAT is `contiguous`.
+    fn add(
+        &mut self,
+        parent: u32,
+        name: &str,
+        dir: bool,
+        at: &[u32],
+        data: &[u8],
+        contiguous: bool,
+    ) {
+        for (n, part) in at.iter().zip(data.chunks(1024)) {
+            self.cluster(*n)[..part.len()].copy_from_slice(part);
+        }
+        if !contiguous {
+            self.chain(at);
+        }
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let mut set = vec![0; 64];
+        set[0] = 0x85;
+        set[1] = 1 + name.len().div_ceil(15) as u8;
+        set[4] = if dir { 0x10 } else { 0x20 };
+        set[32] = 0xc0;
+        set[33] = 1 | u8::from(contiguous) << 1;
+        set[35] = name.len() as u8;
+        set[52..56].copy_from_slice(&at[0].to_le_bytes());
+        set[56..64].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        for part in name.chunks(15) {
+            let mut entry = vec![0xc1, 0];
+            entry.extend(part.iter().flat_map(|c| c.to_le_bytes()));
+            entry.resize(32, 0);
+            set.extend(entry);
+        }
+        let parent = self.cluster(parent);
+        let free = parent.chunks(32).position(|e| e[0] == 0).unwrap() * 32;
+        parent[free..free + set.len()].copy_from_slice(&set);
+    }
+
+    fn find(&self, id: &str) -> crate::fs::FsResult<Vec<u8>> {
+        let disk: Arc<dyn BlockDevice> =
+            Arc::new(RamDisk::from_bytes(512, self.0.clone()).unwrap());
+        let (name, volume) = crate::fs::exfat::find_live(id, [("usb1", disk)])?;
+        assert_eq!(name, "usb1");
+        let file = volume.file("SAEOS/ROOT.SQF")?;
+        let mut data = vec![0; file.size() as usize];
+        assert_eq!(file.read_at(0, &mut data), Ok(data.len()));
+        Ok(data)
+    }
+}
+
+/// The smallest live medium: `/SAEOS/MEDIA.ID` and a 5000 byte `ROOT.SQF`.
+fn live_iso(id: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut image = vec![0; 24 * 2048];
+    let pvd = &mut image[16 * 2048..17 * 2048];
+    pvd[..7].copy_from_slice(b"\x01CD001\x01");
+    iso_number(&mut pvd[80..88], 24);
+    iso_number(&mut pvd[128..132], 2048);
+    iso_entry(&mut pvd[156..], &[0], 18, 2048, 2);
+    iso_entry(&mut image[18 * 2048..], b"SAEOS", 19, 2048, 2);
+    let directory = &mut image[19 * 2048..];
+    iso_entry(directory, b"MEDIA.ID;1", 20, id.len() as u32, 0);
+    let next = directory[0] as usize;
+    iso_entry(&mut directory[next..], b"ROOT.SQF;1", 21, 5000, 0);
+    image[20 * 2048..][..id.len()].copy_from_slice(id.as_bytes());
+    let data: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+    image[21 * 2048..][..5000].copy_from_slice(&data);
+    (image, data)
+}
+
+#[test]
+fn live_image_on_exfat() {
+    let (iso, data) = live_iso("one");
+    let (other, _) = live_iso("two");
+    let run = |start: u32| (start..start + 48).collect::<Vec<_>>();
+    // Contiguous, next to another image and a file that is not an image.
+    let mut image = ExFatImage::new();
+    image.add(2, "notes.txt", false, &[3], b"text", true);
+    image.add(2, "other.iso", false, &run(4), &other, true);
+    image.add(
+        2,
+        "a name longer than one entry.ISO",
+        false,
+        &run(60),
+        &iso,
+        true,
+    );
+    assert_eq!(image.find("one").unwrap(), data);
+    assert_eq!(image.find("three"), Err(Errno::ENOENT));
+    // A copy is not an error.
+    image.add(2, "copy.iso", false, &run(120), &iso, true);
+    assert_eq!(image.find("one").unwrap(), data);
+
+    // Fragmented, two directories down.
+    let mut image = ExFatImage::new();
+    image.add(2, "linux", true, &[3], &[0; 1024], true);
+    image.add(3, "live", true, &[4], &[0; 1024], false);
+    let mut clusters: Vec<u32> = (0..48).map(|i| 10 + i * 3).collect();
+    clusters[20..30].reverse();
+    image.add(4, "saeos.iso", false, &clusters, &iso, false);
+    // A directory that contains itself ends the search too.
+    image.add(4, "loop", true, &[3], &[], true);
+    let at = image
+        .cluster(4)
+        .chunks(32)
+        .rposition(|e| e[0] == 0xc0)
+        .unwrap()
+        * 32;
+    image.cluster(4)[at + 24..at + 32].copy_from_slice(&1024u64.to_le_bytes());
+    assert_eq!(image.find("one").unwrap(), data);
+    assert_eq!(image.find("two"), Err(Errno::ENOENT));
+
+    // Damage is not found, and never a panic or an endless loop.
+    for (from, to) in [
+        (clusters[5], 0),
+        (clusters[5], 5000),
+        (clusters[5], clusters[4]),
+    ] {
+        let mut bad = ExFatImage(image.0.clone());
+        bad.link(from, to);
+        assert_eq!(bad.find("one"), Err(Errno::ENOENT));
+    }
+    for size in [0, 100, u64::MAX, 1 << 40] {
+        let mut bad = ExFatImage(image.0.clone());
+        bad.cluster(4)[56..64].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(bad.find("one"), Err(Errno::ENOENT));
+    }
+    for (offset, value) in [
+        (3, 0),
+        (92, 0),
+        (96, 0),
+        (96, 255),
+        (108, 0),
+        (108, 200),
+        (109, 200),
+    ] {
+        let mut bad = ExFatImage(image.0.clone());
+        bad.0[ExFatImage::PART + offset] = value;
+        assert_eq!(bad.find("one"), Err(Errno::ENOENT));
+    }
 }
 
 #[test]

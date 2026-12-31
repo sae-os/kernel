@@ -512,7 +512,11 @@ pub fn rename(old: &str, new: &str) -> FsResult<()> {
 pub fn mount_live(id: &str) -> FsResult<()> {
     use super::iso9660::Volume;
     use super::squashfs::SquashFs;
-    let (name, volume) = Volume::find_live(id, super::block::registered_devices())?;
+    let devices = super::block::registered_devices();
+    let (name, volume) = match Volume::find_live(id, devices.clone()) {
+        Err(Errno::ENOENT) => super::exfat::find_live(id, devices)?,
+        found => found?,
+    };
     let root = SquashFs::mount(Arc::new(volume.file("SAEOS/ROOT.SQF")?))?;
     let mut mounts = Vec::new();
     for dir in ["bin", "sbin", "lib", "lib64", "usr", "opt", "etc"] {
