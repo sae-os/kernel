@@ -628,9 +628,11 @@ impl Controller {
                 self.memory.active.push((port, slot));
                 return Ok(());
             }
-            Ok(false) => {}
+            Ok(false) => {
+                crate::kinfo!("xhci: no driver for the device on root port {}", port);
+            }
             Err(error) => {
-                crate::kdebug!("xhci: root port {}: {}", port, error);
+                crate::kwarn!("xhci: root port {}: {}", port, error);
                 // A command timeout leaves ring ownership ambiguous.
                 if error == EVENT_TIMEOUT {
                     return Err(error);
@@ -742,7 +744,9 @@ impl Controller {
             }
             add_flags |= 1 << dci;
             let report_size = interface.kind.report_size();
-            let length = interface.packet_size.min(8);
+            // A device can send a full packet even with the boot protocol. A
+            // shorter buffer would fail the transfer and stop the endpoint.
+            let length = interface.packet_size;
             let ring = Ring::new(pci_address, true)?;
             endpoint_context(
                 &mut slot.input,
@@ -874,7 +878,12 @@ impl Controller {
         }
         endpoint.pending = None;
         if !matches!(event.completion(), SUCCESS | SHORT_PACKET) {
-            crate::kdebug!("xhci: HID transfer failed on root port {}", port);
+            crate::kwarn!(
+                "xhci: USB {} on root port {} failed: completion {}",
+                endpoint.kind.name(),
+                port,
+                event.completion()
+            );
             return;
         }
         let residual = event.status & 0xff_ffff;
