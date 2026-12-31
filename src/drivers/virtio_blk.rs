@@ -226,10 +226,20 @@ mod driver {
             self.ring_dma.sync_for_cpu();
             let base = self.base();
             let mut count = 0;
+            let mut armed = None;
             loop {
                 let used_idx = read::<u16>(base, self.layout.used_offset + 2);
                 if used_idx == self.last_used_idx {
-                    break;
+                    if !self.event_idx || armed == Some(used_idx) {
+                        break;
+                    }
+                    // Ask for an interrupt after this index, then look again.
+                    // The device sends none for a request that it completed
+                    // before it saw the new index.
+                    self.write_used_event(used_idx);
+                    fence(Ordering::SeqCst);
+                    armed = Some(used_idx);
+                    continue;
                 }
                 let slot_pos = (self.last_used_idx & (self.layout.queue_size - 1)) as u64;
                 let entry_off = self.layout.used_offset + 4 + slot_pos * 8;
@@ -247,10 +257,6 @@ mod driver {
                         count += 1;
                     }
                 }
-            }
-            if self.event_idx {
-                self.write_used_event(self.last_used_idx);
-                fence(Ordering::SeqCst);
             }
             count
         }
