@@ -32,10 +32,22 @@
 pub const PERIODS: usize = 32;
 /// 512 frames of 16-bit stereo: 10.7 ms at 48 kHz.
 pub const PERIOD_BYTES: usize = 2048;
+const PERIOD_FRAMES: u64 = 512;
 pub const RING_BYTES: usize = PERIODS * PERIOD_BYTES;
 const MAX_QUEUED: usize = PERIODS - 1;
 /// Queued periods that start an idle card: 43 ms at 48 kHz.
 pub const START_PERIODS: usize = 4;
+
+/// How many periods hold `frames` of a program at `rate`, on a card at
+/// `card_rate`. An idle card waits for [`START_PERIODS`], so a lower limit
+/// would stop the writer forever.
+pub fn queue_limit(frames: usize, rate: u32, card_rate: u32) -> usize {
+    let card_frames = (frames as u64)
+        .saturating_mul(card_rate.into())
+        .div_ceil(rate.max(1).into());
+    let periods = card_frames.div_ceil(PERIOD_FRAMES);
+    periods.clamp(START_PERIODS as u64, MAX_QUEUED as u64) as usize
+}
 
 /// What the card reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,10 +164,10 @@ impl Ring {
         }
     }
 
-    /// Where the next bytes go (ring offset, room), or `None` while the
-    /// ring is full: wait for the card.
-    pub fn space(&self) -> Option<(usize, usize)> {
-        (self.queued < MAX_QUEUED).then_some((
+    /// Where the next bytes go (ring offset, room), or `None` while `limit`
+    /// periods ([`queue_limit`]) are queued: wait for the card.
+    pub fn space(&self, limit: usize) -> Option<(usize, usize)> {
+        (self.queued < limit.min(MAX_QUEUED)).then_some((
             self.fill_period * PERIOD_BYTES + self.fill_bytes,
             PERIOD_BYTES - self.fill_bytes,
         ))
@@ -200,7 +212,9 @@ impl Ring {
     /// For a drain: the rest of a partial period, to fill with silence and
     /// then [`Ring::commit`]. `None` if there is no partial period.
     pub fn padding(&self) -> Option<(usize, usize)> {
-        (self.fill_bytes > 0).then(|| self.space()).flatten()
+        (self.fill_bytes > 0)
+            .then(|| self.space(MAX_QUEUED))
+            .flatten()
     }
 
     /// Forget everything (the card has been stopped).

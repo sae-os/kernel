@@ -19,7 +19,9 @@
 //! in order.
 
 use crate::sound::format::{AFMT_S16_LE, AFMT_U8, Converter, Format, Sample};
-use crate::sound::ring::{Action, PERIOD_BYTES, PERIODS, RING_BYTES, Ring, START_PERIODS, Status};
+use crate::sound::ring::{
+    Action, PERIOD_BYTES, PERIODS, RING_BYTES, Ring, START_PERIODS, Status, queue_limit,
+};
 
 struct Rng(u64);
 
@@ -87,6 +89,7 @@ impl FakeCard {
 }
 
 struct World {
+    limit: usize,
     ring: Ring,
     card: FakeCard,
     memory: Vec<u8>,
@@ -102,11 +105,14 @@ struct World {
     full: usize,
     beyond_periods: usize,
     quiet_stops: usize,
+    /// Periods played since the last poll.
+    unpolled: usize,
 }
 
 impl World {
     fn new(kind: Kind) -> Self {
         Self {
+            limit: PERIODS,
             ring: Ring::new(),
             card: FakeCard::new(kind),
             memory: vec![0; RING_BYTES],
@@ -119,6 +125,7 @@ impl World {
             full: 0,
             beyond_periods: 0,
             quiet_stops: 0,
+            unpolled: 0,
         }
     }
 
@@ -186,7 +193,7 @@ impl World {
         let space = if padding {
             self.ring.padding()
         } else {
-            self.ring.space()
+            self.ring.space(self.limit)
         };
         let Some((offset, room)) = space else {
             if !padding {
@@ -225,6 +232,11 @@ impl World {
         if !self.card.started || self.card.halted {
             return;
         }
+        // The `sound` task polls far more often than once per ring.
+        if self.unpolled >= PERIODS / 2 {
+            self.poll();
+        }
+        self.unpolled += 1;
         let start = self.card.current * PERIOD_BYTES;
         let period = &self.memory[start..start + PERIOD_BYTES];
         if self.card.beyond {
@@ -253,6 +265,7 @@ impl World {
 
     /// The core's `poll`: catch up, silence what was played.
     fn poll(&mut self) {
+        self.unpolled = 0;
         let update = self.ring.update(self.card.status());
         if update.halted {
             self.quiet = true;
@@ -327,6 +340,10 @@ fn ring_never_touches_queued_periods_and_plays_everything_in_order() {
                     _ => world.drain(),
                 }
                 assert!(world.ring.queued() < PERIODS);
+                // Another program may allow less than what is queued.
+                if rng.below(500) == 0 {
+                    world.limit = START_PERIODS + rng.below(PERIODS as u64) as usize;
+                }
             }
             world.drain();
             assert_eq!(
@@ -370,11 +387,42 @@ fn a_full_ring_waits_and_the_fill_period_is_never_queued() {
     // Fill everything the ring offers without the card playing.
     while world.write(PERIOD_BYTES, false) > 0 {}
     assert_eq!(world.ring.queued(), PERIODS - 1);
-    assert_eq!(world.ring.space(), None);
+    assert_eq!(world.ring.space(world.limit), None);
     // One period played and noticed: exactly one period of room.
     world.play();
     world.poll();
-    assert_eq!(world.ring.space().map(|(_, room)| room), Some(PERIOD_BYTES));
+    assert_eq!(
+        world.ring.space(world.limit).map(|(_, room)| room),
+        Some(PERIOD_BYTES)
+    );
+}
+
+#[test]
+fn a_program_can_ask_for_a_short_queue() {
+    // SDL: two fragments of 1024 stereo frames, so 43 ms at 48 kHz.
+    assert_eq!(queue_limit(2048, 48_000, 48_000), 4);
+    assert_eq!(queue_limit(2048, 44_100, 48_000), 5);
+    assert_eq!(queue_limit(4096, 48_000, 48_000), 8);
+    // Never less than what starts the card, or more than the ring.
+    assert_eq!(queue_limit(1, 48_000, 48_000), START_PERIODS);
+    assert_eq!(queue_limit(usize::MAX, 1_000, 192_000), PERIODS - 1);
+
+    for kind in [Kind::Ac97, Kind::Looping] {
+        let mut world = World::new(kind);
+        world.limit = START_PERIODS;
+        while world.write(PERIOD_BYTES, false) > 0 {}
+        assert_eq!(world.ring.queued(), START_PERIODS);
+        assert!(world.ring.is_running());
+        // Another writer left more than that, and part of a period. It waits
+        // for the card, and a drain still plays everything.
+        let mut world = World::new(kind);
+        world.write_all(PERIOD_BYTES * 20 + 100);
+        world.limit = START_PERIODS;
+        assert_eq!(world.write(PERIOD_BYTES, false), 0);
+        world.drain();
+        assert_eq!(world.played.len(), 21 * PERIOD_BYTES);
+        assert!(world.written == world.played);
+    }
 }
 
 #[test]
@@ -406,7 +454,10 @@ fn underrun_restarts_from_period_zero_with_the_partial_period() {
         world.poll();
         assert!(!world.ring.is_running());
         assert_eq!(world.ring.pending(), 100);
-        assert_eq!(world.ring.space(), Some((100, PERIOD_BYTES - 100)));
+        assert_eq!(
+            world.ring.space(world.limit),
+            Some((100, PERIOD_BYTES - 100))
+        );
         assert!(
             world.memory.iter().all(|&byte| byte == 0),
             "{kind:?}: played periods are silenced, the partial one is staged"

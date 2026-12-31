@@ -9,7 +9,7 @@ fn assert_invariants(ring: &Ring) {
     assert!(ring.queued() <= PERIODS - 1);
     assert!(ring.pending() < PERIOD_BYTES);
 
-    if let Some((offset, room)) = ring.space() {
+    if let Some((offset, room)) = ring.space(PERIODS) {
         assert!(offset < RING_BYTES);
         assert!(room <= PERIOD_BYTES);
         assert!(offset + room <= RING_BYTES);
@@ -30,7 +30,7 @@ fn ring_space_and_partial_commit_stay_in_bounds() {
 
     let count: usize = kani::any();
     kani::assume(count <= PERIOD_BYTES);
-    assert_eq!(ring.space(), Some((0, PERIOD_BYTES)));
+    assert_eq!(ring.space(PERIODS), Some((0, PERIOD_BYTES)));
     let action = ring.commit(count);
 
     if count == PERIOD_BYTES {

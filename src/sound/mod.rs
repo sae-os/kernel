@@ -30,10 +30,14 @@
 //! rate asked for, 1 to 192 kHz), `SNDCTL_DSP_CHANNELS`, `SNDCTL_DSP_SETFMT`
 //! (`AFMT_U8`, `AFMT_S16_LE`; others get S16 back), `SNDCTL_DSP_SYNC` (wait
 //! until everything written has played), `SNDCTL_DSP_RESET` (stop now),
+//! `SNDCTL_DSP_GETFMTS` (the formats of `SETFMT`), `SNDCTL_DSP_SETFRAGMENT`
+//! (how much may be queued before a write waits, never less than what starts
+//! the card; the size of one fragment has no other effect),
 //! `SNDCTL_DSP_GETODELAY` (bytes written but not yet heard, to within a
 //! period: a player's audio clock).
 //! Each open starts at 48 kHz, S16, stereo. One opener at a time
-//! (`EBUSY`). Unlike OSS, `close` does not wait: queued audio plays out on
+//! (`EBUSY`). With `O_NONBLOCK` a write takes what fits (`EAGAIN` if nothing
+//! does); `poll` always reports the card as writable. Unlike OSS, `close` does not wait: queued audio plays out on
 //! its own, so call `SNDCTL_DSP_SYNC` to know it has.
 //!
 //! `format`, `resample` and `ring` are pure and tested in the host model.
@@ -47,16 +51,22 @@ pub const SNDCTL_DSP_SYNC: u64 = 0x5001;
 pub const SNDCTL_DSP_SPEED: u64 = 0xc004_5002;
 pub const SNDCTL_DSP_SETFMT: u64 = 0xc004_5005;
 pub const SNDCTL_DSP_CHANNELS: u64 = 0xc004_5006;
+/// The number of fragments in the high half, the power of two of their size in
+/// the low one.
+pub const SNDCTL_DSP_SETFRAGMENT: u64 = 0xc004_500a;
+pub const SNDCTL_DSP_GETFMTS: u64 = 0x8004_500b;
 /// `_IOR('P', 23, int)`: bytes written but not yet heard.
 pub const SNDCTL_DSP_GETODELAY: u64 = 0x8004_5017;
 
 #[cfg(not(host_model))]
 mod kernel {
-    use super::format::{AFMT_QUERY, Converter, Format, OUTPUT_FRAME, Sample};
-    use super::ring::{Action, PERIOD_BYTES, PERIODS, RING_BYTES, Ring, Status};
+    use super::format::{
+        AFMT_QUERY, AFMT_S16_LE, AFMT_U8, Converter, Format, OUTPUT_FRAME, Sample,
+    };
+    use super::ring::{Action, PERIOD_BYTES, PERIODS, RING_BYTES, Ring, Status, queue_limit};
     use super::{
-        SNDCTL_DSP_CHANNELS, SNDCTL_DSP_GETODELAY, SNDCTL_DSP_RESET, SNDCTL_DSP_SETFMT,
-        SNDCTL_DSP_SPEED, SNDCTL_DSP_SYNC,
+        SNDCTL_DSP_CHANNELS, SNDCTL_DSP_GETFMTS, SNDCTL_DSP_GETODELAY, SNDCTL_DSP_RESET,
+        SNDCTL_DSP_SETFMT, SNDCTL_DSP_SETFRAGMENT, SNDCTL_DSP_SPEED, SNDCTL_DSP_SYNC,
     };
     use crate::fs::{Errno, FsResult, Inode, InodeKind, Stat};
     use crate::mm::dma::{DmaAddress, DmaBuffer, DmaConstraints};
@@ -65,7 +75,7 @@ mod kernel {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use core::any::Any;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// A playback card, as the core drives it.
     pub trait AudioDevice: Send {
@@ -338,6 +348,7 @@ mod kernel {
             ino,
             fs_id,
             converter: SpinMutex::new(Converter::new(Format::DEFAULT, rate)),
+            queue_bytes: AtomicUsize::new(usize::MAX),
         }))
     }
 
@@ -346,6 +357,8 @@ mod kernel {
         ino: u64,
         fs_id: u64,
         converter: SpinMutex<Converter>,
+        /// What may be queued, in the program's format.
+        queue_bytes: AtomicUsize,
     }
 
     impl DspHandle {
@@ -396,8 +409,25 @@ mod kernel {
             Err(Errno::EINVAL)
         }
 
-        /// Blocks until all of `input` is in the ring.
         fn write_at(&self, _offset: u64, input: &[u8]) -> FsResult<usize> {
+            self.write_stream(input, false)
+        }
+
+        fn is_stream(&self) -> bool {
+            true
+        }
+
+        fn supports_nonblocking(&self) -> bool {
+            true
+        }
+
+        fn poll_events(&self) -> i16 {
+            crate::fs::readiness::POLLOUT
+        }
+
+        /// Blocks until all of `input` is in the ring, or takes what fits now
+        /// with `nonblocking`.
+        fn write_stream(&self, input: &[u8], nonblocking: bool) -> FsResult<usize> {
             self.apply_rate();
             let mut consumed = 0;
             loop {
@@ -407,8 +437,14 @@ mod kernel {
                     if converter.card_rate() != card.rate {
                         *converter = Converter::new(converter.format(), card.rate);
                     }
+                    let format = converter.format();
+                    let limit = queue_limit(
+                        self.queue_bytes.load(Ordering::Relaxed) / format.frame_bytes(),
+                        format.rate,
+                        card.rate,
+                    );
                     while consumed < input.len() {
-                        let Some((offset, room)) = card.ring.space() else {
+                        let Some((offset, room)) = card.ring.space(limit) else {
                             break;
                         };
                         let within = offset % PERIOD_BYTES;
@@ -425,6 +461,13 @@ mod kernel {
                 });
                 if consumed == input.len() {
                     return Ok(input.len());
+                }
+                if nonblocking {
+                    return if consumed > 0 {
+                        Ok(consumed)
+                    } else {
+                        Err(Errno::EAGAIN)
+                    };
                 }
                 crate::scheduler::sleep_ms(wait);
             }
@@ -459,6 +502,15 @@ mod kernel {
                         self.set_format(|format| format.sample = sample)
                     };
                     *value = format.sample.oss();
+                }
+                SNDCTL_DSP_GETFMTS => *value = AFMT_U8 | AFMT_S16_LE,
+                SNDCTL_DSP_SETFRAGMENT => {
+                    let (count, size) = (*value as u32 >> 16, *value as u32 & 0xffff);
+                    if count == 0 || size > 16 {
+                        return Err(Errno::EINVAL);
+                    }
+                    self.queue_bytes
+                        .store((count as usize) << size, Ordering::Relaxed);
                 }
                 SNDCTL_DSP_SYNC => drain(),
                 SNDCTL_DSP_GETODELAY => {
