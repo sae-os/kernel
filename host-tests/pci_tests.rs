@@ -3,7 +3,10 @@
 //! sizing works), empty slots read 0xFFFF, and decoding during a BAR write
 //! is recorded.
 
-use crate::pci::config::{Address, COMMAND_IO, COMMAND_MEMORY, ConfigSpace, EXPANSION_ROM_ENABLE};
+use crate::pci::config::{
+    Address, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO, COMMAND_MEMORY, ConfigSpace,
+    EXPANSION_ROM_ENABLE,
+};
 use crate::pci::device::{Bar, ExpansionRom, read_device, read_expansion_rom};
 use crate::pci::scan::scan;
 use std::cell::{Cell, RefCell};
@@ -275,6 +278,31 @@ fn functions_follow_the_multifunction_bit() {
         !config.reads.borrow().contains(&Address::new(0, 2, 1)),
         "functions of a single-function device are not probed"
     );
+}
+
+#[test]
+fn enabling_a_device_opens_the_bridges_above_it() {
+    let config = FakeConfig::default();
+    let closed = |mut builder: Builder| {
+        builder.function.config[1] = 0;
+        builder
+    };
+    let (outer, inner) = (Address::new(0, 1, 0), Address::new(1, 0, 0));
+    let (other, looped) = (Address::new(0, 2, 0), Address::new(2, 6, 0));
+    config.add(outer, closed(pci_bridge(1)));
+    config.add(inner, closed(pci_bridge(2)));
+    config.add(other, closed(pci_bridge(3)));
+    config.add(looped, closed(pci_bridge(2)));
+    let devices: Vec<_> = [looped, other, inner, outer]
+        .iter()
+        .map(|&address| read_device(&config, address).unwrap())
+        .collect();
+    crate::pci::open_bridges_on(&config, &devices, Address::new(2, 0, 0));
+    let open = COMMAND_MEMORY | COMMAND_BUS_MASTER;
+    assert_eq!(config.read16(outer, COMMAND), open);
+    assert_eq!(config.read16(inner, COMMAND), open);
+    assert_eq!(config.read16(other, COMMAND), 0);
+    assert_eq!(config.read16(looped, COMMAND), 0);
 }
 
 #[test]

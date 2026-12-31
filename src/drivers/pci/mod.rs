@@ -22,6 +22,29 @@ pub mod msi;
 pub mod msix;
 pub mod scan;
 
+/// Let the bridges above `address` pass accesses on, both ways. Firmware can
+/// leave a bridge closed when it did not use the device below it.
+pub fn open_bridges_on(
+    config: &dyn config::ConfigSpace,
+    devices: &[device::PciDevice],
+    address: config::Address,
+) {
+    let mut bus = address.bus;
+    while let Some(bridge) = devices.iter().find(|bridge| {
+        bridge.address.segment == address.segment
+            // Upwards only, so that wrong bus numbers cannot make a loop.
+            && bridge.address.bus < bus
+            && bridge.bridge_buses.is_some_and(|(secondary, _)| secondary == bus)
+    }) {
+        let command = config.read16(bridge.address, config::COMMAND);
+        let open = command | config::COMMAND_MEMORY | config::COMMAND_BUS_MASTER;
+        if open != command {
+            config.write16(bridge.address, config::COMMAND, open);
+        }
+        bus = bridge.address.bus;
+    }
+}
+
 /// True if `device` is a regular PCI endpoint assignable to `/dev/vfio`.
 /// Rejects bridges (header type 1 / class `0x06`: host, ISA, PCI-to-PCI) and
 /// IOMMU system peripherals (`class 0x08, subclass 0x06`).
@@ -426,9 +449,13 @@ mod kernel {
         pub bus_master: bool,
     }
 
-    /// Turn on a device's I/O and/or memory decoding and bus mastering.
+    /// Turn on a device's I/O and/or memory decoding and bus mastering, and
+    /// open the bridges above it for memory accesses and DMA.
     /// Returns the command register as read back.
     pub fn enable(device: &PciDevice, enable: Enable) -> u16 {
+        if enable.memory || enable.bus_master {
+            super::open_bridges_on(&CONFIG, &DEVICES.lock(), device.address);
+        }
         let mut command = CONFIG.read16(device.address, COMMAND);
         if enable.io {
             command |= COMMAND_IO;
