@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod arch;
+#[cfg(feature = "backtrace")]
 pub mod backtrace;
 pub mod boot;
 #[cfg(feature = "boot-test")]
@@ -16,6 +17,7 @@ pub mod crypto;
 pub mod drivers;
 pub mod exec;
 pub mod fatal;
+#[cfg(feature = "firmware")]
 pub mod firmware;
 pub mod fs;
 pub mod init;
@@ -372,6 +374,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     #[cfg(feature = "serial")]
     drivers::serial::enable_receive_interrupts();
     scheduler::init();
+    #[cfg(feature = "firmware")]
     firmware::start();
     fs::cache::start_writeback_worker();
     drivers::fb::start_workers();
@@ -383,11 +386,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     random::start();
     #[cfg(feature = "gpm")]
     drivers::mouse::start();
-    #[cfg(any(
-        feature = "usb-keyboard",
-        feature = "usb-mouse",
-        feature = "usb-storage"
-    ))]
+    #[cfg(feature = "xhci")]
     drivers::xhci::start();
     #[cfg(feature = "net")]
     net::start();

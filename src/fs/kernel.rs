@@ -9,15 +9,22 @@ use super::inode::{DirEntry, FileSystem, Stat};
 #[cfg(feature = "procfs")]
 use super::procfs::{Generator, ProcFs};
 use super::ramfs::RamFs;
+#[cfg(feature = "sysfs")]
 use super::sysfs::{Entry, SysFs};
 use super::vfs::Vfs;
 use crate::boot::boot_info::{BootInfo, DisplayMode, PhysicalRange};
+#[cfg(feature = "sysfs")]
 use crate::drivers::{fb, pci};
 use crate::mm::PhysAddr;
 use crate::mm::paging::phys_to_virt;
+#[cfg(any(feature = "sysfs", feature = "live-media", feature = "procfs"))]
+use alloc::format;
+#[cfg(feature = "sysfs")]
 use alloc::string::String;
+use alloc::sync::Arc;
+#[cfg(feature = "sysfs")]
+use alloc::vec;
 use alloc::vec::Vec;
-use alloc::{format, sync::Arc, vec};
 
 pub static VFS: Vfs = Vfs::new();
 
@@ -117,6 +124,7 @@ pub fn mount_devices(boot_info: &BootInfo) {
         DevFs::with_terminals(shared, display, cfg!(feature = "serial")),
     );
     mount_pseudo("/dev/shm", super::ramfs::RamFs::shared_memory());
+    #[cfg(feature = "sysfs")]
     mount_pseudo("/sys", sysfs());
     #[cfg(feature = "procfs")]
     mount_pseudo(
@@ -155,7 +163,7 @@ pub fn mount_devices(boot_info: &BootInfo) {
                 let entries: Vec<_> = files
                     .into_iter()
                     .map(|(name, read)| (name, super::procfs::Entry::File(read)))
-                    .chain(core::iter::once((
+                    .chain(cfg!(feature = "kmsg").then_some((
                         "kmsg",
                         super::procfs::Entry::Custom {
                             mode: 0o400,
@@ -187,6 +195,7 @@ pub fn mount_devices(boot_info: &BootInfo) {
     );
 }
 
+#[cfg(feature = "sysfs")]
 fn sysfs() -> Arc<SysFs> {
     let framebuffers = (0..fb::count())
         .map(|index| {
@@ -398,6 +407,7 @@ fn proc_meminfo() -> Vec<u8> {
 
 /// Honor optional `saeos.mount=/dev/vda:/work` kernel command line parameter
 /// after the scheduler and interrupts are active.
+#[cfg(feature = "ext2")]
 pub fn auto_mount_cmdline() {
     let Some(spec) = crate::cmdline::params().get("saeos.mount") else {
         return;
@@ -521,11 +531,13 @@ pub fn rename(old: &str, new: &str) -> FsResult<()> {
 
 /// Match the boot image ID before opening a live filesystem. Keep /dev,
 /// /proc, /sys and writable session directories on the original mounts.
+#[cfg(feature = "live-media")]
 pub fn mount_live(id: &str) -> FsResult<()> {
     use super::iso9660::Volume;
     use super::squashfs::SquashFs;
     let devices = super::block::registered_devices();
     let (name, volume) = match Volume::find_live(id, devices.clone()) {
+        #[cfg(feature = "exfat")]
         Err(Errno::ENOENT) => super::exfat::find_live(id, devices)?,
         found => found?,
     };

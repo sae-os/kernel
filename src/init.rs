@@ -26,11 +26,17 @@ pub fn kernel_init() -> ! {
     if params.flag("saeos.perf") {
         crate::perf::enable();
     }
-    #[cfg(feature = "user-test")]
+    #[cfg(all(feature = "user-test", feature = "iso9660"))]
     if params.flag("saeos.iso-test") {
         crate::fs::iso9660::verify_fixture();
     }
+    #[cfg(not(feature = "live-media"))]
+    if params.get("saeos.live").is_some() {
+        panic!("saeos.live requires live-media support")
+    }
+    #[cfg(feature = "live-media")]
     if let Some(id) = params.get("saeos.live") {
+        #[cfg(any(feature = "atapi", feature = "ahci-atapi"))]
         crate::drivers::atapi::discover();
         // See every drive of the first scan, so that duplicates are refused.
         #[cfg(feature = "usb-storage")]
@@ -49,7 +55,12 @@ pub fn kernel_init() -> ! {
             }
         }
     }
+    #[cfg(feature = "ext2")]
     crate::fs::auto_mount_cmdline();
+    #[cfg(not(feature = "ext2"))]
+    if params.get("saeos.mount").is_some() {
+        crate::kwarn!("saeos.mount requires EXT2 support");
+    }
     if params.flag("saeos.kshell") {
         #[cfg(feature = "kernel-shell")]
         {

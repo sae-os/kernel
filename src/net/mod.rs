@@ -1,6 +1,7 @@
 //! One IPv4 interface with a polling NIC worker.
 
 pub mod config;
+#[cfg(any(host_model, feature = "dhcp"))]
 pub mod dhcp;
 pub mod socket;
 pub mod stack;

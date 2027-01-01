@@ -1,0 +1,26 @@
+[[option]]
+id = "usb_keyboard"
+name = "USB keyboard input"
+menu = ["Device drivers", "Input devices"]
+type = "bool"
+default = false
+feature = "usb-keyboard"
+help = "Use a directly attached USB boot keyboard on an xHCI controller."
+
+[[option]]
+id = "usb_mouse"
+name = "USB mouse input"
+menu = ["Device drivers", "Input devices"]
+type = "bool"
+default = true
+feature = "usb-mouse"
+help = "Use a directly attached USB mouse, or the USB tablet of QEMU, on an xHCI controller."
+
+[[option]]
+id = "usb_storage"
+name = "USB mass storage"
+menu = ["Device drivers", "Storage devices"]
+type = "bool"
+default = false
+feature = "usb-storage"
+help = "Read directly attached USB mass storage devices using xHCI bulk-only transport."

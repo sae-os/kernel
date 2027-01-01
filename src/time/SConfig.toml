@@ -6,6 +6,7 @@ description = "Monotonic timer and CMOS wall-clock support."
 [[option]]
 id = "pit"
 name = "PIT monotonic timer"
+menu = ["Timers and clocks"]
 type = "bool"
 default = true
 feature = "pit"
@@ -14,6 +15,7 @@ help = "Enable the 1000 Hz PIT timer and monotonic uptime clock."
 [[option]]
 id = "rtc"
 name = "CMOS real-time clock"
+menu = ["Timers and clocks"]
 type = "bool"
 default = true
 feature = "rtc"
@@ -22,6 +24,7 @@ help = "Enable live wall-clock reads from the CMOS RTC."
 [[option]]
 id = "apic_timer"
 name = "Local APIC timer"
+menu = ["Timers and clocks"]
 type = "bool"
 default = true
 feature = "apic-timer"
@@ -29,7 +32,8 @@ help = "Enable Local APIC timer for high-precision ticks and preemption."
 
 [[option]]
 id = "tsc"
-name = "Time Stamp Counter (TSC)"
+name = "Time stamp counter (TSC)"
+menu = ["Timers and clocks"]
 type = "bool"
 default = true
 feature = "tsc"

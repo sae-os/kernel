@@ -6,47 +6,76 @@ description = "Builds for the automated QEMU tests; the make test targets choose
 [[option]]
 id = "boot_test"
 name = "Unattended boot test"
+menu = ["Kernel hacking"]
 type = "bool"
 default = false
 feature = "boot-test"
+exclusive_group = "boot verdict"
 help = "Replace init with a task that runs the memory, scheduler, PCI and filesystem self-tests and exits QEMU with the verdict (needs -device isa-debug-exit,iobase=0xf4,iosize=0x04)."
 
 [[option]]
 id = "user_test"
 name = "Userspace test verdict"
+menu = ["Kernel hacking"]
 type = "bool"
 default = false
 feature = "user-test"
+exclusive_group = "boot verdict"
 help = "Turn init's exit status into the QEMU exit verdict (0 passes), for test programs run as PID 1, with a task that keeps switching FPU and FS state in and out under them."
 
 [[option]]
 id = "fault_test"
 name = "Fault tests"
+menu = ["Kernel hacking", "Fault injection"]
 type = "bool"
 default = false
 feature = "fault-test"
+exclusive_group = "boot verdict"
 help = "Execute an undefined instruction in a kernel task at boot; the #UD report must name the task."
 
 [[option]]
 id = "panic_lock_test"
 name = "Panic-under-lock test"
+menu = ["Kernel hacking", "Fault injection"]
 type = "bool"
 default = false
 feature = "panic-lock-test"
+exclusive_group = "boot verdict"
 help = "Panic while holding the console and serial locks, as a fault inside println! would; the panic message must still come out."
 
 [[option]]
 id = "qemu_exit"
 name = "QEMU exit device"
+menu = ["Kernel hacking"]
 type = "bool"
 default = false
 feature = "qemu-exit"
-help = "Let the kernel exit QEMU through isa-debug-exit (port 0xf4). The tests above turn this on themselves."
+help = "Allow tests to report results through QEMU isa-debug-exit on port 0xf4. Required test modes enable this automatically."
 
 [[option]]
 id = "firmware_test"
 name = "Firmware loader boot test"
+menu = ["Kernel hacking"]
 type = "bool"
 default = false
 feature = "firmware-test"
+exclusive_group = "boot verdict"
 help = "Require the synthetic firmware-test image and exit QEMU after testing early loading, cancellation and deferred completion."
+
+[[option]]
+id = "perf"
+name = "Process performance counters"
+menu = ["Kernel hacking"]
+type = "bool"
+default = true
+feature = "perf"
+help = "Compile the process benchmark counters. Activate with saeos.perf on the kernel command line."
+
+[[option]]
+id = "backtrace"
+name = "Kernel stack backtraces"
+menu = ["Kernel hacking"]
+type = "bool"
+default = true
+feature = "backtrace"
+help = "Walk validated stack frames on fatal errors. Use scripts/symbolize.sh to decode addresses. The panic message remains available without a backtrace."

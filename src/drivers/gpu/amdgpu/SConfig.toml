@@ -1,0 +1,9 @@
+[[option]]
+id = "amdgpu"
+name = "AMDGPU Polaris 10"
+menu = ["Device drivers", "Graphics support"]
+experimental = true
+type = "bool"
+default = false
+feature = "amdgpu"
+help = "Experimental Polaris 10 driver. Select a mode with saeos.amdgpu= at boot. Probe and discovery inspect the device. Advanced rendering, compute, display and HDMI modes require IOMMU support and matching firmware."

@@ -86,9 +86,9 @@ mod driver {
     use crate::arch::x86_64::{cpu, percpu};
     use crate::drivers::pci::{self, device::PciDevice};
     use crate::drivers::virtio_pci::{Transport, read, write};
-    use crate::fs::block::{
-        BlockDevice, PartitionDevice, new_device_id, parse_gpt, register_device,
-    };
+    use crate::fs::block::{BlockDevice, new_device_id, register_device};
+    #[cfg(feature = "gpt")]
+    use crate::fs::block::{PartitionDevice, parse_gpt};
     use crate::fs::errno::{Errno, FsResult};
     use crate::mm::VirtAddr;
     use crate::mm::dma::{DmaBuffer, DmaConstraints};
@@ -977,6 +977,7 @@ mod driver {
         );
         let _ = register_device(name.clone(), dev.clone());
 
+        #[cfg(feature = "gpt")]
         match parse_gpt(dev.as_ref()) {
             Ok(parts) => {
                 for part in parts {

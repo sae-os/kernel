@@ -1,0 +1,8 @@
+[[option]]
+id = "ext2"
+name = "EXT2 filesystem"
+menu = ["File systems"]
+type = "bool"
+default = true
+feature = "ext2"
+help = "Mount EXT2 volumes and support shared page mappings and saeos.mount= at boot."

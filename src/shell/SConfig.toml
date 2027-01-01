@@ -6,6 +6,7 @@ description = "The in-kernel debug shell."
 [[option]]
 id = "kernel_shell"
 name = "Kernel debug shell"
+menu = ["General setup"]
 type = "bool"
 default = true
 feature = "kernel-shell"

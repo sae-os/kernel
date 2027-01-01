@@ -6,14 +6,16 @@ description = "Kernel task scheduling, context switching, and scheduler validati
 [[option]]
 id = "selftest"
 name = "Scheduler self-test workload"
+menu = ["Kernel hacking", "Kernel self-tests"]
 type = "bool"
 default = false
 feature = "scheduler-selftest"
-help = "Compile scheduler stress tasks and validation instrumentation; keep disabled until the live multi-task stack path is validated."
+help = "Build scheduler stress tasks and validation instrumentation used by the boot self-tests."
 
 [[option]]
 id = "debug"
-name = "Scheduler runtime diagnostics"
+name = "Scheduler diagnostics"
+menu = ["Kernel hacking"]
 type = "bool"
 default = false
 feature = "scheduler-debug"

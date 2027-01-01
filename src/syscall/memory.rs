@@ -80,6 +80,7 @@ pub fn mmap<M: UserMemory>(
             return Err(Errno::EACCES);
         }
         if file.inode.kind() == crate::fs::InodeKind::File {
+            #[cfg(any(host_model, feature = "ext2"))]
             if file
                 .inode
                 .as_any()

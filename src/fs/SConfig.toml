@@ -3,9 +3,15 @@ id = "kernel.fs"
 name = "Filesystems"
 description = "Filesystems mounted at boot besides the root ramfs and /dev."
 
+[config]
+fragments = [
+    "ext2/SConfig.toml",
+]
+
 [[option]]
 id = "procfs"
-name = "/proc filesystem"
+name = "Procfs (/proc)"
+menu = ["File systems", "Pseudo filesystems"]
 type = "bool"
 default = true
 feature = "procfs"
@@ -13,7 +19,8 @@ help = "Mount procfs at /proc: cmdline, interrupts, meminfo, mounts, fb, pci, so
 
 [[option]]
 id = "sysctl"
-name = "Runtime kernel settings (/proc/sys)"
+name = "Sysctl interface"
+menu = ["Kernel interfaces"]
 type = "bool"
 default = true
 feature = "sysctl"
@@ -21,8 +28,72 @@ help = "Enable registered, validated runtime settings. Enables procfs."
 
 [[option]]
 id = "crypto_user_api"
-name = "Restricted crypto sockets"
+name = "AF_ALG userspace interface"
+menu = ["Cryptographic services"]
 type = "bool"
 default = true
 feature = "crypto-user-api"
 help = "Expose approved hash/HMAC/AEAD algorithms through AF_ALG, controlled by runtime sysctl policy. Enables sysctl and procfs."
+
+[[option]]
+id = "iso9660"
+name = "ISO 9660 filesystem"
+menu = ["File systems"]
+type = "bool"
+default = true
+feature = "iso9660"
+help = "Read contiguous files in the primary ISO 9660 namespace on live media."
+
+[[option]]
+id = "squashfs"
+name = "SquashFS filesystem"
+menu = ["File systems"]
+type = "bool"
+default = true
+feature = "squashfs"
+help = "Read gzip-compressed SquashFS 4 live images without tail fragments."
+
+[[option]]
+id = "exfat"
+name = "exFAT live image discovery"
+menu = ["File systems"]
+type = "bool"
+default = true
+feature = "exfat"
+help = "Locate live ISO files on exFAT volumes, including Ventoy disks. General exFAT mounting is unavailable."
+
+[[option]]
+id = "sysfs"
+name = "Sysfs (/sys)"
+menu = ["File systems", "Pseudo filesystems"]
+type = "bool"
+default = true
+feature = "sysfs"
+help = "Mount the read-only hardware attribute tree at /sys."
+
+[[option]]
+id = "initramfs_gzip"
+name = "Gzip decompression"
+menu = ["General setup", "Initramfs support"]
+type = "bool"
+default = true
+feature = "initramfs-gzip"
+help = "Unpack gzip-compressed CPIO archives at boot. Raw CPIO remains available."
+
+[[option]]
+id = "live_media"
+name = "Live media boot"
+menu = ["General setup"]
+type = "bool"
+default = true
+feature = "live-media"
+help = "Mount an ISO containing a SquashFS root with saeos.live=. Select an appropriate storage driver."
+
+[[option]]
+id = "kmsg"
+name = "Kernel log devices"
+menu = ["Kernel interfaces"]
+type = "bool"
+default = true
+feature = "kmsg"
+help = "Expose /dev/kmsg and, with procfs, /proc/kmsg. Kernel logging remains available independently."

@@ -782,6 +782,7 @@ fn registered(index: usize) -> FsResult<Arc<Registered>> {
 }
 
 /// Describes the numbered legacy framebuffer without opening it.
+#[cfg(feature = "sysfs")]
 pub(crate) fn screen_info(index: usize) -> FsResult<ScreenInfo> {
     Ok(registered(index)?.screen_info())
 }

@@ -1,21 +1,25 @@
 //! Polled PIO ATAPI on compatibility-mode IDE channels for live optical media.
 use super::scsi;
+use crate::fs::{
+    Errno, FsResult,
+    block::{BlockDevice, new_device_id, register_device},
+};
+#[cfg(feature = "atapi")]
 use crate::{
     arch::x86_64::cpu::{inb, inw, outb, outw},
-    fs::{
-        Errno, FsResult,
-        block::{BlockDevice, new_device_id, register_device},
-    },
     sync::SleepMutex,
     time,
 };
 use alloc::{format, sync::Arc};
 
+#[cfg(feature = "atapi")]
 static BUS: SleepMutex<()> = SleepMutex::new(());
+#[cfg(feature = "atapi")]
 struct Drive {
     base: u16,
     slave: bool,
 }
+#[cfg(feature = "atapi")]
 impl Drive {
     // SAFETY: discovery admits only PCI IDE compatibility channels. The bus
     // mutex serializes drive selection, command and every PIO data phase.
@@ -75,6 +79,7 @@ impl Drive {
         Ok(())
     }
 }
+#[cfg(feature = "atapi")]
 impl scsi::Transport for Drive {
     fn data_in(&self, cdb: &[u8], data: &mut [u8]) -> FsResult<()> {
         if cdb.len() > 12 || data.len() > 0xfffe {
@@ -182,6 +187,7 @@ fn publish<T: scsi::Transport + Send + Sync + 'static>(transport: T, index: &mut
 pub fn discover() {
     let devices = super::pci::devices();
     let mut index = 0;
+    #[cfg(feature = "atapi")]
     for (base, mode) in [(0x1f0, 1), (0x170, 4)] {
         if !devices
             .iter()
@@ -196,6 +202,7 @@ pub fn discover() {
             }
         }
     }
+    #[cfg(feature = "ahci-atapi")]
     for device in &devices {
         if (device.class, device.subclass, device.prog_if) == (1, 6, 1) {
             super::ahci::discover(device, |drive| publish(drive, &mut index));

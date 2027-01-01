@@ -1,4 +1,5 @@
 use super::config::{Config, Mode, Settings};
+#[cfg(any(host_model, feature = "dhcp"))]
 use super::dhcp::Client;
 use super::socket::{Kind, Socket, Sockets};
 use super::wire::{
@@ -37,6 +38,7 @@ pub struct Stack {
     mac: Mac,
     settings: Settings,
     config: Option<Config>,
+    #[cfg(any(host_model, feature = "dhcp"))]
     dhcp: Option<Client>,
     neighbors: Vec<Neighbor>,
     pending: VecDeque<Pending>,
@@ -51,6 +53,8 @@ pub struct Stack {
 
 impl Stack {
     pub fn new(mac: Mac, settings: Settings, xid: u32, now: u64) -> Self {
+        #[cfg(not(any(host_model, feature = "dhcp")))]
+        let _ = (xid, now);
         Self {
             mac,
             settings,
@@ -58,6 +62,7 @@ impl Stack {
                 Mode::Static(config) => Some(config),
                 _ => None,
             },
+            #[cfg(any(host_model, feature = "dhcp"))]
             dhcp: (settings.mode == Mode::Dhcp).then(|| Client::new(xid, now)),
             neighbors: Vec::new(),
             pending: VecDeque::new(),
@@ -93,6 +98,7 @@ impl Stack {
     }
 
     pub fn poll(&mut self, now: u64) {
+        #[cfg(any(host_model, feature = "dhcp"))]
         if let Some(client) = self.dhcp.as_mut() {
             let request = client.poll(now, self.mac);
             self.update_lease(now);
@@ -204,6 +210,7 @@ impl Stack {
         .is_ok()
     }
 
+    #[cfg(any(host_model, feature = "dhcp"))]
     fn update_lease(&mut self, now: u64) {
         let config = self
             .dhcp
@@ -367,6 +374,7 @@ impl Stack {
             let Some(datagram) = Datagram::parse(&ip) else {
                 return false;
             };
+            #[cfg(any(host_model, feature = "dhcp"))]
             if datagram.src == 67 && datagram.dst == 68 {
                 let accepted = self
                     .dhcp
@@ -489,7 +497,7 @@ impl Stack {
 
     pub fn status(&self) -> String {
         let mut text = String::new();
-        let mode = if self.dhcp.is_some() {
+        let mode = if self.settings.mode == Mode::Dhcp {
             "dhcp"
         } else {
             "static"

@@ -47,6 +47,7 @@ enum Device {
     #[cfg(not(host_model))]
     DrmRender(usize),
     #[cfg(not(host_model))]
+    #[cfg_attr(not(feature = "vfio"), allow(dead_code))]
     Vfio,
 }
 
@@ -294,6 +295,9 @@ impl DevFs {
         let mut nodes: Vec<(String, Arc<dyn Inode>)> = DEVICES
             .iter()
             .zip(2u64..)
+            .filter(|((_, device), _)| {
+                cfg!(any(host_model, feature = "kmsg")) || !matches!(device, Device::Kmsg)
+            })
             .map(|(&(name, device), ino)| {
                 let mode = match device {
                     Device::Null | Device::Zero | Device::ControllingTty => 0o666,
@@ -409,7 +413,7 @@ impl DevFs {
                 ));
             }
         }
-        #[cfg(not(host_model))]
+        #[cfg(all(not(host_model), feature = "vfio"))]
         nodes.push((
             "vfio".to_string(),
             Arc::new(DeviceNode {

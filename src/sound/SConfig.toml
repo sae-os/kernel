@@ -6,6 +6,7 @@ description = "Sound card drivers behind /dev/dsp."
 [[option]]
 id = "ac97"
 name = "AC'97 audio"
+menu = ["Device drivers", "Sound"]
 type = "bool"
 default = true
 feature = "ac97"
@@ -13,7 +14,8 @@ help = "Drive Intel ICH AC'97 controllers (QEMU's -device AC97). Without any sou
 
 [[option]]
 id = "hda"
-name = "Intel HD Audio"
+name = "Intel High Definition Audio"
+menu = ["Device drivers", "Sound"]
 type = "bool"
 default = true
 feature = "hda"

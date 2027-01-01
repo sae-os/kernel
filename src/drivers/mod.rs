@@ -1,6 +1,8 @@
 #[cfg(feature = "ac97")]
 pub mod ac97;
+#[cfg(feature = "ahci-atapi")]
 mod ahci;
+#[cfg(any(feature = "atapi", feature = "ahci-atapi"))]
 pub mod atapi;
 #[cfg(feature = "bochs-vbe")]
 pub mod bochs_vbe;
@@ -27,16 +29,17 @@ pub mod mouse;
 #[cfg(feature = "gpm")]
 mod mouse_packet;
 pub mod pci;
+#[cfg(feature = "scsi")]
 pub mod scsi;
 pub(crate) mod seat;
 pub mod serial;
 #[cfg(feature = "gpm")]
 mod text_mouse;
 pub mod tty;
-#[cfg(feature = "iommu")]
+#[cfg(feature = "vfio")]
 pub mod vfio;
 pub mod vt;
-#[cfg(not(feature = "iommu"))]
+#[cfg(not(feature = "vfio"))]
 pub mod vfio {
     use crate::fs::credentials::Credentials;
     use crate::fs::errno::{Errno, FsResult};
@@ -57,11 +60,7 @@ mod virtio_pci;
 #[cfg(feature = "virtio-rng")]
 pub mod virtio_rng;
 
-#[cfg(any(
-    feature = "usb-keyboard",
-    feature = "usb-mouse",
-    feature = "usb-storage"
-))]
+#[cfg(feature = "xhci")]
 pub mod xhci;
 
 pub use console::{backspace, clear_screen, set_color};

@@ -615,8 +615,12 @@ fn mount_syscall<M: UserMemory>(
     }
     let target = path(context, target_ptr)?;
     let fstype = context.memory.read_cstr(fstype_ptr, 64)?;
+    #[cfg(not(any(host_model, feature = "ext2")))]
+    let _ = (flags, source_ptr);
+    #[cfg(any(host_model, feature = "ext2"))]
     let read_only = flags & 1 != 0; // MS_RDONLY
     match fstype.as_str() {
+        #[cfg(any(host_model, feature = "ext2"))]
         "ext2" => {
             let source = path(context, source_ptr)?;
             let dev_inode = context.vfs.lookup(&source)?;

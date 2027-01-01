@@ -37,12 +37,15 @@ pub mod dcache;
 pub mod devfs;
 pub mod errno;
 pub mod event_fds;
+#[cfg(any(host_model, feature = "exfat"))]
 pub mod exfat;
+#[cfg(any(host_model, feature = "ext2"))]
 pub mod ext2;
 pub mod file;
 pub mod gzip;
 pub mod initramfs;
 pub mod inode;
+#[cfg(any(host_model, feature = "iso9660"))]
 pub mod iso9660;
 #[cfg(not(host_model))]
 pub(crate) mod kmsg;
@@ -60,7 +63,9 @@ pub mod ramfs;
 pub mod readiness;
 #[cfg(not(host_model))]
 pub(crate) mod shm;
+#[cfg(any(host_model, feature = "squashfs"))]
 pub mod squashfs;
+#[cfg(any(host_model, feature = "sysfs"))]
 pub mod sysfs;
 pub(crate) mod terminal;
 pub mod vfs;

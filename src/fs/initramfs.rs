@@ -19,12 +19,14 @@
 
 use super::credentials::Permissions;
 use super::errno::Errno;
+#[cfg(any(host_model, feature = "initramfs-gzip"))]
 use super::gzip;
 use super::inode::{Inode, InodeKind};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+#[cfg(any(host_model, feature = "initramfs-gzip"))]
 const MAX_GUNZIP_BYTES: usize = 256 << 20;
 
 const MAGIC: &[u8; 6] = b"070701";
@@ -175,7 +177,9 @@ pub struct Unpacked {
 /// A damaged archive is an error. A file that cannot be written is skipped
 /// (see [`Unpacked::skipped`]).
 pub fn unpack(root: &Arc<dyn Inode>, archive: &[u8]) -> Result<Unpacked, CpioError> {
+    #[cfg(any(host_model, feature = "initramfs-gzip"))]
     let decompressed;
+    #[cfg(any(host_model, feature = "initramfs-gzip"))]
     let bytes = if archive.starts_with(&[0x1f, 0x8b]) {
         decompressed =
             gzip::decompress(archive, MAX_GUNZIP_BYTES).map_err(|_| CpioError::BadMagic)?;
@@ -183,6 +187,8 @@ pub fn unpack(root: &Arc<dyn Inode>, archive: &[u8]) -> Result<Unpacked, CpioErr
     } else {
         archive
     };
+    #[cfg(not(any(host_model, feature = "initramfs-gzip")))]
+    let bytes = archive;
     let entries = parse(bytes)?;
     let mut unpacked = Unpacked::default();
     for entry in &entries {

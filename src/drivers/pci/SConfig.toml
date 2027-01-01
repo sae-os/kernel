@@ -1,0 +1,9 @@
+[[option]]
+id = "vfio"
+name = "VFIO userspace PCI passthrough"
+menu = ["Device drivers", "PCI devices"]
+type = "bool"
+default = true
+feature = "vfio"
+inherit_if_missing = ["kernel.arch.x86_64.iommu"]
+help = "Expose /dev/vfio to privileged users for PCI device assignment with DMA remapping."

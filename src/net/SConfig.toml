@@ -5,8 +5,19 @@ description = "The shared IPv4 stack and userspace sockets."
 
 [[option]]
 id = "ipv4"
-name = "Standalone IPv4 stack"
+name = "IPv4 networking"
+menu = ["Networking support"]
 type = "bool"
 default = false
 feature = "net"
-help = "Compile the IPv4 stack without selecting an Ethernet driver. Ethernet driver features enable the stack automatically."
+help = "Include IPv4 even without an Ethernet driver. E1000 also enables this stack. The stack requires procfs."
+
+[[option]]
+id = "dhcp"
+name = "DHCPv4 client"
+menu = ["Networking support"]
+type = "bool"
+default = true
+feature = "dhcp"
+inherit_if_missing = ["kernel.net.ipv4", "kernel.drivers.e1000"]
+help = "Allow net=dhcp to acquire an IPv4 configuration. Static configuration remains available without DHCP."

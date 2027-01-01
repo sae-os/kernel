@@ -13,7 +13,7 @@ impl Counter {
     }
 
     pub fn add(&self, value: u64) {
-        if ENABLED.load(Relaxed) {
+        if cfg!(feature = "perf") && ENABLED.load(Relaxed) {
             self.0.fetch_add(value, Relaxed);
         }
     }
@@ -40,7 +40,7 @@ pub struct ExecTimer(Option<u64>);
 
 impl ExecTimer {
     pub fn start() -> Self {
-        Self(ENABLED.load(Relaxed).then(crate::time::now_ns))
+        Self((cfg!(feature = "perf") && ENABLED.load(Relaxed)).then(crate::time::now_ns))
     }
 }
 
@@ -54,6 +54,10 @@ impl Drop for ExecTimer {
 }
 
 pub fn enable() {
+    if !cfg!(feature = "perf") {
+        crate::kwarn!("saeos.perf requires performance counters");
+        return;
+    }
     SHOOTDOWNS_AT_START.store(crate::arch::x86_64::tlb::shootdown_count(), Relaxed);
     ENABLED.store(true, Relaxed);
 }

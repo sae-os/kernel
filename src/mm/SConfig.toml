@@ -6,6 +6,7 @@ description = "Core physical and virtual memory options."
 [[option]]
 id = "selftest"
 name = "Memory self-test"
+menu = ["Kernel hacking", "Kernel self-tests"]
 type = "bool"
 default = false
 feature = "mm-selftest"
@@ -13,7 +14,8 @@ help = "Run memory manager checks during boot."
 
 [[option]]
 id = "paging_debug"
-name = "Paging mapping diagnostics"
+name = "Paging diagnostics"
+menu = ["Kernel hacking", "Memory debugging"]
 type = "bool"
 default = false
 feature = "paging-debug"
@@ -21,7 +23,8 @@ help = "Dump final kernel page mappings and section permissions over serial."
 
 [[option]]
 id = "stress"
-name = "MM stress tests"
+name = "Memory stress tests"
+menu = ["Kernel hacking", "Memory debugging"]
 type = "bool"
 default = false
 feature = "mm-stress"
@@ -29,7 +32,8 @@ help = "Run repeated allocator, heap, and address-space stress checks during boo
 
 [[option]]
 id = "lock_debug"
-name = "MM lock diagnostics"
+name = "Memory lock diagnostics"
+menu = ["Kernel hacking", "Memory debugging"]
 type = "bool"
 default = false
 feature = "mm-lock-debug"
@@ -38,6 +42,7 @@ help = "Enable lock-order and interrupt-safe MM locking diagnostics."
 [[option]]
 id = "poison"
 name = "Poison freed frames"
+menu = ["Kernel hacking", "Memory debugging"]
 type = "bool"
 default = false
 feature = "mm-poison"
@@ -46,14 +51,17 @@ help = "Fill freed physical frames with 0x6b so use-after-free reads return obvi
 [[option]]
 id = "guard_test"
 name = "Kernel stack guard test"
+menu = ["Kernel hacking", "Fault injection"]
 type = "bool"
 default = false
 feature = "mm-guard-test"
+exclusive_group = "boot verdict"
 help = "Spawn a task that overflows its kernel stack at boot; the kernel must report the overflow and halt."
 
 [[option]]
 id = "allocator_stats"
 name = "Allocator statistics"
+menu = ["Memory management"]
 type = "bool"
 default = false
 feature = "mm-allocator-stats"

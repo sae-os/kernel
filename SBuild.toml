@@ -3,7 +3,19 @@ id = "kernel"
 name = "Kernel"
 
 [config]
-files = []
+internal_features = ["scsi", "xhci"]
+menu_order = [
+    "General setup",
+    "Processor type and features",
+    "Timers and clocks",
+    "Memory management",
+    "Networking support",
+    "Device drivers",
+    "File systems",
+    "Kernel interfaces",
+    "Cryptographic services",
+    "Kernel hacking",
+]
 children = [
     "src/scheduler/SConfig.toml",
     "src/time/SConfig.toml",

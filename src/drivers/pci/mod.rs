@@ -232,11 +232,7 @@ mod kernel {
             matches: crate::drivers::gpu::amdgpu::matches,
             probe: crate::drivers::gpu::amdgpu::probe,
         },
-        #[cfg(any(
-            feature = "usb-keyboard",
-            feature = "usb-mouse",
-            feature = "usb-storage"
-        ))]
+        #[cfg(feature = "xhci")]
         PciDriver {
             name: "xhci",
             matches: crate::drivers::xhci::matches,

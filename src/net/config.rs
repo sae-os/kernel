@@ -53,7 +53,12 @@ impl Settings {
     };
 
     pub fn parse(params: &Params<'_>) -> Result<Self, &'static str> {
-        let mode = params.get("net").unwrap_or("dhcp");
+        let default_mode = if cfg!(any(host_model, feature = "dhcp")) {
+            "dhcp"
+        } else {
+            "off"
+        };
+        let mode = params.get("net").unwrap_or(default_mode);
         if mode == "off" {
             return Ok(Self::OFF);
         }
@@ -107,6 +112,9 @@ impl Settings {
                     return Err("invalid static IPv4 address or gateway");
                 }
                 Mode::Static(config)
+            }
+            "dhcp" if !cfg!(any(host_model, feature = "dhcp")) => {
+                return Err("DHCPv4 support is disabled");
             }
             "dhcp" if params.get("net.addr").is_none() && params.get("net.gateway").is_none() => {
                 Mode::Dhcp

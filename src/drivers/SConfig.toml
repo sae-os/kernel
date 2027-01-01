@@ -3,9 +3,18 @@ id = "kernel.drivers"
 name = "Drivers"
 description = "Console, input, display, Ethernet, and entropy driver options."
 
+[config]
+fragments = [
+    "virtio_gpu/SConfig.toml",
+    "gpu/amdgpu/SConfig.toml",
+    "xhci/SConfig.toml",
+    "pci/SConfig.toml",
+]
+
 [[option]]
 id = "serial"
 name = "Serial console"
+menu = ["Device drivers", "Console and terminal"]
 type = "bool"
 default = true
 feature = "serial"
@@ -14,6 +23,7 @@ help = "Enable COM1 serial output for debugging and QEMU logs."
 [[option]]
 id = "framebuffer"
 name = "Framebuffer console"
+menu = ["Device drivers", "Console and terminal"]
 type = "bool"
 default = true
 feature = "framebuffer"
@@ -22,6 +32,7 @@ help = "Enable GOP framebuffer console support for UEFI boots; disable to force 
 [[option]]
 id = "vga_text"
 name = "VGA text console"
+menu = ["Device drivers", "Console and terminal"]
 type = "bool"
 default = true
 feature = "vga-text"
@@ -29,39 +40,26 @@ help = "Enable the legacy VGA text console used by BIOS boots."
 
 [[option]]
 id = "keyboard"
-name = "Keyboard input"
+name = "PS/2 keyboard support"
+menu = ["Device drivers", "Input devices"]
 type = "bool"
 default = true
 feature = "keyboard"
 help = "Enable PS/2 keyboard input for the interactive shell."
 
 [[option]]
-id = "usb_keyboard"
-name = "USB keyboard input"
-type = "bool"
-default = false
-feature = "usb-keyboard"
-help = "Use a directly attached USB boot keyboard on an xHCI controller."
-
-[[option]]
 id = "gpm"
-name = "TTY mouse selection"
+name = "Mouse support and TTY selection"
+menu = ["Device drivers", "Input devices"]
 type = "bool"
 default = true
 feature = "gpm"
 help = "Enable the TTY pointer and selection, PS/2 mouse, and optional Microsoft serial mouse on COM2."
 
 [[option]]
-id = "usb_mouse"
-name = "USB mouse input"
-type = "bool"
-default = true
-feature = "usb-mouse"
-help = "Use a directly attached USB mouse, or the USB tablet of QEMU, on an xHCI controller."
-
-[[option]]
 id = "bochs_vbe"
-name = "Bochs VBE display"
+name = "Bochs VBE graphics support"
+menu = ["Device drivers", "Graphics support"]
 type = "bool"
 default = true
 feature = "bochs-vbe"
@@ -69,7 +67,8 @@ help = "Drive the Bochs/QEMU standard VGA (-vga std) in graphics mode for /dev/f
 
 [[option]]
 id = "e1000"
-name = "Intel E1000 networking"
+name = "Intel E1000 Ethernet"
+menu = ["Device drivers", "Network devices"]
 type = "bool"
 default = true
 feature = "e1000"
@@ -78,47 +77,53 @@ help = "Enable the QEMU 82540EM driver and IPv4 networking. Uses procfs for inte
 [[option]]
 id = "virtio_blk"
 name = "VirtIO block storage"
+menu = ["Device drivers", "Storage devices"]
 type = "bool"
 default = true
 feature = "virtio-blk"
-help = "Enable modern VirtIO PCI block devices (/dev/vda, GPT partitions)."
+help = "Expose modern VirtIO PCI block devices such as /dev/vda. Enable GPT partition support to discover partition devices."
 
 [[option]]
 id = "virtio_rng"
 name = "VirtIO entropy"
+menu = ["Device drivers", "Hardware random number generators"]
 type = "bool"
 default = true
 feature = "virtio-rng"
 help = "Accept host entropy from a modern VirtIO PCI entropy device."
 
 [[option]]
-id = "virtio_gpu"
-name = "VirtIO GPU 2D"
+id = "firmware"
+name = "Device firmware loader"
+menu = ["General setup"]
 type = "bool"
-default = false
-feature = "virtio-gpu"
-help = "Use a modern VirtIO GPU PCI device for /dev/fb0. The text console moves along if it was on the VGA of this device, which needs the framebuffer option."
+default = true
+feature = "firmware"
+help = "Load firmware requested by drivers. Required by AMDGPU and the firmware test."
 
 [[option]]
-id = "virtio_gpu_virgl"
-name = "VirtIO GPU VirGL"
+id = "atapi"
+name = "IDE ATAPI optical drives"
+menu = ["Device drivers", "Storage devices"]
 type = "bool"
-default = false
-feature = "virtio-gpu-virgl"
-help = "OpenGL on the GPU of the host, through the VirtIO GPU of QEMU. Programs use it at /dev/dri/renderD128. Includes the VirtIO GPU 2D driver."
+default = true
+feature = "atapi"
+help = "Read optical media on compatibility-mode IDE channels."
 
 [[option]]
-id = "amdgpu"
-name = "AMD Polaris discovery"
+id = "ahci_atapi"
+name = "AHCI optical drives"
+menu = ["Device drivers", "Storage devices"]
 type = "bool"
-default = false
-feature = "amdgpu"
-help = "With saeos.amdgpu=probe, validate RX 570 PCI resources and SDMA files. Use saeos.amdgpu=discover to also read VRAM capacity through protected MMIO. No GPU execution or display support."
+default = true
+feature = "ahci-atapi"
+help = "Read optical media through firmware-initialized AHCI ports. Does not drive SATA hard disks."
 
 [[option]]
-id = "usb_storage"
-name = "USB mass storage"
+id = "gpt"
+name = "GPT partition support"
+menu = ["Device drivers", "Storage devices"]
 type = "bool"
-default = false
-feature = "usb-storage"
-help = "Read directly attached USB mass storage devices using xHCI bulk-only transport."
+default = true
+feature = "gpt"
+help = "Discover GPT partitions on VirtIO block devices and exFAT live media."

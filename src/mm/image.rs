@@ -2,7 +2,11 @@
 
 use super::{PhysAddr, PhysFrame, frame, paging::phys_to_virt};
 use crate::exec::elf::{LoadPlan, PAGE_SIZE};
-use crate::fs::{Errno, Inode, ext2::Ext2Inode, ramfs::FileSnapshot, squashfs};
+#[cfg(feature = "ext2")]
+use crate::fs::ext2::Ext2Inode;
+#[cfg(feature = "squashfs")]
+use crate::fs::squashfs;
+use crate::fs::{Errno, Inode, ramfs::FileSnapshot};
 use crate::perf;
 use crate::sync::IrqSpinMutex;
 use alloc::{string::String, sync::Arc, vec::Vec};
@@ -258,6 +262,7 @@ impl Image {
             ImageSource::Inode(inode) => {
                 // Unified PageCache fast path for full aligned pages on EXT2:
                 // share the PageCache's own PhysFrame directly (zero double-buffering).
+                #[cfg(feature = "ext2")]
                 if first == 0
                     && (end == PAGE_SIZE as usize || self.shared)
                     && let Some(ext2) = inode.as_any().downcast_ref::<Ext2Inode>()
@@ -273,6 +278,7 @@ impl Image {
                         return Ok((frame, !self.shared));
                     }
                 }
+                #[cfg(feature = "squashfs")]
                 if first == 0
                     && (end == PAGE_SIZE as usize || self.shared)
                     && let Some(node) = inode.as_any().downcast_ref::<squashfs::Node>()
