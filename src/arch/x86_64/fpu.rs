@@ -55,6 +55,28 @@ pub unsafe fn restore(state: *const FpuState) {
     }
 }
 
+/// The `si_code` of an x87 (`#MF`) or SSE (`#XM`) error that just happened.
+pub fn error_code(sse: bool) -> i32 {
+    let mut state = FpuState::INITIAL;
+    unsafe { save(&mut state) };
+    let half = |at: usize| u16::from_le_bytes([state.0[at], state.0[at + 1]]);
+    let errors = if sse {
+        half(24) & !(half(24) >> 7)
+    } else {
+        half(2) & !half(0)
+    };
+    // Invalid operation, division by zero, overflow, underflow or a denormal,
+    // inexact result.
+    match errors {
+        e if e & 0x01 != 0 => 7,
+        e if e & 0x04 != 0 => 3,
+        e if e & 0x08 != 0 => 4,
+        e if e & 0x12 != 0 => 5,
+        e if e & 0x20 != 0 => 6,
+        _ => 0,
+    }
+}
+
 /// Switch FPU ownership: save the outgoing task's registers (unless it is
 /// exiting, `outgoing == null`) and load the incoming task's.
 ///

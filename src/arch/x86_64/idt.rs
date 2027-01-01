@@ -1,13 +1,18 @@
 use crate::arch::x86_64::apic::lapic::SPURIOUS_INTERRUPT_VECTOR;
 use crate::arch::x86_64::context;
 use crate::arch::x86_64::cpu;
+use crate::arch::x86_64::fpu;
 use crate::arch::x86_64::gdt;
 use crate::arch::x86_64::interrupt_controller;
 use crate::arch::x86_64::pic;
+use crate::arch::x86_64::syscall::UserFrame;
 use crate::arch::x86_64::vectors;
 #[cfg(all(feature = "keyboard", not(feature = "gpm")))]
 use crate::drivers::keyboard;
 use crate::mm::kvm;
+use crate::process::signal_frame::SI_KERNEL;
+use crate::process::signals::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
+use crate::scheduler::Fault;
 
 unsafe extern "sysv64" {
     fn saeos_exc_stub_0();
@@ -85,6 +90,12 @@ impl IdtEntry {
         self
     }
 
+    /// Let programs raise this exception with an instruction (`int3`).
+    pub fn set_user_callable(&mut self) -> &mut Self {
+        self.options |= 3 << 13;
+        self
+    }
+
     pub fn set_stack_index(&mut self, index: u16) -> &mut Self {
         self.options = (self.options & 0xFFF8) | ((index + 1) & 0x07);
         self
@@ -147,6 +158,7 @@ pub fn init() {
         for (vector, handler) in exceptions {
             IDT.entries[vector].set_handler_addr(handler);
         }
+        IDT.entries[usize::from(BREAKPOINT)].set_user_callable();
         IDT.entries[30].set_handler_addr(saeos_exc_stub_30 as *const () as u64);
         // #DF, NMI, and #MC can arrive with the current stack unusable (or
         // inside the syscall/iretq swapgs window), so each uses a per-CPU IST
@@ -212,9 +224,9 @@ unsafe fn load_current() {
 
 // Exception Handlers
 //
-// Every exception except #BP is fatal for now and reports through
-// `crate::fatal`, which cannot deadlock on a lock held by the faulting code.
-// Once user mode exists, faults from ring 3 will kill the process instead.
+// An exception in user mode raises a signal. In the kernel, every one but #BP is
+// fatal and reports through `crate::fatal`, which cannot deadlock on a lock held
+// by the faulting code.
 
 /// Formats an optional exception error code.
 struct ErrorCode(Option<u64>);
@@ -273,54 +285,70 @@ fn report_exception(
     )
 }
 
-/// A fault in user mode kills the process with the matching signal, as on
-/// Linux; the kernel carries on. Never returns.
-fn kill_user(name: &str, signal: i32, instruction_pointer: u64, address: Option<u64>) -> ! {
-    let (pid, task) = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler
-            .current()
-            .and_then(|task| scheduler.task(task))
-            .map_or((0, "?"), |task| {
-                (task.process_id.map_or(0, |pid| pid.0), task.name)
-            })
-    });
-    match address {
-        Some(address) => crate::kerror!(
-            "[pid {} '{}'] killed by {}: {} at {:#x}, rip={:#x}",
-            pid,
-            task,
-            crate::init::signal_name(signal),
-            name,
-            address,
-            instruction_pointer
-        ),
-        None => crate::kerror!(
-            "[pid {} '{}'] killed by {}: {}, rip={:#x}",
-            pid,
-            task,
-            crate::init::signal_name(signal),
-            name,
-            instruction_pointer
-        ),
-    }
-    crate::scheduler::exit_current(crate::task::ExitStatus::killed(signal))
+const BREAKPOINT: u8 = 3;
+const DOUBLE_FAULT: u8 = 8;
+const PAGE_FAULT: u8 = 14;
+
+/// Registers saved by the exception entries, then what the CPU pushed.
+#[repr(C)]
+pub struct ExceptionFrame {
+    registers: [u64; 15],
+    vector: u64,
+    error_code: u64,
+    cpu: InterruptStackFrame,
 }
 
-const SIGILL: i32 = 4;
-const SIGTRAP: i32 = 5;
-const SIGBUS: i32 = 7;
-const SIGFPE: i32 = 8;
-const SIGSEGV: i32 = 11;
+impl ExceptionFrame {
+    /// Raise `fault` in the thread that caused this exception. Returns with its
+    /// handler in the frame, or does not return.
+    fn raise(&mut self, fault: Fault) {
+        let mut frame = UserFrame::from_parts(&self.registers, &self.cpu);
+        crate::scheduler::prepare_user_return(&mut frame, None, Some(fault));
+        (self.registers, self.cpu) = frame.into_parts();
+    }
+}
 
-/// The signal a user-mode exception delivers (Linux's mapping).
-const fn signal_for(vector: u8) -> i32 {
-    match vector {
-        0 | 16 | 19 => SIGFPE,
-        1 | 3 => SIGTRAP,
-        6 => SIGILL,
-        7 => SIGFPE,
-        11 | 12 | 17 => SIGBUS,
-        _ => SIGSEGV,
+/// What a user-mode exception tells the handler of its signal, like on Linux.
+fn user_fault(vector: u8, error: u64, rip: u64) -> Fault {
+    const ILL_ILLOPN: i32 = 2;
+    const FPE_INTDIV: i32 = 1;
+    const BUS_ADRALN: i32 = 1;
+    let (signal, code, address) = match vector {
+        0 => (SIGFPE, FPE_INTDIV, rip),
+        1 => (SIGTRAP, debug_code(), rip),
+        BREAKPOINT => (SIGTRAP, SI_KERNEL, 0),
+        6 => (SIGILL, ILL_ILLOPN, rip),
+        11 | 12 => (SIGBUS, SI_KERNEL, 0),
+        16 | 19 => (SIGFPE, fpu::error_code(vector == 19), rip),
+        17 => (SIGBUS, BUS_ADRALN, 0),
+        _ => (SIGSEGV, SI_KERNEL, 0),
+    };
+    Fault {
+        signal,
+        code,
+        address,
+        trap: vector.into(),
+        error,
+        fault_address: 0,
+        name: exception_info(vector).0,
+    }
+}
+
+/// Why #DB came: after a single step, or from `int1`. `DR6` keeps its bits.
+fn debug_code() -> i32 {
+    const TRAP_BRKPT: i32 = 1;
+    const TRAP_TRACE: i32 = 2;
+    const SINGLE_STEP: u64 = 1 << 14;
+    const CLEAR: u64 = 0xffff_0ff0;
+    let status: u64;
+    unsafe {
+        core::arch::asm!("mov {}, dr6", out(reg) status, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov dr6, {}", in(reg) CLEAR, options(nomem, nostack, preserves_flags));
+    }
+    if status & SINGLE_STEP != 0 {
+        TRAP_TRACE
+    } else {
+        TRAP_BRKPT
     }
 }
 
@@ -328,6 +356,7 @@ fn exception_info(vector: u8) -> (&'static str, bool) {
     match vector {
         0 => ("DIVIDE ERROR (#DE)", false),
         1 => ("DEBUG (#DB)", false),
+        BREAKPOINT => ("BREAKPOINT (#BP)", false),
         2 => ("NON-MASKABLE INTERRUPT (NMI)", false),
         4 => ("OVERFLOW (#OF)", false),
         5 => ("BOUND RANGE EXCEEDED (#BR)", false),
@@ -352,19 +381,28 @@ fn exception_info(vector: u8) -> (&'static str, bool) {
     }
 }
 
-/// Unified Rust dispatcher for all CPU exceptions other than `#PF` (which uses
-/// [`saeos_page_fault_rust`]). Invoked from `interrupt.asm` after `swapgs`.
+/// Every exception on the stack of a task other than `#PF` (which uses
+/// [`saeos_page_fault_rust`]). Invoked from `interrupt.asm` after `swapgs`, with
+/// interrupts off.
 #[unsafe(no_mangle)]
-extern "sysv64" fn saeos_exception_dispatch_rust(
-    vector: u64,
-    error_code: u64,
-    frame: &InterruptStackFrame,
-) {
-    let vec = vector as u8;
-    if vec == 3 {
+extern "sysv64" fn saeos_exception_dispatch_rust(exception: &mut ExceptionFrame) {
+    let vector = exception.vector as u8;
+    let error_code = exception.error_code;
+    let frame = &exception.cpu;
+    if crate::arch::x86_64::syscall::from_user(frame.code_segment) {
+        let fault = user_fault(vector, error_code, frame.instruction_pointer);
+        exception.raise(fault);
+        return;
+    }
+    if vector == BREAKPOINT {
         let next = unsafe { core::ptr::read_volatile(frame.instruction_pointer as *const u8) };
         if next == 0xcc {
-            report_exception(3, "BREAKPOINT IN INT3 PADDING (wild jump?)", None, frame);
+            report_exception(
+                BREAKPOINT,
+                "BREAKPOINT IN INT3 PADDING (wild jump?)",
+                None,
+                frame,
+            );
         }
         BREAKPOINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         crate::kinfo!(
@@ -374,17 +412,25 @@ extern "sysv64" fn saeos_exception_dispatch_rust(
         );
         return;
     }
-    if vec == 8 {
+    let (name, has_error_code) = exception_info(vector);
+    report_exception(vector, name, has_error_code.then_some(error_code), frame);
+}
+
+/// `#DF`, NMI and `#MC`, which have a stack of their own and end the system.
+#[unsafe(no_mangle)]
+extern "sysv64" fn saeos_ist_exception_rust(
+    vector: u64,
+    error_code: u64,
+    frame: &InterruptStackFrame,
+) -> ! {
+    let vector = vector as u8;
+    if vector == DOUBLE_FAULT {
         // A guard-page hit cannot push a #PF frame, so overflows arrive here with
         // CR2 still naming the guard address.
         check_stack_overflow(read_cr2(), frame.instruction_pointer);
-        report_exception(8, "DOUBLE FAULT (#DF)", Some(error_code), frame);
     }
-    let (name, has_error_code) = exception_info(vec);
-    if crate::arch::x86_64::syscall::from_user(frame.code_segment) {
-        kill_user(name, signal_for(vec), frame.instruction_pointer, None);
-    }
-    report_exception(vec, name, has_error_code.then_some(error_code), frame);
+    let (name, has_error_code) = exception_info(vector);
+    report_exception(vector, name, has_error_code.then_some(error_code), frame);
 }
 
 static BREAKPOINTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -427,22 +473,41 @@ fn check_stack_overflow(address: u64, instruction_pointer: u64) {
     }
 }
 
-/// Registers saved by `saeos_page_fault_entry`, then the CPU's frame.
-#[repr(C)]
-pub struct PageFaultFrame {
-    pub registers: [u64; 15],
-    pub error_code: u64,
-    pub instruction_pointer: u64,
-    pub code_segment: u64,
-    pub cpu_flags: u64,
-    pub stack_pointer: u64,
-    pub stack_segment: u64,
+/// The signal for a page fault that the kernel could not resolve.
+fn user_page_fault(address: u64, error: u64, out_of_memory: bool) -> Fault {
+    use crate::mm::{address_space, uaccess::USER_TOP};
+    const BUS_ADRERR: i32 = 2;
+    const SEGV_MAPERR: i32 = 1;
+    const SEGV_ACCERR: i32 = 2;
+    const PRESENT: u64 = 1;
+
+    let mapped = address < USER_TOP
+        && address_space::active().is_some_and(|id| address_space::is_mapped(id, address));
+    let (signal, code, name) = match (out_of_memory, mapped) {
+        (true, _) => (SIGBUS, BUS_ADRERR, "OUT OF MEMORY (page fault)"),
+        (false, true) => (SIGSEGV, SEGV_ACCERR, "PAGE FAULT"),
+        (false, false) => (SIGSEGV, SEGV_MAPERR, "PAGE FAULT"),
+    };
+    Fault {
+        signal,
+        code,
+        address,
+        trap: PAGE_FAULT.into(),
+        // Do not tell a program which addresses the kernel uses.
+        error: if address < USER_TOP {
+            error
+        } else {
+            error | PRESENT
+        },
+        fault_address: address,
+        name,
+    }
 }
 
 /// Called by `saeos_page_fault_entry` with interrupts disabled. Resolve
 /// permitted user faults and resume failed user copies at their fixups.
 #[unsafe(no_mangle)]
-extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
+extern "sysv64" fn saeos_page_fault_rust(exception: &mut ExceptionFrame) {
     use crate::mm::address_space::{self, UserPageAccess};
     use crate::mm::{paging::CowResolution, uaccess};
 
@@ -454,10 +519,11 @@ extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
     // The entry stub clears DF (user code may have set it).
     debug_assert!(crate::arch::x86_64::cpu::direction_flag_clear());
     let address = read_cr2();
+    let code = exception.error_code;
+    let frame = &mut exception.cpu;
     let from_user = crate::arch::x86_64::syscall::from_user(frame.code_segment);
     let fixup = uaccess::fixup_for(frame.instruction_pointer, address);
     let from_copy = !from_user && uaccess::is_copy_instruction(frame.instruction_pointer);
-    let code = frame.error_code;
     #[cfg(feature = "boot-test")]
     if !from_user
         && code == (PRESENT | WRITE)
@@ -468,6 +534,7 @@ extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
         return;
     }
     crate::perf::FAULTS.add(1);
+    let mut out_of_memory = false;
 
     if address < uaccess::USER_TOP && code & RESERVED == 0 {
         if code & PRESENT == 0
@@ -494,27 +561,14 @@ extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
             }
             match fault_result {
                 Ok(()) => return,
-                Err(crate::fs::Errno::ENOMEM) if from_user => kill_user(
-                    "OUT OF MEMORY (page fault)",
-                    SIGBUS,
-                    frame.instruction_pointer,
-                    Some(address),
-                ),
-                Err(_) => {}
+                Err(error) => out_of_memory = error == crate::fs::Errno::ENOMEM,
             }
         }
         // A write to a present user page may need a private copy after fork.
         if code & (PRESENT | WRITE | EXECUTE) == PRESENT | WRITE && (from_user || from_copy) {
             match address_space::resolve_write_fault(address) {
                 CowResolution::Resolved => return,
-                CowResolution::OutOfMemory if from_user => {
-                    kill_user(
-                        "OUT OF MEMORY (copy-on-write)",
-                        SIGBUS,
-                        frame.instruction_pointer,
-                        Some(address),
-                    );
-                }
+                CowResolution::OutOfMemory => out_of_memory = true,
                 _ => {}
             }
         }
@@ -524,12 +578,8 @@ extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
         return;
     }
     if from_user {
-        kill_user(
-            "PAGE FAULT",
-            SIGSEGV,
-            frame.instruction_pointer,
-            Some(address),
-        );
+        exception.raise(user_page_fault(address, code, out_of_memory));
+        return;
     }
     // A large frame can touch the guard while RSP is still on the stack, in
     // which case the #PF itself is delivered normally.
@@ -538,8 +588,8 @@ extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
         format_args!(
             "[EXCEPTION 14: PAGE FAULT (#PF)] address={:#x} err={:#x} ({}) RIP={:#x} RSP={:#x} {}",
             address,
-            frame.error_code,
-            PageFaultCause(frame.error_code),
+            code,
+            PageFaultCause(code),
             frame.instruction_pointer,
             frame.stack_pointer,
             CurrentTask

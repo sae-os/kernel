@@ -8,6 +8,7 @@ extern saeos_timer_interrupt_rust
 extern saeos_reschedule_ipi_rust
 extern saeos_page_fault_rust
 extern saeos_exception_dispatch_rust
+extern saeos_ist_exception_rust
 extern saeos_irq_dispatch_rust
 
 ; Swap GS between user (0) and kernel (PerCpu) if the interrupted frame came
@@ -140,10 +141,11 @@ saeos_start_interrupt_context:
     swapgs_if_user 8
     iretq
 
-; Page fault (#PF) entry. CPU pushed [err, rip, cs, rflags, rsp, ss].
-global saeos_page_fault_entry
-saeos_page_fault_entry:
-    swapgs_if_user 16
+; Exceptions on the stack of the task, with all registers saved. The Rust
+; function gets an `ExceptionFrame` and can change what this returns to.
+; Stack on entry: [vec, err, rip, cs, rflags, rsp, ss] -> CS at [rsp + 24].
+%macro exception_entry 1
+    swapgs_if_user 24
     push rax
     push rbx
     push rcx
@@ -162,13 +164,13 @@ saeos_page_fault_entry:
     mov rdi, rsp
     mov rbx, rsp
 %ifidn __OUTPUT_FORMAT__, elf64
-    push qword [rsp + 16 * 8]
+    push qword [rsp + 17 * 8]
     push rbp
     mov rbp, rsp
 %endif
     and rsp, -16
     cld
-    call saeos_page_fault_rust
+    call %1
     mov rsp, rbx
     pop r15
     pop r14
@@ -185,94 +187,39 @@ saeos_page_fault_entry:
     pop rcx
     pop rbx
     pop rax
-    add rsp, 8
-    swapgs_if_user 8
-    iretq
-
-; Common entry for non-IST CPU exceptions (other than #PF).
-; Stack on entry: [vec, err, rip, cs, rflags, rsp, ss] -> CS at [rsp + 24].
-saeos_common_exception_entry:
-    swapgs_if_user 24
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push rbp
-    mov rdi, [rsp + 10 * 8]
-    mov rsi, [rsp + 11 * 8]
-    lea rdx, [rsp + 12 * 8]
-    mov rbp, rsp
-    and rsp, -16
-    cld
-    call saeos_exception_dispatch_rust
-    mov rsp, rbp
-    pop rbp
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
     add rsp, 16
     swapgs_if_user 8
     iretq
+%endmacro
 
-; Common entry for IST exceptions (#DF=8, NMI=2, #MC=18). These can arrive
-; inside the tiny syscall/iretq window when CS is Ring 0 yet IA32_GS_BASE still
-; holds the user GS, so check IA32_GS_BASE directly instead of CS.
+; Page fault (#PF). The CPU pushed the error code.
+global saeos_page_fault_entry
+saeos_page_fault_entry:
+    push 14
+    exception_entry saeos_page_fault_rust
+
+; The other exceptions, from the stubs below.
+saeos_common_exception_entry:
+    exception_entry saeos_exception_dispatch_rust
+
+; Common entry for IST exceptions (#DF=8, NMI=2, #MC=18), which stop the
+; system. These can arrive inside the tiny syscall/iretq window when CS is Ring
+; 0 yet IA32_GS_BASE still holds the user GS, so check IA32_GS_BASE directly
+; instead of CS. Stack on entry: [vec, err, rip, cs, rflags, rsp, ss].
 saeos_ist_exception_entry:
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push rbp
-    push r12
-    xor r12d, r12d
     mov ecx, 0xc0000101
     rdmsr
     test edx, edx
     js .ist_gs_ok
     swapgs
-    mov r12d, 1
 .ist_gs_ok:
-    mov rdi, [rsp + 11 * 8]
-    mov rsi, [rsp + 12 * 8]
-    lea rdx, [rsp + 13 * 8]
-    mov rbp, rsp
-    and rsp, -16
-    cld
-    call saeos_exception_dispatch_rust
-    mov rsp, rbp
-    test r12d, r12d
-    jz .ist_no_swap_out
-    swapgs
-.ist_no_swap_out:
-    pop r12
-    pop rbp
-    pop r11
-    pop r10
-    pop r9
-    pop r8
     pop rdi
     pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-    add rsp, 16
-    iretq
+    mov rdx, rsp
+    and rsp, -16
+    cld
+    call saeos_ist_exception_rust
+    ud2
 
 ; Common entry for hardware IRQs, MSI vectors, non-preemptive IPIs, spurious.
 ; Stack on entry: [vec, rip, cs, rflags, rsp, ss] -> CS at [rsp + 16].

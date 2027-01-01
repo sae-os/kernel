@@ -368,6 +368,11 @@ fn missing_lazy_page(
     }
 }
 
+/// Whether the program mapped anything at `address`, even without access.
+pub fn is_mapped(id: AddressSpaceId, address: u64) -> bool {
+    with_owned_mut(id, |owned| owned.map.region_at(address).is_some()).unwrap_or(false)
+}
+
 /// Materialize a valid stack or image page, or confirm a racing install.
 /// Prepare outside the registry lock and recheck backing and permissions
 /// under it before installing.

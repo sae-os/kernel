@@ -20,6 +20,7 @@
 
 use super::cpu::{cli, rdmsr, wrmsr};
 use super::gdt::{KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
+use super::idt::InterruptStackFrame;
 use super::percpu;
 use core::sync::atomic::Ordering;
 
@@ -84,6 +85,64 @@ impl UserFrame {
         rsp: 0,
         ss: 0,
     };
+
+    /// From what an exception saved: the same, but not next to each other.
+    pub fn from_parts(registers: &[u64; 15], cpu: &InterruptStackFrame) -> Self {
+        let [
+            r15,
+            r14,
+            r13,
+            r12,
+            r11,
+            r10,
+            r9,
+            r8,
+            rdi,
+            rsi,
+            rbp,
+            rdx,
+            rcx,
+            rbx,
+            rax,
+        ] = *registers;
+        Self {
+            r15,
+            r14,
+            r13,
+            r12,
+            r11,
+            r10,
+            r9,
+            r8,
+            rdi,
+            rsi,
+            rbp,
+            rdx,
+            rcx,
+            rbx,
+            rax,
+            rip: cpu.instruction_pointer,
+            cs: cpu.code_segment,
+            rflags: cpu.cpu_flags,
+            rsp: cpu.stack_pointer,
+            ss: cpu.stack_segment,
+        }
+    }
+
+    pub fn into_parts(self) -> ([u64; 15], InterruptStackFrame) {
+        let registers = [
+            self.r15, self.r14, self.r13, self.r12, self.r11, self.r10, self.r9, self.r8, self.rdi,
+            self.rsi, self.rbp, self.rdx, self.rcx, self.rbx, self.rax,
+        ];
+        let cpu = InterruptStackFrame {
+            instruction_pointer: self.rip,
+            code_segment: self.cs,
+            cpu_flags: self.rflags,
+            stack_pointer: self.rsp,
+            stack_segment: self.ss,
+        };
+        (registers, cpu)
+    }
 }
 
 core::arch::global_asm!(
