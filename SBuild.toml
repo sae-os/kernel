@@ -17,6 +17,7 @@ menu_order = [
     "Kernel hacking",
 ]
 children = [
+    "src/SConfig.toml",
     "src/scheduler/SConfig.toml",
     "src/time/SConfig.toml",
     "src/mm/SConfig.toml",

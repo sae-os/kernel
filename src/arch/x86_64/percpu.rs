@@ -12,7 +12,7 @@ use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Maximum logical CPUs supported (fits in a single `u64` CPU bitmask).
-pub const MAX_CPUS: usize = 64;
+pub use crate::limits::MAX_CPUS;
 
 /// Number of 64-bit GDT slots per CPU (null, kcode, kdata, udata, ucode, 2-slot TSS).
 pub const GDT_ENTRIES: usize = 7;

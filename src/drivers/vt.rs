@@ -11,6 +11,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 /// Maximum scrollback lines retained per VT.
+#[cfg(not(host_model))]
+pub const MAX_SCROLLBACK: usize = crate::limits::SCROLLBACK;
+#[cfg(host_model)]
 pub const MAX_SCROLLBACK: usize = 500;
 const MAX_CSI_PARAMS: usize = 16;
 

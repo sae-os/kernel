@@ -5,6 +5,23 @@ use std::process::Command;
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-env-changed=SAEOS_LIMITS");
+    let limits = env::var("SAEOS_LIMITS").unwrap_or_else(|_| "64:128:500".into());
+    let [cpus, log, scroll]: [usize; 3] = limits
+        .split(':')
+        .map(|part| part.parse().expect("invalid numerical kernel limit"))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("expected max_cpus:log_kib:scrollback");
+    assert!((1..=64).contains(&cpus), "max_cpus must fit the CPU mask");
+    assert!(
+        (16..=4096).contains(&log) && log.is_power_of_two(),
+        "invalid log_kib"
+    );
+    assert!((1..=10000).contains(&scroll), "invalid scrollback");
+    std::fs::write(out_dir.join("limits.rs"),format!(
+        "pub const MAX_CPUS:usize={cpus};\npub const LOG_KIB:usize={log};\npub const SCROLLBACK:usize={scroll};\n"
+    )).expect("write kernel limits");
     let target = env::var("TARGET").unwrap_or_default();
     let arch_dir = manifest_dir.join("src/arch/x86_64");
     let context_dir = arch_dir.join("context");

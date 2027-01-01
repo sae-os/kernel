@@ -8,9 +8,13 @@ CONFIG ?= $(wildcard ../../.config)
 ifeq ($(origin FEATURES),undefined)
 config-args = $(if $(CONFIG),--config "$(abspath $(CONFIG))")
 define resolve-features
-$(eval FEATURES := $(shell $(RATCONF) --root . $(config-args) features))$(if $(filter-out 0,$(.SHELLSTATUS)),$(error Cannot resolve kernel features))$(FEATURES)
+$(eval kernel-settings := $(shell $(RATCONF) --root . $(config-args) build-settings))\
+$(if $(filter-out 0,$(.SHELLSTATUS)),$(error Cannot resolve kernel features))\
+$(eval export SAEOS_LIMITS := $(firstword $(kernel-settings)))\
+$(eval FEATURES := $(word 2,$(kernel-settings)))\
+$(FEATURES)
 endef
-FEATURES = $(resolve-features)
+FEATURES = $(strip $(resolve-features))
 endif
 
 BIOS := x86_64-unknown-none

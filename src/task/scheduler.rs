@@ -30,6 +30,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 /// Maximum logical CPUs supported by the scheduler (matches `percpu::MAX_CPUS`).
+#[cfg(not(host_model))]
+pub const MAX_SCHED_CPUS: usize = crate::limits::MAX_CPUS;
+#[cfg(host_model)]
 pub const MAX_SCHED_CPUS: usize = 64;
 
 #[inline]

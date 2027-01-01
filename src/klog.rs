@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-pub const CAPACITY: usize = 128 * 1024;
+pub const CAPACITY: usize = crate::limits::LOG_KIB * 1024;
 
 static LOG: IrqSpinMutex<Ring<CAPACITY>> = IrqSpinMutex::new(Ring::new());
 

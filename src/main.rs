@@ -4,6 +4,9 @@
 
 extern crate alloc;
 
+mod limits {
+    include!(concat!(env!("OUT_DIR"), "/limits.rs"));
+}
 pub mod arch;
 #[cfg(feature = "backtrace")]
 pub mod backtrace;

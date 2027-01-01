@@ -1,0 +1,34 @@
+[module]
+id = "kernel.limits"
+name = "Kernel resource limits"
+
+[[option]]
+id = "max_cpus"
+name = "Maximum logical CPUs"
+menu = ["Processor type and features"]
+type = "int"
+min = 1
+max = 64
+default = 64
+help = "Size per-CPU tables and limit CPU discovery. The scheduler uses a 64-bit CPU mask. Use saeos.smp.maxcpus to lower the boot limit."
+
+[[option]]
+id = "log_kib"
+name = "Kernel log capacity (KiB)"
+menu = ["Kernel hacking", "Kernel logging"]
+type = "int"
+min = 16
+max = 4096
+power_of_two = true
+default = 128
+help = "Reserve a fixed-size ring for kernel messages. Older records are overwritten when the ring fills."
+
+[[option]]
+id = "scrollback"
+name = "Scrollback lines per terminal"
+menu = ["Device drivers", "Console and terminal"]
+type = "int"
+min = 1
+max = 10000
+default = 500
+help = "Limit the number of previous lines retained by each virtual terminal."
