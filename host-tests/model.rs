@@ -203,6 +203,9 @@ mod amdgpu_hotplug;
 #[path = "../src/drivers/gpu/amdgpu/link.rs"]
 mod amdgpu_link;
 #[cfg(test)]
+#[path = "../src/drivers/drm/sync.rs"]
+mod drm_sync;
+#[cfg(test)]
 #[path = "../src/drivers/gpu/amdgpu/sync.rs"]
 mod amdgpu_sync;
 #[path = "../src/drivers/gpu/amdgpu/drm_abi.rs"]

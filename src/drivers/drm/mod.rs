@@ -1,6 +1,8 @@
 //! Render nodes: `/dev/dri/renderD128` and up, with what their drivers share.
 
 pub(crate) mod abi;
+pub(crate) mod sync;
+pub(crate) mod syncobj;
 
 use crate::drivers::pci::config::Address;
 use crate::fs::inode::UserIo;

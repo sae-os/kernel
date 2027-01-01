@@ -6,6 +6,7 @@
 //! Hardware remains quiescent (`bm=0`) when no render client is open and
 //! auto-quiesces cleanly when the last client closes.
 
+use super::sync::BufferUse;
 use super::{
     atombios::{AtomBios, HdmiRoute},
     drm_abi,
@@ -14,18 +15,20 @@ use super::{
     ih, inventory, pm4, scratch,
     sdma::PersistentSdmaRing,
     smu::FwVersions,
-    sync::{BufferUse, Fence},
     vm::{self, Backing, PtOp, VmMapping, VmPerms, VmTable, VmidAllocator},
     vram::{PtPool, VramAlloc, VramAllocator, VramPool},
     *,
 };
 use crate::arch::x86_64::iommu::{self, DmaAccess, DmaMapping};
+use crate::drivers::drm::sync::Fence;
+use crate::drivers::drm::syncobj::{self, Progress, SyncObjects, SyncRef};
 use crate::drivers::pci::{config::Address, device::PciDevice};
 use crate::drivers::{drm, fb};
 use crate::fs::credentials::Permissions;
 use crate::fs::errno::{Errno, FsResult};
 use crate::fs::inode::{DeviceMapping, Inode, InodeKind, Stat, UserIo};
 use crate::fs::lock::Mutex;
+use crate::fs::readiness::{POLLIN, POLLOUT};
 use crate::mm::dma::DmaConstraints;
 use crate::mm::frame::{self, PhysAddr, PhysFrame};
 use crate::mm::paging::phys_to_virt;
@@ -36,10 +39,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::ControlFlow;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use syncobj::{Progress, SyncObj, SyncRef};
+#[cfg(feature = "framebuffer")]
+use core::sync::atomic::{AtomicU64, Ordering};
+use fences::{gpu_event_count, wait_for_gpu_event};
 
-mod syncobj;
+mod fences;
 
 const MAX_BO_BYTES: u64 = 512 << 20;
 const MAX_GTT_TOTAL_BYTES: u64 = 1024 << 20;
@@ -47,7 +51,6 @@ const MAX_CS_CHUNKS: usize = 64;
 const MAX_CS_IBS: usize = 16;
 const MAX_BO_LIST_ENTRIES: usize = 4096;
 const MAX_WAIT_FENCES: usize = 64;
-const MAX_SYNCOBJ_HANDLES: usize = 1024;
 const MAX_WAIT_NS: u64 = 5_000_000_000;
 
 static RENDER_DEV: SpinMutex<Option<Arc<RenderDevice>>> = SpinMutex::new(None);
@@ -612,6 +615,7 @@ impl RenderDevice {
             client_id,
             pd_vram_offset,
             pd_mc_addr: self.info.layout.gpu.start + pd_vram_offset,
+            syncobjs: SyncObjects::new(self.clone()),
             inner: Mutex::new(ClientInner::new()),
         }))
     }
@@ -640,13 +644,11 @@ struct ClientInner {
     next_gem_handle: u32,
     next_ctx_id: u32,
     next_bo_list_id: u32,
-    next_syncobj_handle: u32,
     bos: BTreeMap<u32, Arc<BoBacking>>,
     mmap_lookup: BTreeMap<u64, Arc<BoBacking>>,
     vm: VmTable,
     ctxs: BTreeMap<u32, CtxState>,
     bo_lists: BTreeMap<u32, Vec<u32>>,
-    syncobjs: BTreeMap<u32, Arc<SyncObj>>,
 }
 
 impl ClientInner {
@@ -655,13 +657,11 @@ impl ClientInner {
             next_gem_handle: 1,
             next_ctx_id: 1,
             next_bo_list_id: 1,
-            next_syncobj_handle: 1,
             bos: BTreeMap::new(),
             mmap_lookup: BTreeMap::new(),
             vm: VmTable::new(),
             ctxs: BTreeMap::new(),
             bo_lists: BTreeMap::new(),
-            syncobjs: BTreeMap::new(),
         }
     }
 }
@@ -672,6 +672,7 @@ struct RenderClient {
     client_id: u64,
     pd_vram_offset: u64,
     pd_mc_addr: u64,
+    syncobjs: SyncObjects,
     inner: Mutex<ClientInner>,
 }
 
@@ -689,7 +690,6 @@ impl Drop for RenderClient {
             inner.mmap_lookup.clear();
             inner.ctxs.clear();
             inner.bo_lists.clear();
-            inner.syncobjs.clear();
             (pts, bos)
         };
 
@@ -728,38 +728,6 @@ impl Drop for RenderClient {
             st.quiesce_hw(&self.dev);
         }
     }
-}
-
-/// CPU-side syncobj signals. They raise no interrupt, so waiters watch these too.
-static SOFT_SIGNALS: AtomicU32 = AtomicU32::new(0);
-
-/// Snapshot before checking a wait condition, then pass to [`wait_for_gpu_event`].
-fn gpu_event_count() -> u32 {
-    ih::delivery_count().wrapping_add(SOFT_SIGNALS.load(Ordering::Acquire))
-}
-
-/// Returns whether to check again, or `false` after the deadline.
-fn wait_for_gpu_event(seen_events: u32, deadline_ns: Option<u64>) -> FsResult<bool> {
-    // Check again after a while, in case an interrupt got lost.
-    let tick = crate::time::now_ns().saturating_add(1_000_000);
-    crate::scheduler::wait_io(|| {
-        if gpu_event_count() != seen_events {
-            return ControlFlow::Break(Ok(true));
-        }
-        if crate::scheduler::signal_pending() {
-            return ControlFlow::Break(Err(Errno::EINTR));
-        }
-        let now = crate::time::now_ns();
-        if deadline_ns.is_some_and(|deadline| now >= deadline) {
-            return ControlFlow::Break(Ok(false));
-        }
-        if now >= tick {
-            return ControlFlow::Break(Ok(true));
-        }
-        ControlFlow::Continue(Some(
-            deadline_ns.map_or(tick, |deadline| deadline.min(tick)),
-        ))
-    })
 }
 
 /// A job on the GFX or SDMA ring.
@@ -1703,7 +1671,7 @@ impl RenderClient {
                     );
                     let size = if binary { 4 } else { 16 };
                     let bytes = length_dw * 4;
-                    if !bytes.is_multiple_of(size) || bytes / size > MAX_SYNCOBJ_HANDLES {
+                    if !bytes.is_multiple_of(size) || bytes / size > syncobj::MAX_HANDLES {
                         return Err(Errno::EINVAL);
                     }
                     let mut raw = alloc::vec![0u8; bytes];
@@ -1793,7 +1761,7 @@ impl RenderClient {
         };
         let explicit = dependencies
             .into_iter()
-            .fold(self.submitted_fence(&syncobj_in)?, Fence::merge);
+            .fold(self.syncobjs.submitted_fence(&syncobj_in)?, Fence::merge);
 
         // Also order this job after the jobs of other clients on the same BOs.
         // A GFX job waits for GFX jobs on the GPU, below. The rings cannot wait
@@ -1829,8 +1797,7 @@ impl RenderClient {
 
             let mut out_syncs = Vec::with_capacity(syncobj_out.len());
             for at in &syncobj_out {
-                let object = inner.syncobjs.get(&at.handle).ok_or(Errno::ENOENT)?;
-                out_syncs.push((object.clone(), at.point));
+                out_syncs.push((self.syncobjs.get(at.handle)?, at.point));
             }
 
             let ctx = &inner.ctxs[&ctx_id];
@@ -2144,6 +2111,9 @@ impl Inode for RenderClient {
     }
 
     fn ioctl_user(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<Option<u64>> {
+        if let Some(result) = self.syncobjs.ioctl(request, arg, io) {
+            return result.map(Some);
+        }
         let res = match request {
             drm_abi::DRM_IOCTL_VERSION => drm::version(
                 arg,
@@ -2160,25 +2130,6 @@ impl Inode for RenderClient {
             drm_abi::DRM_IOCTL_PRIME_HANDLE_TO_FD => self.ioctl_prime_handle_to_fd(arg, io),
             drm_abi::DRM_IOCTL_PRIME_FD_TO_HANDLE => self.ioctl_prime_fd_to_handle(arg, io),
             drm_abi::DRM_IOCTL_GEM_CLOSE => self.ioctl_gem_close(arg, io),
-            drm_abi::DRM_IOCTL_SYNCOBJ_CREATE => self.ioctl_syncobj_create(arg, io),
-            drm_abi::DRM_IOCTL_SYNCOBJ_DESTROY => self.ioctl_syncobj_destroy(arg, io),
-            drm_abi::DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => self.ioctl_syncobj_to_fd(arg, io),
-            drm_abi::DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => self.ioctl_syncobj_from_fd(arg, io),
-            drm_abi::DRM_IOCTL_SYNCOBJ_WAIT | drm_abi::DRM_IOCTL_SYNCOBJ_WAIT_OLD => {
-                self.ioctl_syncobj_wait(arg, io, false)
-            }
-            drm_abi::DRM_IOCTL_SYNCOBJ_RESET => self.ioctl_syncobj_array(arg, io, false),
-            drm_abi::DRM_IOCTL_SYNCOBJ_SIGNAL => self.ioctl_syncobj_array(arg, io, true),
-            drm_abi::DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT
-            | drm_abi::DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT_OLD => {
-                self.ioctl_syncobj_wait(arg, io, true)
-            }
-            drm_abi::DRM_IOCTL_SYNCOBJ_QUERY => self.ioctl_syncobj_query(arg, io),
-            drm_abi::DRM_IOCTL_SYNCOBJ_TRANSFER => self.ioctl_syncobj_transfer(arg, io),
-            drm_abi::DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => {
-                self.ioctl_syncobj_timeline_signal(arg, io)
-            }
-            drm_abi::DRM_IOCTL_SYNCOBJ_EVENTFD => self.ioctl_syncobj_eventfd(arg, io),
             drm_abi::DRM_IOCTL_AMDGPU_INFO => self.ioctl_info(arg, io),
             drm_abi::DRM_IOCTL_AMDGPU_GEM_CREATE => self.ioctl_gem_create(arg, io),
             drm_abi::DRM_IOCTL_AMDGPU_GEM_MMAP => self.ioctl_gem_mmap(arg, io),
@@ -2346,8 +2297,14 @@ impl Inode for DmaBufFile {
         true
     }
 
+    /// `poll` waits for the jobs that use the buffer.
     fn poll_events(&self) -> i16 {
-        self.poll_jobs()
+        let fence = self.bo.uses.lock().fence();
+        if self.dev.progress.poll(fence) {
+            POLLIN | POLLOUT
+        } else {
+            0
+        }
     }
 
     fn ioctl_user(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<Option<u64>> {
@@ -2367,10 +2324,13 @@ impl Inode for DmaBufFile {
             }
             drm_abi::DMA_BUF_SET_NAME_A | drm_abi::DMA_BUF_SET_NAME_B => Ok(Some(0)),
             drm_abi::DMA_BUF_IOCTL_EXPORT_SYNC_FILE => {
-                self.ioctl_export_sync_file(arg, io).map(Some)
+                let fence = || self.bo.uses.lock().fence();
+                syncobj::export_sync_file(&self.dev.progress, fence, arg, io).map(Some)
             }
             drm_abi::DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
-                self.ioctl_import_sync_file(arg, io).map(Some)
+                let fence = syncobj::import_sync_file(&self.dev.progress, arg, io)?;
+                self.bo.uses.lock().import(fence);
+                Ok(Some(0))
             }
             _ => Err(Errno::ENOTTY),
         }
@@ -2940,7 +2900,7 @@ fn create_device(
         let v = u64::from(atom.firmware_info.default_mclk_10khz) * 10;
         if v == 0 { 1_750_000 } else { v }
     };
-    let progress = Progress::new();
+    let progress = Progress::new("amdgpu");
     Ok(Arc::new(RenderDevice {
         progress: progress.clone(),
         info: StaticInfo {
@@ -3133,5 +3093,5 @@ pub fn show_console_for_panic() {
 }
 
 pub fn start_worker() {
-    syncobj::start_worker();
+    fences::start_worker();
 }
