@@ -83,12 +83,12 @@ fn wait(
     #[cfg(not(host_model))]
     let result = crate::scheduler::wait_io(check);
     #[cfg(host_model)]
-    let result = match {
+    let result = {
         let mut check = check;
-        check()
-    } {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(_) => Err(Errno::EAGAIN),
+        match check() {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(_) => Err(Errno::EAGAIN),
+        }
     };
     if matches!(result, Ok(count) if count != 0) {
         wake();

@@ -8,7 +8,6 @@
 //! - `[244 MiB .. 256 MiB)`: reserved VMID0 GART, GFX0 ring, SMU staging, scratch
 //! - `[256 MiB .. driver_start)`: invisible GPU-only VRAM pool (~7.75 GiB)
 //! - `[driver_start .. 8 GiB)`: AtomBIOS driver/firmware reservations (never allocated)
-#![cfg_attr(any(test, kani), allow(dead_code))]
 #![allow(dead_code)]
 
 use alloc::vec::Vec;
@@ -58,11 +57,10 @@ impl RegionPool {
         {
             return Err("invalid VRAM pool bounds");
         }
-        let mut free = Vec::new();
-        free.push(Span {
+        let free = alloc::vec![Span {
             start: bounds.start,
             end: bounds.end,
-        });
+        }];
         Ok(Self {
             bounds,
             free,
@@ -295,7 +293,7 @@ impl PtPool {
 
     /// Byte offset inside the 18 MiB kernel BAR0 window starting at `PT_POOL_START`.
     pub fn bar_window_offset(vram_offset: u64) -> Option<u64> {
-        if vram_offset >= PT_POOL_START && vram_offset < PT_POOL_END {
+        if (PT_POOL_START..PT_POOL_END).contains(&vram_offset) {
             Some(vram_offset - PT_POOL_START)
         } else {
             None

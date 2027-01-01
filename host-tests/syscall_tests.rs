@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 pub(crate) const BASE: u64 = 0x40_0000;
 
+type ExecRequest = (String, Vec<String>, Vec<String>);
+
 /// A process with one child (pid 9, exit code 3), and a memory map with
 /// no pages behind it: the bookkeeping the kernel applies.
 pub(crate) struct FakeProcess {
@@ -33,7 +35,7 @@ pub(crate) struct FakeProcess {
     /// Whether child 9 has exited yet (for WNOHANG).
     child_exited: Cell<bool>,
     /// What execve was asked to run.
-    exec: RefCell<Option<(String, Vec<String>, Vec<String>)>>,
+    exec: RefCell<Option<ExecRequest>>,
     /// Monotonic time; a sleep advances it to the deadline.
     pub(crate) clock: Cell<u64>,
     /// Unix time at boot, if there is a wall clock.
@@ -1318,7 +1320,9 @@ fn poll_and_descriptor_flags_for_a_pty() {
         let count = world.call(POLL, &[pointer, entries.len() as u64, 0]);
         let results: Vec<_> = world
             .user(1000, bytes.len())
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|entry| i16::from_le_bytes(entry[6..].try_into().unwrap()))
             .collect();
         (count, results)

@@ -44,7 +44,9 @@ fn convert_all(converter: &mut Converter, input: &[u8]) -> Vec<u8> {
 /// Left-channel samples of 16-bit stereo output.
 fn left(output: &[u8]) -> Vec<i16> {
     output
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
         .collect()
 }
@@ -69,7 +71,9 @@ fn equal_rates_pass_samples_through() {
     let mut converter = Converter::new(format(48_000), 48_000);
     let output = convert_all(&mut converter, &input);
     let expected: Vec<i16> = input
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
         .collect();
     assert_eq!(left(&output), expected);

@@ -3,7 +3,6 @@
 //!
 //! ABI definitions match upstream libdrm 2.4.124 (`drm.h`, `amdgpu_drm.h`)
 //! and Linux v6.12 `gfx_v8_0.c` (`CHIP_POLARIS10`).
-#![cfg_attr(any(test, kani), allow(dead_code))]
 #![allow(dead_code)]
 
 #[cfg(any(host_model, kani))]
@@ -405,19 +404,32 @@ impl IbChunk {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ScanoutLayout {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub format: u32,
+    pub modifier: u64,
+}
+
 /// Validate a zero-copy linear VRAM DMA-BUF scanout import request against
 /// Polaris10 DCE 11.2 hardware alignment and 40-bit address limits.
 pub fn validate_vram_scanout_import(
     vram_mc_base: u64,
     vram_offset: u64,
     bo_size: u64,
-    width: u32,
-    height: u32,
-    stride: u32,
-    offset: u32,
-    format: u32,
-    modifier: u64,
+    layout: ScanoutLayout,
 ) -> Result<(u64, u32), &'static str> {
+    let ScanoutLayout {
+        width,
+        height,
+        stride,
+        offset,
+        format,
+        modifier,
+    } = layout;
     if modifier != DRM_FORMAT_MOD_LINEAR {
         return Err("non-linear scanout modifier unsupported");
     }
@@ -584,106 +596,46 @@ mod tests {
         let base = 0xf4_0000_0000u64;
         let bo_off = 0x1000_0000u64;
         let bo_size = 4 << 20; // 4 MiB >= 1280*720*4 (3.686 MiB)
-        // Valid XRGB8888 and ARGB8888 linear scanouts.
+        let layout = ScanoutLayout {
+            width: 1280,
+            height: 720,
+            stride: 5120,
+            offset: 0,
+            format: DRM_FORMAT_XRGB8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+        };
+        let validate = |layout| validate_vram_scanout_import(base, bo_off, bo_size, layout);
+        assert_eq!(validate(layout), Ok((base + bo_off, 1280)));
         assert_eq!(
-            validate_vram_scanout_import(
-                base,
-                bo_off,
-                bo_size,
-                1280,
-                720,
-                5120,
-                0,
-                DRM_FORMAT_XRGB8888,
-                DRM_FORMAT_MOD_LINEAR
-            ),
-            Ok((base + bo_off, 1280))
-        );
-        assert_eq!(
-            validate_vram_scanout_import(
-                base,
-                bo_off,
-                bo_size,
-                1280,
-                720,
-                5120,
-                256,
-                DRM_FORMAT_ARGB8888,
-                DRM_FORMAT_MOD_LINEAR
-            ),
+            validate(ScanoutLayout {
+                offset: 256,
+                format: DRM_FORMAT_ARGB8888,
+                ..layout
+            }),
             Ok((base + bo_off + 256, 1280))
         );
-        // Reject non-linear modifier, wrong format, unaligned stride/offset, truncated BO.
-        assert!(
-            validate_vram_scanout_import(
-                base,
-                bo_off,
-                bo_size,
-                1280,
-                720,
-                5120,
-                0,
-                DRM_FORMAT_XRGB8888,
-                1
-            )
-            .is_err()
-        );
-        assert!(
-            validate_vram_scanout_import(
-                base,
-                bo_off,
-                bo_size,
-                1280,
-                720,
-                5120,
-                0,
-                0x3432_4742, // BGRX8888
-                DRM_FORMAT_MOD_LINEAR
-            )
-            .is_err()
-        );
-        assert!(
-            validate_vram_scanout_import(
-                base,
-                bo_off,
-                bo_size,
-                1280,
-                720,
-                5124, // not 256-byte aligned
-                0,
-                DRM_FORMAT_XRGB8888,
-                DRM_FORMAT_MOD_LINEAR
-            )
-            .is_err()
-        );
-        assert!(
-            validate_vram_scanout_import(
-                base,
-                bo_off,
-                1280 * 720 * 4 - 4096, // truncated BO
-                1280,
-                720,
-                5120,
-                0,
-                DRM_FORMAT_XRGB8888,
-                DRM_FORMAT_MOD_LINEAR
-            )
-            .is_err()
-        );
-        assert!(
-            validate_vram_scanout_import(
-                base,
-                bo_off,
-                bo_size,
-                1280,
-                720,
-                5120,
-                128, // offset not 256-byte aligned
-                DRM_FORMAT_XRGB8888,
-                DRM_FORMAT_MOD_LINEAR
-            )
-            .is_err()
-        );
+        for invalid in [
+            ScanoutLayout {
+                modifier: 1,
+                ..layout
+            },
+            ScanoutLayout {
+                format: 0x3432_4742,
+                ..layout
+            }, // BGRX8888
+            ScanoutLayout {
+                stride: 5124,
+                ..layout
+            },
+            ScanoutLayout {
+                offset: 128,
+                ..layout
+            },
+        ] {
+            assert!(validate(invalid).is_err());
+        }
+        let truncated = 1280 * 720 * 4 - 4096;
+        assert!(validate_vram_scanout_import(base, bo_off, truncated, layout).is_err());
     }
 
     #[test]

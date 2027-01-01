@@ -1712,7 +1712,7 @@ impl RenderClient {
                     }
                     let mut raw = alloc::vec![0; length_dw * 4];
                     io.read_user(chunk_data, &mut raw)?;
-                    for dep in raw.chunks_exact(24) {
+                    for dep in raw.as_chunks::<24>().0 {
                         if drm_abi::read_u32(dep, 4) != 0 || drm_abi::read_u32(dep, 8) != 0 {
                             return Err(Errno::EINVAL);
                         }
@@ -2680,7 +2680,7 @@ impl DesktopOutput {
                             .stage(off as usize, &mut st.session.src.as_mut_slice()[..len]);
                         st.session.src.sync_for_device();
                         if let Err(e) =
-                            sdma.copy_vmid0(&mut st.session, packets::SRC, dst_gpu + off, len)
+                            sdma.copy_vmid0(&st.session, packets::SRC, dst_gpu + off, len)
                         {
                             stage_res = Err(e);
                             break;
@@ -2757,12 +2757,14 @@ impl fb::GpuDriver for DesktopOutput {
             self.dev.info.layout.gpu.start,
             alloc.offset,
             dmabuf.bo.size,
-            mode.width,
-            mode.height,
-            stride,
-            offset,
-            format,
-            modifier,
+            drm_abi::ScanoutLayout {
+                width: mode.width,
+                height: mode.height,
+                stride,
+                offset,
+                format,
+                modifier,
+            },
         )
         .map_err(|_| Errno::EINVAL)?;
         Ok(Arc::new(VramBoScanout {

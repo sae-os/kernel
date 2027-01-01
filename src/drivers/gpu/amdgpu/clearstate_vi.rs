@@ -24,7 +24,8 @@
 
 // AMD VI context defaults from Linux v6.12, drivers/gpu/drm/amd/amdgpu/clearstate_vi.h.
 // All unlisted registers within each extent are cleared to zero.
-pub const EXTENTS: &[(u32, usize, &[(usize, u32)])] = &[
+type RegisterExtent = (u32, usize, &'static [(usize, u32)]);
+pub const EXTENTS: &[RegisterExtent] = &[
     (
         0xa000,
         212,

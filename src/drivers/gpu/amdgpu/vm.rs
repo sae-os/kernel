@@ -9,7 +9,6 @@
 //!   (`vram_mc_base + vram_offset`, e.g. `0xf4_0000_0000 + vram_offset`).
 //! - VRAM PTEs (`SYSTEM = 0`) hold 0-based physical VRAM addresses (`vram_offset`).
 //! - GTT PTEs (`SYSTEM = 1, SNOOPED = 1`) hold Intel vIOMMU IOVA addresses (`< 2^39`).
-#![cfg_attr(any(test, kani), allow(dead_code))]
 #![allow(dead_code)]
 
 use alloc::collections::BTreeMap;

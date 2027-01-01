@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn long_text_is_cut_at_a_character_boundary() {
         let mut long = Text::new();
-        assert!(write!(long, "{}{}", "x".repeat(MAX_TEXT - 1), "é tail").is_err());
+        assert!(write!(long, "{}é tail", "x".repeat(MAX_TEXT - 1)).is_err());
         assert_eq!(long.as_str(), "x".repeat(MAX_TEXT - 1));
         let mut ring = Ring::<SMALL>::new();
         ring.push(META, &text("gone"));

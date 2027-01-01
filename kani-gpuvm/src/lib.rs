@@ -230,12 +230,14 @@ fn vram_scanout_import_enforces_alignment_bounds_and_format() {
         vram_mc_base,
         vram_offset,
         bo_size,
-        width,
-        height,
-        stride,
-        offset,
-        format,
-        modifier,
+        drm_abi::ScanoutLayout {
+            width,
+            height,
+            stride,
+            offset,
+            format,
+            modifier,
+        },
     ) {
         assert_eq!(modifier, DRM_FORMAT_MOD_LINEAR);
         assert!(format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888);

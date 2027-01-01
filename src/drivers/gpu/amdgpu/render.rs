@@ -46,11 +46,11 @@ impl Capture {
         Ok(Some(Self { assets, frames }))
     }
     pub(in super::super) fn export(self) {
-        for (index, frame) in self.frames.chunks_exact(SIZE).enumerate() {
+        for (index, frame) in self.frames.as_chunks::<SIZE>().0.iter().enumerate() {
             let mut hash = Sha256::new();
             hash.update(frame);
             crate::serial_println!("S6 begin {} 128 96 512 rgba8 {}", index, SIZE);
-            for (n, row) in frame.chunks_exact(512).enumerate() {
+            for (n, row) in frame.as_chunks::<512>().0.iter().enumerate() {
                 crate::serial_println!("S6 row {} {} {}", index, n, Runs(row));
             }
             crate::serial_println!("S6 end {} {}", index, Hex(&hash.finish()));
@@ -65,7 +65,12 @@ impl core::fmt::Display for Runs<'_> {
         let mut row = self.0;
         while !row.is_empty() {
             let pixel = &row[..4];
-            let n = row.chunks_exact(4).take_while(|p| *p == pixel).count();
+            let n = row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take_while(|p| *p == pixel)
+                .count();
             write!(f, "{n:02x}{}", Hex(pixel))?;
             row = &row[n * 4..];
         }
@@ -141,13 +146,13 @@ impl GfxRing<'_, '_> {
         }
         let frame = &b[GUARD..GUARD + SIZE];
         if let Some(pass) = control {
-            for (i, w) in frame.chunks_exact(4).enumerate() {
+            for (i, w) in frame.as_chunks::<4>().0.iter().enumerate() {
                 let expected = if pass != Pass::Copy {
                     BACKGROUND
                 } else {
                     pattern(i)
                 };
-                if w != expected.to_le_bytes() {
+                if *w != expected.to_le_bytes() {
                     return Err("no-draw control mismatch");
                 }
             }
@@ -186,7 +191,12 @@ impl GfxRing<'_, '_> {
         if tile != 0x304 {
             return Err("expected linear aligned tile mode");
         }
-        for (slot, addr) in b[16..VERTEX_START].chunks_exact(260).zip([VS, PS, TEX_PS]) {
+        for (slot, addr) in b[16..VERTEX_START]
+            .as_chunks::<260>()
+            .0
+            .iter()
+            .zip([VS, PS, TEX_PS])
+        {
             self.fill_checked(addr, 4096, |_| 0)?;
             self.upload(addr, &slot[4..])?;
         }
@@ -221,7 +231,7 @@ impl GfxRing<'_, '_> {
                 let variant = if irq { (i / 2) % 2 } else { i };
                 let start = IMAGE_START + variant as usize * 256;
                 self.fill_checked(IMAGE, 8 * STRIDE, |_| 0)?;
-                for (row, pixels) in b[start..start + 256].chunks_exact(32).enumerate() {
+                for (row, pixels) in b[start..start + 256].as_chunks::<32>().0.iter().enumerate() {
                     self.upload(IMAGE + (row * STRIDE) as u64, pixels)?;
                 }
             }
@@ -257,7 +267,12 @@ impl GfxRing<'_, '_> {
         if tile != 0x304 {
             return Err("expected linear aligned tile mode");
         }
-        for (slot, addr) in b[16..VERTEX_START].chunks_exact(260).zip([VS, PS, TEX_PS]) {
+        for (slot, addr) in b[16..VERTEX_START]
+            .as_chunks::<260>()
+            .0
+            .iter()
+            .zip([VS, PS, TEX_PS])
+        {
             self.fill_checked(addr, 4096, |_| 0)?;
             self.upload(addr, &slot[4..])?;
         }
@@ -278,7 +293,12 @@ impl GfxRing<'_, '_> {
                 self.guards(IMAGE, 8 * STRIDE, true)?;
                 let istart = IMAGE_START + variant * 256;
                 self.fill_checked(IMAGE, 8 * STRIDE, |_| 0)?;
-                for (row, pixels) in b[istart..istart + 256].chunks_exact(32).enumerate() {
+                for (row, pixels) in b[istart..istart + 256]
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
                     self.upload(IMAGE + (row * STRIDE) as u64, pixels)?;
                 }
             }

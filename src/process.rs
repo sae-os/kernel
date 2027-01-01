@@ -284,373 +284,6 @@ pub struct ProcessTable {
     released_spaces: Vec<AddressSpaceId>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resize_targets_only_foreground_groups_with_installed_handlers() {
-        let mut table = ProcessTable::new();
-        let leader = table.create(None, TaskId(2)).unwrap();
-        let background = table.create_child(leader, None, TaskId(3)).unwrap();
-        table.set_group(leader, background, background).unwrap();
-        let foreground = table.create_child(leader, None, TaskId(4)).unwrap();
-        let job = table.process(leader).unwrap().job;
-        assert!(table.resize_group(job).is_empty());
-        for pid in [foreground, background] {
-            table.process_mut(pid).unwrap().signals.set_action(
-                SIGWINCH,
-                signals::SignalAction {
-                    handler: 5,
-                    ..Default::default()
-                },
-            );
-        }
-        assert_eq!(table.resize_group(job), [TaskId(4)]);
-        assert_eq!(
-            table.process(foreground).unwrap().signals.next_pending(),
-            Some(SIGWINCH)
-        );
-        assert_eq!(
-            table.process(background).unwrap().signals.next_pending(),
-            None
-        );
-    }
-
-    #[test]
-    fn sessions_and_groups_are_inherited_and_enforce_membership() {
-        let mut table = ProcessTable::new();
-        let init = table.create_init(TaskId(1)).unwrap();
-        let shell = table.create_child(init, None, TaskId(2)).unwrap();
-        assert_eq!(table.create_session(init), Err(Errno::EPERM));
-        assert_eq!(table.create_session(shell), Ok(shell));
-        let shell_job = Job {
-            session: shell,
-            group: shell,
-        };
-        let command = table.create_child(shell, None, TaskId(3)).unwrap();
-        assert_eq!(table.process(command).unwrap().job, shell_job);
-        assert_eq!(table.set_group(init, shell, shell), Err(Errno::EPERM));
-        assert_eq!(table.set_group(command, command, init), Err(Errno::EPERM));
-        assert_eq!(table.set_group(shell, command, command), Ok(()));
-        let command_job = Job {
-            session: shell,
-            group: command,
-        };
-        let descendant = table.create_child(command, None, TaskId(4)).unwrap();
-        assert_eq!(table.process(descendant).unwrap().job, command_job);
-        table.process_mut(command).unwrap().has_execed = true;
-        assert_eq!(table.set_group(shell, command, shell), Err(Errno::EACCES));
-        assert_eq!(table.create_session(command), Err(Errno::EPERM));
-        assert_eq!(table.interrupt_group(command_job), [TaskId(3), TaskId(4)]);
-        assert_eq!(table.process(shell).unwrap().signals.next_pending(), None);
-        assert_eq!(
-            table.process(descendant).unwrap().signals.next_pending(),
-            Some(SIGINT)
-        );
-        let later = table.create_child(command, None, TaskId(5)).unwrap();
-        assert_eq!(table.process(later).unwrap().signals.next_pending(), None);
-        table.process_mut(shell).unwrap().signals.set_action(
-            SIGINT,
-            signals::SignalAction {
-                handler: 1,
-                ..Default::default()
-            },
-        );
-        let ignored = table.create_child(shell, None, TaskId(6)).unwrap();
-        assert_eq!(
-            table
-                .process(ignored)
-                .unwrap()
-                .signals
-                .action(SIGINT)
-                .handler,
-            1
-        );
-        assert!(table.interrupt_group(shell_job).is_empty());
-        assert_eq!(
-            table.hangup_terminal(command_job),
-            [TaskId(2), TaskId(3), TaskId(4), TaskId(5)]
-        );
-        assert_eq!(table.process(shell).unwrap().termination_pending(), Some(1));
-        assert_eq!(table.process(ignored).unwrap().termination_pending(), None);
-        assert_eq!(table.process(init).unwrap().termination_pending(), None);
-    }
-
-    #[test]
-    fn children_inherit_independent_credentials() {
-        use crate::fs::credentials::Credentials;
-
-        let mut table = ProcessTable::new();
-        let parent = table.create_init(TaskId(1)).unwrap();
-        assert_eq!(
-            table.process(parent).unwrap().credentials,
-            Credentials::ROOT
-        );
-        let login = table.create_child(parent, None, TaskId(2)).unwrap();
-        let account = Credentials::new(1000, 1000, vec![29, 44]);
-        table.process_mut(login).unwrap().credentials = account.clone();
-        let command = table.create_child(login, None, TaskId(3)).unwrap();
-        assert_eq!(table.process(command).unwrap().credentials, account);
-        table.process_mut(login).unwrap().credentials.groups.clear();
-        assert_eq!(table.process(command).unwrap().credentials, account);
-        assert_eq!(
-            table.process(parent).unwrap().credentials,
-            Credentials::ROOT
-        );
-    }
-
-    #[test]
-    fn process_keeps_resources_separate_from_threads() {
-        let mut table = ProcessTable::new();
-        let process = table.create(Some(AddressSpaceId(7)), TaskId(1)).unwrap();
-        let number = table.reserve_number().unwrap();
-        table.add_thread(process, TaskId(2), number).unwrap();
-        table.exit(process, ExitStatus(3)).unwrap();
-        let record = table.process(process).unwrap();
-        assert_eq!(record.address_space, Some(AddressSpaceId(7)));
-        assert_eq!(record.threads, [TaskId(1), TaskId(2)]);
-        assert_eq!(record.exit_status, Some(ExitStatus(3)));
-    }
-
-    #[test]
-    fn child_process_is_unlinked_after_final_thread_reaped() {
-        let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1)).unwrap();
-        let child = table.create_child(parent, None, TaskId(2)).unwrap();
-        table.exit(child, ExitStatus(0)).unwrap();
-        assert_eq!(table.remove_thread(child, TaskId(2)).unwrap(), true);
-        assert!(!table.reap_if_empty(child));
-        assert_eq!(table.wait_child(parent, child), Ok(ExitStatus(0)));
-        assert!(table.process(child).is_none());
-        assert!(table.process(parent).unwrap().children.is_empty());
-    }
-
-    #[test]
-    fn child_status_waits_for_parent_collection_and_references() {
-        let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1)).unwrap();
-        let child = table.create_child(parent, None, TaskId(2)).unwrap();
-        table.retain(child).unwrap();
-        table.add_child_waiter(child, TaskId(1)).unwrap();
-        table.exit(child, ExitStatus(17)).unwrap();
-        table.remove_thread(child, TaskId(2)).unwrap();
-        assert!(!table.reap_if_empty(child));
-        assert_eq!(table.wait_child(parent, child), Ok(ExitStatus(17)));
-        assert!(table.process(child).is_some());
-        table.remove_child_waiter(child, TaskId(1)).unwrap();
-        assert!(!table.reap_if_empty(child));
-        table.release(child).unwrap();
-        assert!(table.reap_if_empty(child));
-    }
-
-    #[test]
-    fn reaping_releases_the_address_space_exactly_once() {
-        let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1)).unwrap();
-        let child = table
-            .create_child(parent, Some(AddressSpaceId(42)), TaskId(2))
-            .unwrap();
-        table.exit(child, ExitStatus(7)).unwrap();
-        table.remove_thread(child, TaskId(2)).unwrap();
-        assert!(
-            table.take_released_spaces().is_empty(),
-            "parent has not collected it"
-        );
-        assert_eq!(table.wait_child(parent, child), Ok(ExitStatus(7)));
-        assert_eq!(table.take_released_spaces(), [AddressSpaceId(42)]);
-        assert!(table.take_released_spaces().is_empty());
-        assert!(!table.reap_if_empty(child), "already gone");
-        assert!(table.take_released_spaces().is_empty());
-        // A process without its own space releases nothing.
-        let kernel = table.create(None, TaskId(3)).unwrap();
-        table.exit(kernel, ExitStatus(0)).unwrap();
-        table.remove_thread(kernel, TaskId(3)).unwrap();
-        assert!(table.reap_if_empty(kernel));
-        assert!(table.take_released_spaces().is_empty());
-    }
-
-    #[test]
-    fn init_is_pid_one_whatever_the_creation_order() {
-        let mut table = ProcessTable::new();
-        let idle = table.create(None, TaskId(1)).unwrap();
-        let init = table.create_init(TaskId(2)).unwrap();
-        let other = table.create(None, TaskId(3)).unwrap();
-        assert_eq!(init, INIT_PID);
-        assert!(idle.0 > 1 && other.0 > 1 && idle != other);
-        assert!(table.create_init(TaskId(4)).is_err(), "only one init");
-    }
-
-    #[test]
-    fn threads_and_processes_share_one_sequence_of_numbers() {
-        let mut table = ProcessTable::new();
-        let first = table.create(None, TaskId(1)).unwrap();
-        let number = table.reserve_number().unwrap();
-        // A number is taken from the moment it is reserved.
-        let second = table.create(None, TaskId(2)).unwrap();
-        assert_eq!((first.0, number, second.0), (2, 3, 4));
-
-        table.add_thread(first, TaskId(3), number).unwrap();
-        let process = table.process(first).unwrap();
-        assert_eq!(process.thread(2), Some(TaskId(1)));
-        assert_eq!(process.thread(3), Some(TaskId(3)));
-        assert_eq!(process.thread(4), None, "a thread of another process");
-
-        // `execve` in the second thread: it becomes the process's thread.
-        table.remove_thread(first, TaskId(1)).unwrap();
-        let process = table.process_mut(first).unwrap();
-        assert_eq!(process.thread(2), None);
-        process.make_leader(TaskId(3));
-        assert_eq!(process.thread(2), Some(TaskId(3)));
-        assert_eq!(process.thread(3), None);
-    }
-
-    #[test]
-    fn a_number_stays_in_use_while_a_group_or_session_has_it() {
-        let mut table = ProcessTable::new();
-        let init = table.create_init(TaskId(1)).unwrap();
-        let leader = table.create_child(init, None, TaskId(2)).unwrap();
-        table.create_session(leader).unwrap();
-        let member = table.create_child(leader, None, TaskId(3)).unwrap();
-        table.exit(leader, ExitStatus(0)).unwrap();
-        table.remove_thread(leader, TaskId(2)).unwrap();
-        table.reparent_children(leader, init);
-        table.wait_child(init, leader).unwrap();
-        assert!(table.process(leader).is_none());
-
-        table.pids = PidAllocator::new();
-        let next = table.create(None, TaskId(4)).unwrap();
-        assert!(next != leader && next != member);
-    }
-
-    #[test]
-    fn a_program_name_is_the_short_last_component() {
-        assert_eq!(program_name("/bin/hello"), "hello");
-        assert_eq!(program_name("hello"), "hello");
-        assert_eq!(program_name("/a/exactly15bytes_x"), "exactly15bytes_");
-        assert_eq!(
-            program_name("/a/fourteen_bytesé"),
-            "fourteen_bytesé".get(..14).unwrap()
-        );
-    }
-
-    #[test]
-    fn a_parent_collects_the_cpu_time_of_its_descendants() {
-        let mut table = ProcessTable::new();
-        let init = table.create_init(TaskId(1)).unwrap();
-        let parent = table.create_child(init, None, TaskId(2)).unwrap();
-        let child = table.create_child(parent, None, TaskId(3)).unwrap();
-        for (process, task, user) in [(child, 3, 1), (parent, 2, 0)] {
-            let record = table.process_mut(process).unwrap();
-            let ticks = ModeTicks { user, system: 1 };
-            record.retire(100, ticks);
-            table.exit(process, ExitStatus(0)).unwrap();
-            table.remove_thread(process, TaskId(task)).unwrap();
-            let waiting = table.process(process).unwrap().parent.unwrap();
-            table.wait_child(waiting, process).unwrap();
-        }
-        let time = table.process(init).unwrap().children_time;
-        assert_eq!((time.user, time.system), (50, 150));
-    }
-
-    #[test]
-    fn exited_children_are_found_oldest_first() {
-        let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1)).unwrap();
-        let first = table.create_child(parent, None, TaskId(2)).unwrap();
-        let second = table.create_child(parent, None, TaskId(3)).unwrap();
-        assert!(table.has_children(parent));
-        assert_eq!(table.exited_child(parent), None);
-        // The second exits first: it is the one wait4(-1) gets.
-        table.exit(second, ExitStatus(2)).unwrap();
-        assert_eq!(
-            table.exited_child(parent),
-            None,
-            "its thread is not retired yet"
-        );
-        table.remove_thread(second, TaskId(3)).unwrap();
-        assert_eq!(table.exited_child(parent), Some(second));
-        table.exit(first, ExitStatus(1)).unwrap();
-        table.remove_thread(first, TaskId(2)).unwrap();
-        assert_eq!(
-            table.exited_child(parent),
-            Some(first),
-            "creation order among exited"
-        );
-        assert_eq!(table.wait_child(parent, first), Ok(ExitStatus(1)));
-        assert_eq!(table.exited_child(parent), Some(second));
-        assert_eq!(table.wait_child(parent, second), Ok(ExitStatus(2)));
-        assert!(!table.has_children(parent));
-        assert_eq!(table.exited_child(parent), None);
-    }
-
-    #[test]
-    fn orphans_go_to_init_and_can_be_collected_there() {
-        let mut table = ProcessTable::new();
-        let init = table.create_init(TaskId(1)).unwrap();
-        let parent = table.create_child(init, None, TaskId(2)).unwrap();
-        let running = table.create_child(parent, None, TaskId(3)).unwrap();
-        let zombie = table.create_child(parent, None, TaskId(4)).unwrap();
-        table.exit(zombie, ExitStatus(9)).unwrap();
-        table.remove_thread(zombie, TaskId(4)).unwrap();
-        table.reparent_children(parent, init);
-        assert!(!table.has_children(parent));
-        assert_eq!(table.process(running).unwrap().parent, Some(init));
-        assert_eq!(table.exited_child(init), Some(zombie));
-        assert_eq!(table.wait_child(init, zombie), Ok(ExitStatus(9)));
-        assert_eq!(table.process(init).unwrap().children, [parent, running]);
-        table.reparent_children(init, init);
-        assert_eq!(
-            table.process(init).unwrap().children.len(),
-            2,
-            "init keeps its own"
-        );
-    }
-
-    #[test]
-    fn terminal_signals_stop_only_groups_that_can_be_continued() {
-        use crate::process::signals::{SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU};
-        let mut table = ProcessTable::new();
-        let init = table.create_init(TaskId(1)).unwrap();
-        let shell = table.create_child(init, None, TaskId(2)).unwrap();
-        let command = table.create_child(shell, None, TaskId(3)).unwrap();
-        for (pid, group) in [(shell, shell), (command, command)] {
-            table.process_mut(pid).unwrap().job = Job {
-                session: shell,
-                group,
-            };
-        }
-        for signal in [SIGTSTP, SIGTTIN, SIGTTOU] {
-            // Nothing in its session could continue the login shell.
-            assert!(table.stop(shell, signal).is_empty());
-            assert!(!table.process(shell).unwrap().stopped);
-            table.stop(command, signal);
-            let process = table.process_mut(command).unwrap();
-            assert!(process.stopped);
-            process.stopped = false;
-        }
-        table.stop(shell, SIGSTOP);
-        assert!(table.process(shell).unwrap().stopped);
-    }
-
-    #[test]
-    fn child_waiter_registration_rejects_duplicates_and_unknown_removal() {
-        let mut table = ProcessTable::new();
-        let parent = table.create(None, TaskId(1)).unwrap();
-        let child = table.create_child(parent, None, TaskId(2)).unwrap();
-        assert_eq!(table.add_child_waiter(child, TaskId(1)), Ok(()));
-        assert_eq!(
-            table.add_child_waiter(child, TaskId(1)),
-            Err(ProcessError::DuplicateWaiter)
-        );
-        assert_eq!(
-            table.remove_child_waiter(child, TaskId(99)),
-            Err(ProcessError::UnknownWaiter)
-        );
-        assert_eq!(table.remove_child_waiter(child, TaskId(1)), Ok(()));
-    }
-}
-
 impl Default for ProcessTable {
     fn default() -> Self {
         Self::new()
@@ -1241,5 +874,372 @@ impl ProcessTable {
                 waiter_count: process.child_waiters.len(),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_targets_only_foreground_groups_with_installed_handlers() {
+        let mut table = ProcessTable::new();
+        let leader = table.create(None, TaskId(2)).unwrap();
+        let background = table.create_child(leader, None, TaskId(3)).unwrap();
+        table.set_group(leader, background, background).unwrap();
+        let foreground = table.create_child(leader, None, TaskId(4)).unwrap();
+        let job = table.process(leader).unwrap().job;
+        assert!(table.resize_group(job).is_empty());
+        for pid in [foreground, background] {
+            table.process_mut(pid).unwrap().signals.set_action(
+                SIGWINCH,
+                signals::SignalAction {
+                    handler: 5,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(table.resize_group(job), [TaskId(4)]);
+        assert_eq!(
+            table.process(foreground).unwrap().signals.next_pending(),
+            Some(SIGWINCH)
+        );
+        assert_eq!(
+            table.process(background).unwrap().signals.next_pending(),
+            None
+        );
+    }
+
+    #[test]
+    fn sessions_and_groups_are_inherited_and_enforce_membership() {
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let shell = table.create_child(init, None, TaskId(2)).unwrap();
+        assert_eq!(table.create_session(init), Err(Errno::EPERM));
+        assert_eq!(table.create_session(shell), Ok(shell));
+        let shell_job = Job {
+            session: shell,
+            group: shell,
+        };
+        let command = table.create_child(shell, None, TaskId(3)).unwrap();
+        assert_eq!(table.process(command).unwrap().job, shell_job);
+        assert_eq!(table.set_group(init, shell, shell), Err(Errno::EPERM));
+        assert_eq!(table.set_group(command, command, init), Err(Errno::EPERM));
+        assert_eq!(table.set_group(shell, command, command), Ok(()));
+        let command_job = Job {
+            session: shell,
+            group: command,
+        };
+        let descendant = table.create_child(command, None, TaskId(4)).unwrap();
+        assert_eq!(table.process(descendant).unwrap().job, command_job);
+        table.process_mut(command).unwrap().has_execed = true;
+        assert_eq!(table.set_group(shell, command, shell), Err(Errno::EACCES));
+        assert_eq!(table.create_session(command), Err(Errno::EPERM));
+        assert_eq!(table.interrupt_group(command_job), [TaskId(3), TaskId(4)]);
+        assert_eq!(table.process(shell).unwrap().signals.next_pending(), None);
+        assert_eq!(
+            table.process(descendant).unwrap().signals.next_pending(),
+            Some(SIGINT)
+        );
+        let later = table.create_child(command, None, TaskId(5)).unwrap();
+        assert_eq!(table.process(later).unwrap().signals.next_pending(), None);
+        table.process_mut(shell).unwrap().signals.set_action(
+            SIGINT,
+            signals::SignalAction {
+                handler: 1,
+                ..Default::default()
+            },
+        );
+        let ignored = table.create_child(shell, None, TaskId(6)).unwrap();
+        assert_eq!(
+            table
+                .process(ignored)
+                .unwrap()
+                .signals
+                .action(SIGINT)
+                .handler,
+            1
+        );
+        assert!(table.interrupt_group(shell_job).is_empty());
+        assert_eq!(
+            table.hangup_terminal(command_job),
+            [TaskId(2), TaskId(3), TaskId(4), TaskId(5)]
+        );
+        assert_eq!(table.process(shell).unwrap().termination_pending(), Some(1));
+        assert_eq!(table.process(ignored).unwrap().termination_pending(), None);
+        assert_eq!(table.process(init).unwrap().termination_pending(), None);
+    }
+
+    #[test]
+    fn children_inherit_independent_credentials() {
+        use crate::fs::credentials::Credentials;
+
+        let mut table = ProcessTable::new();
+        let parent = table.create_init(TaskId(1)).unwrap();
+        assert_eq!(
+            table.process(parent).unwrap().credentials,
+            Credentials::ROOT
+        );
+        let login = table.create_child(parent, None, TaskId(2)).unwrap();
+        let account = Credentials::new(1000, 1000, vec![29, 44]);
+        table.process_mut(login).unwrap().credentials = account.clone();
+        let command = table.create_child(login, None, TaskId(3)).unwrap();
+        assert_eq!(table.process(command).unwrap().credentials, account);
+        table.process_mut(login).unwrap().credentials.groups.clear();
+        assert_eq!(table.process(command).unwrap().credentials, account);
+        assert_eq!(
+            table.process(parent).unwrap().credentials,
+            Credentials::ROOT
+        );
+    }
+
+    #[test]
+    fn process_keeps_resources_separate_from_threads() {
+        let mut table = ProcessTable::new();
+        let process = table.create(Some(AddressSpaceId(7)), TaskId(1)).unwrap();
+        let number = table.reserve_number().unwrap();
+        table.add_thread(process, TaskId(2), number).unwrap();
+        table.exit(process, ExitStatus(3)).unwrap();
+        let record = table.process(process).unwrap();
+        assert_eq!(record.address_space, Some(AddressSpaceId(7)));
+        assert_eq!(record.threads, [TaskId(1), TaskId(2)]);
+        assert_eq!(record.exit_status, Some(ExitStatus(3)));
+    }
+
+    #[test]
+    fn child_process_is_unlinked_after_final_thread_reaped() {
+        let mut table = ProcessTable::new();
+        let parent = table.create(None, TaskId(1)).unwrap();
+        let child = table.create_child(parent, None, TaskId(2)).unwrap();
+        table.exit(child, ExitStatus(0)).unwrap();
+        assert!(table.remove_thread(child, TaskId(2)).unwrap());
+        assert!(!table.reap_if_empty(child));
+        assert_eq!(table.wait_child(parent, child), Ok(ExitStatus(0)));
+        assert!(table.process(child).is_none());
+        assert!(table.process(parent).unwrap().children.is_empty());
+    }
+
+    #[test]
+    fn child_status_waits_for_parent_collection_and_references() {
+        let mut table = ProcessTable::new();
+        let parent = table.create(None, TaskId(1)).unwrap();
+        let child = table.create_child(parent, None, TaskId(2)).unwrap();
+        table.retain(child).unwrap();
+        table.add_child_waiter(child, TaskId(1)).unwrap();
+        table.exit(child, ExitStatus(17)).unwrap();
+        table.remove_thread(child, TaskId(2)).unwrap();
+        assert!(!table.reap_if_empty(child));
+        assert_eq!(table.wait_child(parent, child), Ok(ExitStatus(17)));
+        assert!(table.process(child).is_some());
+        table.remove_child_waiter(child, TaskId(1)).unwrap();
+        assert!(!table.reap_if_empty(child));
+        table.release(child).unwrap();
+        assert!(table.reap_if_empty(child));
+    }
+
+    #[test]
+    fn reaping_releases_the_address_space_exactly_once() {
+        let mut table = ProcessTable::new();
+        let parent = table.create(None, TaskId(1)).unwrap();
+        let child = table
+            .create_child(parent, Some(AddressSpaceId(42)), TaskId(2))
+            .unwrap();
+        table.exit(child, ExitStatus(7)).unwrap();
+        table.remove_thread(child, TaskId(2)).unwrap();
+        assert!(
+            table.take_released_spaces().is_empty(),
+            "parent has not collected it"
+        );
+        assert_eq!(table.wait_child(parent, child), Ok(ExitStatus(7)));
+        assert_eq!(table.take_released_spaces(), [AddressSpaceId(42)]);
+        assert!(table.take_released_spaces().is_empty());
+        assert!(!table.reap_if_empty(child), "already gone");
+        assert!(table.take_released_spaces().is_empty());
+        // A process without its own space releases nothing.
+        let kernel = table.create(None, TaskId(3)).unwrap();
+        table.exit(kernel, ExitStatus(0)).unwrap();
+        table.remove_thread(kernel, TaskId(3)).unwrap();
+        assert!(table.reap_if_empty(kernel));
+        assert!(table.take_released_spaces().is_empty());
+    }
+
+    #[test]
+    fn init_is_pid_one_whatever_the_creation_order() {
+        let mut table = ProcessTable::new();
+        let idle = table.create(None, TaskId(1)).unwrap();
+        let init = table.create_init(TaskId(2)).unwrap();
+        let other = table.create(None, TaskId(3)).unwrap();
+        assert_eq!(init, INIT_PID);
+        assert!(idle.0 > 1 && other.0 > 1 && idle != other);
+        assert!(table.create_init(TaskId(4)).is_err(), "only one init");
+    }
+
+    #[test]
+    fn threads_and_processes_share_one_sequence_of_numbers() {
+        let mut table = ProcessTable::new();
+        let first = table.create(None, TaskId(1)).unwrap();
+        let number = table.reserve_number().unwrap();
+        // A number is taken from the moment it is reserved.
+        let second = table.create(None, TaskId(2)).unwrap();
+        assert_eq!((first.0, number, second.0), (2, 3, 4));
+
+        table.add_thread(first, TaskId(3), number).unwrap();
+        let process = table.process(first).unwrap();
+        assert_eq!(process.thread(2), Some(TaskId(1)));
+        assert_eq!(process.thread(3), Some(TaskId(3)));
+        assert_eq!(process.thread(4), None, "a thread of another process");
+
+        // `execve` in the second thread: it becomes the process's thread.
+        table.remove_thread(first, TaskId(1)).unwrap();
+        let process = table.process_mut(first).unwrap();
+        assert_eq!(process.thread(2), None);
+        process.make_leader(TaskId(3));
+        assert_eq!(process.thread(2), Some(TaskId(3)));
+        assert_eq!(process.thread(3), None);
+    }
+
+    #[test]
+    fn a_number_stays_in_use_while_a_group_or_session_has_it() {
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let leader = table.create_child(init, None, TaskId(2)).unwrap();
+        table.create_session(leader).unwrap();
+        let member = table.create_child(leader, None, TaskId(3)).unwrap();
+        table.exit(leader, ExitStatus(0)).unwrap();
+        table.remove_thread(leader, TaskId(2)).unwrap();
+        table.reparent_children(leader, init);
+        table.wait_child(init, leader).unwrap();
+        assert!(table.process(leader).is_none());
+
+        table.pids = PidAllocator::new();
+        let next = table.create(None, TaskId(4)).unwrap();
+        assert!(next != leader && next != member);
+    }
+
+    #[test]
+    fn a_program_name_is_the_short_last_component() {
+        assert_eq!(program_name("/bin/hello"), "hello");
+        assert_eq!(program_name("hello"), "hello");
+        assert_eq!(program_name("/a/exactly15bytes_x"), "exactly15bytes_");
+        assert_eq!(
+            program_name("/a/fourteen_bytesé"),
+            "fourteen_bytesé".get(..14).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_parent_collects_the_cpu_time_of_its_descendants() {
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let parent = table.create_child(init, None, TaskId(2)).unwrap();
+        let child = table.create_child(parent, None, TaskId(3)).unwrap();
+        for (process, task, user) in [(child, 3, 1), (parent, 2, 0)] {
+            let record = table.process_mut(process).unwrap();
+            let ticks = ModeTicks { user, system: 1 };
+            record.retire(100, ticks);
+            table.exit(process, ExitStatus(0)).unwrap();
+            table.remove_thread(process, TaskId(task)).unwrap();
+            let waiting = table.process(process).unwrap().parent.unwrap();
+            table.wait_child(waiting, process).unwrap();
+        }
+        let time = table.process(init).unwrap().children_time;
+        assert_eq!((time.user, time.system), (50, 150));
+    }
+
+    #[test]
+    fn exited_children_are_found_oldest_first() {
+        let mut table = ProcessTable::new();
+        let parent = table.create(None, TaskId(1)).unwrap();
+        let first = table.create_child(parent, None, TaskId(2)).unwrap();
+        let second = table.create_child(parent, None, TaskId(3)).unwrap();
+        assert!(table.has_children(parent));
+        assert_eq!(table.exited_child(parent), None);
+        // The second exits first: it is the one wait4(-1) gets.
+        table.exit(second, ExitStatus(2)).unwrap();
+        assert_eq!(
+            table.exited_child(parent),
+            None,
+            "its thread is not retired yet"
+        );
+        table.remove_thread(second, TaskId(3)).unwrap();
+        assert_eq!(table.exited_child(parent), Some(second));
+        table.exit(first, ExitStatus(1)).unwrap();
+        table.remove_thread(first, TaskId(2)).unwrap();
+        assert_eq!(
+            table.exited_child(parent),
+            Some(first),
+            "creation order among exited"
+        );
+        assert_eq!(table.wait_child(parent, first), Ok(ExitStatus(1)));
+        assert_eq!(table.exited_child(parent), Some(second));
+        assert_eq!(table.wait_child(parent, second), Ok(ExitStatus(2)));
+        assert!(!table.has_children(parent));
+        assert_eq!(table.exited_child(parent), None);
+    }
+
+    #[test]
+    fn orphans_go_to_init_and_can_be_collected_there() {
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let parent = table.create_child(init, None, TaskId(2)).unwrap();
+        let running = table.create_child(parent, None, TaskId(3)).unwrap();
+        let zombie = table.create_child(parent, None, TaskId(4)).unwrap();
+        table.exit(zombie, ExitStatus(9)).unwrap();
+        table.remove_thread(zombie, TaskId(4)).unwrap();
+        table.reparent_children(parent, init);
+        assert!(!table.has_children(parent));
+        assert_eq!(table.process(running).unwrap().parent, Some(init));
+        assert_eq!(table.exited_child(init), Some(zombie));
+        assert_eq!(table.wait_child(init, zombie), Ok(ExitStatus(9)));
+        assert_eq!(table.process(init).unwrap().children, [parent, running]);
+        table.reparent_children(init, init);
+        assert_eq!(
+            table.process(init).unwrap().children.len(),
+            2,
+            "init keeps its own"
+        );
+    }
+
+    #[test]
+    fn terminal_signals_stop_only_groups_that_can_be_continued() {
+        use crate::process::signals::{SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU};
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let shell = table.create_child(init, None, TaskId(2)).unwrap();
+        let command = table.create_child(shell, None, TaskId(3)).unwrap();
+        for (pid, group) in [(shell, shell), (command, command)] {
+            table.process_mut(pid).unwrap().job = Job {
+                session: shell,
+                group,
+            };
+        }
+        for signal in [SIGTSTP, SIGTTIN, SIGTTOU] {
+            // Nothing in its session could continue the login shell.
+            assert!(table.stop(shell, signal).is_empty());
+            assert!(!table.process(shell).unwrap().stopped);
+            table.stop(command, signal);
+            let process = table.process_mut(command).unwrap();
+            assert!(process.stopped);
+            process.stopped = false;
+        }
+        table.stop(shell, SIGSTOP);
+        assert!(table.process(shell).unwrap().stopped);
+    }
+
+    #[test]
+    fn child_waiter_registration_rejects_duplicates_and_unknown_removal() {
+        let mut table = ProcessTable::new();
+        let parent = table.create(None, TaskId(1)).unwrap();
+        let child = table.create_child(parent, None, TaskId(2)).unwrap();
+        assert_eq!(table.add_child_waiter(child, TaskId(1)), Ok(()));
+        assert_eq!(
+            table.add_child_waiter(child, TaskId(1)),
+            Err(ProcessError::DuplicateWaiter)
+        );
+        assert_eq!(
+            table.remove_child_waiter(child, TaskId(99)),
+            Err(ProcessError::UnknownWaiter)
+        );
+        assert_eq!(table.remove_child_waiter(child, TaskId(1)), Ok(()));
     }
 }

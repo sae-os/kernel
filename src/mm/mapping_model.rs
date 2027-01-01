@@ -358,14 +358,14 @@ mod tests {
         );
 
         let firmware = plan_range(
-            1 * GIGABYTE,
-            1 * GIGABYTE + PAGE_SIZE,
+            GIGABYTE,
+            GIGABYTE + PAGE_SIZE,
             false,
             PhysicalMemoryKind::Mmio,
             true,
         )
         .unwrap();
-        assert_eq!(firmware.chunks[0].virtual_start, 1 * GIGABYTE);
+        assert_eq!(firmware.chunks[0].virtual_start, GIGABYTE);
     }
 
     #[test]

@@ -375,9 +375,7 @@ impl PersistentSdmaRing {
             }
             let cur = (self.wptr + words.len()) & 7;
             let pad = (2usize.wrapping_sub(cur)) & 7;
-            for _ in 0..pad {
-                words.push(0);
-            }
+            words.resize(words.len() + pad, 0);
             words.extend_from_slice(&[
                 4 | ((vmid & 0xf) << 16),
                 (va as u32) & !0x1f,

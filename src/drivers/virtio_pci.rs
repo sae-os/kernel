@@ -234,6 +234,7 @@ mod registers {
             Ok(accepted)
         }
 
+        #[cfg(feature = "virtio-blk")]
         pub(crate) fn uses_iommu(self) -> bool {
             self.access_platform
         }
@@ -442,6 +443,7 @@ mod registers {
         }
 
         /// A caller can release its DMA buffers only after reset is confirmed.
+        #[cfg(any(feature = "virtio-gpu", feature = "virtio-rng"))]
         pub(crate) fn stop(self) -> bool {
             let stopped = self.reset();
             let config = pci::config_space();

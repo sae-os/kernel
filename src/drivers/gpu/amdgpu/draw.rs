@@ -28,9 +28,9 @@ pub fn valid_bundle(b: &[u8]) -> bool {
     if b.len() != IMAGE_START + 512 || &b[..16] != b"S6PM\x01\0\0\0\x23\x03\0\0\x03\0\0\0" {
         return false;
     }
-    b[16..VERTEX_START].chunks_exact(260).all(|slot| {
+    b[16..VERTEX_START].as_chunks::<260>().0.iter().all(|slot| {
         let n = u32::from_le_bytes(slot[..4].try_into().unwrap()) as usize;
-        (4..=256).contains(&n) && n % 4 == 0 && slot[n + 4..].iter().all(|v| *v == 0)
+        (4..=256).contains(&n) && n.is_multiple_of(4) && slot[n + 4..].iter().all(|v| *v == 0)
     })
 }
 
@@ -210,7 +210,7 @@ mod tests {
     fn bundle_bounds() {
         let mut blob = [0; IMAGE_START + 512];
         blob[..16].copy_from_slice(b"S6PM\x01\0\0\0\x23\x03\0\0\x03\0\0\0");
-        for slot in blob[16..VERTEX_START].chunks_exact_mut(260) {
+        for slot in blob[16..VERTEX_START].as_chunks_mut::<260>().0 {
             slot[0] = 4;
         }
         assert!(valid_bundle(&blob));

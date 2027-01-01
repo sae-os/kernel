@@ -368,12 +368,12 @@ fn wait(check: impl FnMut() -> ControlFlow<FsResult<usize>, Option<u64>>) -> FsR
     #[cfg(not(host_model))]
     return crate::scheduler::wait_io(check);
     #[cfg(host_model)]
-    match {
+    {
         let mut check = check;
-        check()
-    } {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(_) => Err(Errno::EAGAIN),
+        match check() {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(_) => Err(Errno::EAGAIN),
+        }
     }
 }
 

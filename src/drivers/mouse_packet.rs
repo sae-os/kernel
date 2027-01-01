@@ -11,6 +11,7 @@ pub struct Motion {
 }
 
 /// Where a tablet points, from 0 at the left and top edges to 65535.
+#[cfg_attr(not(host_model), cfg(feature = "usb-mouse"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Position {
     pub x: u16,
