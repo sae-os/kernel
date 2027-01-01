@@ -36,7 +36,7 @@ pub enum ProcessError {
 
 #[path = "process/signals.rs"]
 pub mod signals;
-use signals::{SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGWINCH, Signals, is_stop_signal};
+use signals::{SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGWINCH, Signals, is_stop_signal};
 
 #[cfg(not(host_model))]
 #[derive(Clone)]
@@ -498,7 +498,7 @@ impl ProcessTable {
         if let Some(parent_id) = parent
             && let Some(parent_proc) = self.process_mut(parent_id)
             && parent_proc.exit_status.is_none()
-            && parent_proc.signals.queue_process(SIGCHLD)
+            && parent_proc.signals.queue_child_stop()
         {
             wake.extend_from_slice(&parent_proc.threads);
         }
@@ -542,7 +542,7 @@ impl ProcessTable {
         if let Some(parent_id) = notify_parent
             && let Some(parent_proc) = self.process_mut(parent_id)
             && parent_proc.exit_status.is_none()
-            && parent_proc.signals.queue_process(SIGCHLD)
+            && parent_proc.signals.queue_child_stop()
         {
             wake.extend_from_slice(&parent_proc.threads);
         }

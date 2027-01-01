@@ -3,10 +3,15 @@
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
+pub const SIGILL: i32 = 4;
+pub const SIGTRAP: i32 = 5;
 pub const SIGABRT: i32 = 6;
 pub const SIGBUS: i32 = 7;
+pub const SIGFPE: i32 = 8;
 pub const SIGKILL: i32 = 9;
 pub const SIGUSR1: i32 = 10;
+pub const SIGSEGV: i32 = 11;
+pub const SIGUSR2: i32 = 12;
 pub const SIGPIPE: i32 = 13;
 pub const SIGTERM: i32 = 15;
 pub const SIGCHLD: i32 = 17;
@@ -15,33 +20,21 @@ pub const SIGSTOP: i32 = 19;
 pub const SIGTSTP: i32 = 20;
 pub const SIGTTIN: i32 = 21;
 pub const SIGTTOU: i32 = 22;
+pub const SIGURG: i32 = 23;
 pub const SIGWINCH: i32 = 28;
+pub const SA_NOCLDSTOP: u64 = 1;
 pub const SA_SIGINFO: u64 = 0x0000_0004;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_NOCLDWAIT: u64 = 2;
 pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
-const CATCHABLE: u64 = bit(SIGHUP)
-    | bit(SIGINT)
-    | bit(SIGQUIT)
-    | bit(SIGABRT)
-    | bit(SIGBUS)
-    | bit(SIGUSR1)
-    | bit(SIGPIPE)
-    | bit(SIGTERM)
-    | bit(SIGCHLD)
-    | bit(SIGCONT)
-    | bit(SIGTSTP)
-    | bit(SIGTTIN)
-    | bit(SIGTTOU)
-    | bit(SIGWINCH);
-const SUPPORTED: u64 = CATCHABLE | bit(SIGKILL) | bit(SIGSTOP);
+pub const SA_RESETHAND: u64 = 0x8000_0000;
+/// Signals 1 to 31. The realtime signals above them need queues.
+const SUPPORTED: u64 = (1 << 31) - 1;
+const CATCHABLE: u64 = SUPPORTED & !(bit(SIGKILL) | bit(SIGSTOP));
 const STOP_MASK: u64 = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
-
-const ALL_CATCHABLE: [i32; 14] = [
-    SIGHUP, SIGINT, SIGQUIT, SIGABRT, SIGBUS, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGCONT, SIGTSTP,
-    SIGTTIN, SIGTTOU, SIGWINCH,
-];
+/// Signals that do nothing unless a program asks for them.
+const DEFAULT_IGNORED: u64 = bit(SIGCHLD) | bit(SIGCONT) | bit(SIGURG) | bit(SIGWINCH);
 
 pub const fn is_stop_signal(signal: i32) -> bool {
     matches!(signal, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
@@ -78,13 +71,17 @@ impl SignalAction {
         if matches!(signal, SIGKILL | SIGSTOP) {
             return false;
         }
-        self.handler == 1 || (self.handler == 0 && matches!(signal, SIGCHLD | SIGWINCH | SIGCONT))
+        self.handler == 1 || (self.handler == 0 && DEFAULT_IGNORED & bit(signal) != 0)
     }
 }
 
 #[derive(Debug, Default)]
 pub struct Signals {
-    actions: [SignalAction; CATCHABLE.count_ones() as usize],
+    actions: [SignalAction; SUPPORTED.count_ones() as usize],
+    /// Signals set to `SIG_IGN`.
+    ignored: u64,
+    /// Signals with a handler.
+    caught: u64,
     pending: u64,
     blocked: u64,
 }
@@ -92,7 +89,7 @@ pub struct Signals {
 impl Signals {
     fn index(signal: i32) -> usize {
         debug_assert!(supported(signal));
-        (CATCHABLE & (bit(signal) - 1)).count_ones() as usize
+        signal as usize - 1
     }
 
     pub fn action(&self, signal: i32) -> SignalAction {
@@ -104,6 +101,13 @@ impl Signals {
 
     pub fn set_action(&mut self, signal: i32, action: SignalAction) {
         self.actions[Self::index(signal)] = action;
+        self.ignored &= !bit(signal);
+        self.caught &= !bit(signal);
+        match action.handler {
+            0 => {}
+            1 => self.ignored |= bit(signal),
+            _ => self.caught |= bit(signal),
+        }
         if action.ignores(signal) {
             self.pending &= !bit(signal);
         }
@@ -146,34 +150,25 @@ impl Signals {
     }
 
     /// Bitmask of supported signals whose current disposition ignores them
-    /// (`SIG_IGN` or `SIG_DFL` for `SIGCHLD`/`SIGWINCH`/`SIGCONT`; never `SIGKILL`/`SIGSTOP`).
+    /// (`SIG_IGN`, or `SIG_DFL` if that does nothing; never `SIGKILL`/`SIGSTOP`).
     pub fn ignored_mask(&self) -> u64 {
-        let mut mask = 0u64;
-        for signal in ALL_CATCHABLE {
-            if self.action(signal).ignores(signal) {
-                mask |= bit(signal);
-            }
-        }
-        mask
+        self.ignored | (DEFAULT_IGNORED & !self.caught)
     }
 
     /// The signals set to `SIG_IGN`, and those with a handler.
     pub fn dispositions(&self) -> (u64, u64) {
-        let (mut ignored, mut caught) = (0, 0);
-        for signal in ALL_CATCHABLE {
-            match self.action(signal).handler {
-                0 => {}
-                1 => ignored |= bit(signal),
-                _ => caught |= bit(signal),
-            }
-        }
-        (ignored, caught)
+        (self.ignored, self.caught)
     }
 
     /// Children leave no status to wait for.
     pub fn discards_children(&self) -> bool {
         let action = self.action(SIGCHLD);
         action.handler == 1 || action.flags & SA_NOCLDWAIT != 0
+    }
+
+    /// Queue `SIGCHLD` because a child stopped or continued.
+    pub fn queue_child_stop(&mut self) -> bool {
+        self.action(SIGCHLD).flags & SA_NOCLDSTOP == 0 && self.queue_process(SIGCHLD)
     }
 
     /// Queued for the whole process.
@@ -228,13 +223,31 @@ impl Signals {
             self.pending &= !bit(sig);
             sig
         };
-        let action = self.action(signal);
-        let new_mask = if action.handler > 1 {
-            sanitize_mask(masked | action.mask | bit(signal))
-        } else {
-            masked
-        };
+        let (action, new_mask) = self.start_handler(signal, masked);
         Some((signal, action, new_mask))
+    }
+
+    /// The action of `signal` and the mask its handler runs with. A one-shot
+    /// handler is gone afterwards.
+    fn start_handler(&mut self, signal: i32, blocked: u64) -> (SignalAction, u64) {
+        let action = self.action(signal);
+        if action.handler <= 1 {
+            return (action, blocked);
+        }
+        let mut mask = blocked | action.mask;
+        if action.flags & SA_NODEFER == 0 {
+            mask |= bit(signal);
+        }
+        if action.flags & SA_RESETHAND != 0 {
+            self.set_action(
+                signal,
+                SignalAction {
+                    handler: 0,
+                    ..action
+                },
+            );
+        }
+        (action, sanitize_mask(mask))
     }
 
     pub fn next_pending(&self) -> Option<i32> {
@@ -281,25 +294,21 @@ impl Signals {
     pub fn fork(&self) -> Self {
         Self {
             actions: self.actions,
+            ignored: self.ignored,
+            caught: self.caught,
             pending: 0,
             blocked: self.blocked,
         }
     }
 
     pub fn reset_for_exec(&mut self) {
-        for signal in ALL_CATCHABLE {
-            let handler = match self.action(signal).handler {
-                1 => 1,
-                _ => 0,
-            };
+        for signal in (1..=31).filter(|&signal| supported(signal)) {
             // Flags such as SA_NOCLDWAIT are not for the new program.
-            self.set_action(
-                signal,
-                SignalAction {
-                    handler,
-                    ..Default::default()
-                },
-            );
+            let action = SignalAction {
+                handler: u64::from(self.ignored & bit(signal) != 0),
+                ..Default::default()
+            };
+            self.set_action(signal, action);
         }
     }
 }
@@ -360,6 +369,103 @@ mod tests {
         assert!(!signals.discards_children());
         assert_eq!(signals.action(SIGCHLD), SignalAction::default());
         assert!(signals.action(SIGPIPE).ignores(SIGPIPE));
+    }
+
+    fn handler(flags: u64) -> SignalAction {
+        SignalAction {
+            handler: 100,
+            flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_actions() {
+        let mut signals = Signals::default();
+        let ignored = [17, 18, 23, 28];
+        for signal in 1..=31 {
+            assert!(is_supported_kill_signal(signal));
+            assert_eq!(supported(signal), signal != SIGKILL && signal != SIGSTOP);
+            assert_eq!(
+                signals.action(signal).ignores(signal),
+                ignored.contains(&signal)
+            );
+            assert_eq!(signals.queue(signal), !ignored.contains(&signal));
+        }
+        for signal in [-1, 0, 32, 34, 64, 65] {
+            assert!(!is_supported_kill_signal(signal));
+            assert!(!supported(signal));
+        }
+        assert_eq!(
+            signals.ignored_mask(),
+            ignored.iter().fold(0, |mask, &signal| mask | bit(signal))
+        );
+    }
+
+    #[test]
+    fn dispositions_follow_every_change() {
+        let mut signals = Signals::default();
+        let ignore = SignalAction {
+            handler: 1,
+            ..Default::default()
+        };
+        signals.set_action(SIGCHLD, handler(0));
+        signals.set_action(SIGSEGV, ignore);
+        assert_eq!(signals.dispositions(), (bit(SIGSEGV), bit(SIGCHLD)));
+        assert_eq!(signals.fork().dispositions(), signals.dispositions());
+        assert_eq!(signals.ignored_mask() & bit(SIGCHLD), 0);
+        signals.set_action(SIGSEGV, handler(0));
+        signals.set_action(SIGCHLD, SignalAction::default());
+        assert_eq!(signals.dispositions(), (0, bit(SIGSEGV)));
+        assert_ne!(signals.ignored_mask() & bit(SIGCHLD), 0);
+    }
+
+    #[test]
+    fn nodefer_leaves_the_signal_unblocked() {
+        let mut signals = Signals::default();
+        for (flags, blocked) in [(0, bit(SIGUSR2)), (SA_NODEFER, 0)] {
+            signals.set_action(SIGUSR2, handler(flags));
+            signals.queue(SIGUSR2);
+            assert_eq!(
+                signals.take_pending_for(&mut 0, 0),
+                Some((SIGUSR2, handler(flags), blocked))
+            );
+        }
+        // The mask of the action still counts.
+        let masked = SignalAction {
+            mask: bit(SIGUSR2) | bit(SIGKILL),
+            ..handler(SA_NODEFER)
+        };
+        signals.set_action(SIGUSR2, masked);
+        signals.queue(SIGUSR2);
+        let taken = signals.take_pending_for(&mut 0, bit(SIGHUP));
+        assert_eq!(taken, Some((SIGUSR2, masked, bit(SIGUSR2) | bit(SIGHUP))));
+    }
+
+    #[test]
+    fn resethand_runs_the_handler_once() {
+        let mut signals = Signals::default();
+        signals.set_action(SIGSEGV, handler(SA_RESETHAND));
+        signals.queue(SIGSEGV);
+        let (_, action, mask) = signals.take_pending_for(&mut 0, 0).unwrap();
+        assert_eq!((action.handler, mask), (100, bit(SIGSEGV)));
+        assert_eq!(signals.action(SIGSEGV).handler, 0);
+        assert_eq!(signals.dispositions(), (0, 0));
+        signals.queue(SIGSEGV);
+        let (_, action, mask) = signals.take_pending_for(&mut 0, 0).unwrap();
+        assert_eq!((action.handler, mask), (0, 0));
+    }
+
+    #[test]
+    fn nocldstop_hides_stops_but_not_exits() {
+        let mut signals = Signals::default();
+        signals.set_action(SIGCHLD, handler(0));
+        assert!(signals.queue_child_stop());
+        signals.set_action(SIGCHLD, handler(SA_NOCLDSTOP));
+        signals.take_pending_for(&mut 0, 0);
+        assert!(!signals.queue_child_stop());
+        assert_eq!(signals.pending(), 0);
+        assert!(signals.queue_process(SIGCHLD));
     }
 
     #[test]
