@@ -6,19 +6,21 @@
 
 #![cfg_attr(not(feature = "virtio-gpu-virgl"), allow(dead_code))]
 
-use super::protocol::{Completion, FENCE, HEADER_SIZE, Response};
-use super::ring::{InFlight, Layout};
+use super::protocol::{Completion, FENCE, HEADER_SIZE, RING_IDX, Response};
+use super::ring::{Fences, InFlight, Layout};
 use super::{CONTROL_QUEUE, OK_NODATA};
 use crate::arch::x86_64::cpu;
+use crate::drivers::drm::sync::Fence;
+use crate::drivers::drm::syncobj::Progress;
 use crate::drivers::pci::{self, device::PciDevice};
 use crate::drivers::virtio_pci::{SharedMemory, Transport, read, shared_memory, write};
 use crate::mm::dma::{DmaBuffer, DmaConstraints};
 use crate::scheduler::{wait_io, wake_io};
-use crate::sync::IrqSpinMutex;
+use crate::sync::{IrqSpinMutex, SleepMutex};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 pub(super) const F_VIRGL: u32 = 1 << 0;
 const F_RESOURCE_BLOB: u32 = 1 << 3;
@@ -49,6 +51,50 @@ pub(super) fn set_running() {
 
 pub(super) fn can_sleep() -> bool {
     RUNNING.load(Ordering::Acquire) && cpu::interrupts_enabled()
+}
+
+/// The fence of a ring can also end requests with fences of the device, if those
+/// have lower numbers (`virtio_gpu_virgl_async_fence_bh` in QEMU 11.2). So rings
+/// stay below this, and the device above.
+const FIRST_FENCE: u64 = 1 << 30;
+/// Fences that can be under way on a ring.
+const MAX_RING_FENCES: usize = 16;
+
+/// A ring of a context: a queue of its GPU work. Others do not wait for it.
+pub(super) struct Ring {
+    index: u8,
+    fences: IrqSpinMutex<Fences>,
+    pub(super) progress: Arc<Progress>,
+    /// Held from the check for room to the submission.
+    pub(super) turn: SleepMutex<()>,
+}
+
+impl Ring {
+    pub(super) fn new(index: u8) -> Arc<Self> {
+        Arc::new(Self {
+            index,
+            fences: IrqSpinMutex::new(Fences::new(MAX_RING_FENCES, 0)),
+            progress: Progress::new("virtio_gpu"),
+            turn: SleepMutex::new(()),
+        })
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        self.fences.lock().pending() == 0
+    }
+
+    /// End all waits for work that the host forgot.
+    pub(super) fn give_up(&self) {
+        let newest = super::gpu_fence(self.fences.lock().newest());
+        self.progress.publish(newest, false);
+    }
+
+    fn finish(&self, fence: u64) {
+        let mut fences = self.fences.lock();
+        fences.finish(fence);
+        let completed = super::gpu_fence(fences.completed());
+        self.progress.publish(completed, false);
+    }
 }
 
 const MAX_ADAPTERS: usize = 4;
@@ -115,6 +161,8 @@ pub(super) struct Command<'a> {
     pub response: Response,
     /// Answer once the GPU finished all earlier work.
     pub fenced: bool,
+    /// Whose work the fence is about, or nothing for the whole device.
+    pub ring: Option<Arc<Ring>>,
     pub answer: Option<Arc<Answer>>,
 }
 
@@ -128,6 +176,7 @@ impl<'a> Command<'a> {
             retired: Vec::new(),
             response: OK_NODATA,
             fenced: false,
+            ring: None,
             answer: None,
         }
     }
@@ -140,6 +189,7 @@ struct Request {
     kind: u32,
     context: u32,
     fence: u64,
+    ring: Option<Arc<Ring>>,
     response: Response,
     answer: Option<Arc<Answer>>,
     truncate: bool,
@@ -158,6 +208,8 @@ struct State {
     ring: DmaBuffer,
     layout: Layout,
     requests: InFlight<Request>,
+    /// How many of them wait for a ring.
+    on_rings: usize,
     available: u16,
     used: u16,
     /// Finished requests. Interrupt handlers must not free memory.
@@ -175,6 +227,8 @@ pub(super) struct ControlQueue {
     notify: u64,
     state: IrqSpinMutex<State>,
     completed: AtomicU64,
+    /// Counts finished fences of rings.
+    rings_done: AtomicU32,
     /// Set once the adapter is given up, with whether the reset worked.
     stopped: IrqSpinMutex<Option<bool>>,
     dead: AtomicBool,
@@ -208,6 +262,7 @@ impl ControlQueue {
             .alloc_dma(layout.bytes, ANYWHERE)
             .map_err(|_| "could not allocate VirtIO GPU queue")?;
 
+        let first_fence = host_memory.map_or(0, |_| FIRST_FENCE);
         let slot = ADAPTERS.iter().position(|slot| slot.lock().is_none());
         let msix = slot
             .and_then(|slot| pci::enable_msix(device, &[("virtio-gpu", HANDLERS[slot])]).ok())
@@ -234,14 +289,16 @@ impl ControlQueue {
             state: IrqSpinMutex::new(State {
                 ring,
                 layout,
-                requests: InFlight::new(layout.size),
+                requests: InFlight::new(layout.size, first_fence),
+                on_rings: 0,
                 available: 0,
                 used: 0,
                 finished: Vec::with_capacity(usize::from(layout.size)),
                 broken: None,
                 refused: None,
             }),
-            completed: AtomicU64::new(0),
+            completed: AtomicU64::new(first_fence),
+            rings_done: AtomicU32::new(0),
             stopped: IrqSpinMutex::new(None),
             dead: AtomicBool::new(false),
             interrupts: msix.is_some(),
@@ -276,10 +333,24 @@ impl ControlQueue {
         self.completed.load(Ordering::Acquire)
     }
 
-    /// How far the device is, or `None` if it has nothing to do.
-    pub(super) fn position(&self) -> Option<u16> {
+    /// Changes when a fence of a ring is done.
+    pub(super) fn rings_done(&self) -> u32 {
+        self.rings_done.load(Ordering::Acquire)
+    }
+
+    /// How far the device is, or `None` if it has nothing to do. Work on rings
+    /// can take as long as it wants to.
+    pub(super) fn position(&self) -> Option<u32> {
         let state = self.state.lock();
-        (state.requests.len() != 0).then_some(state.used)
+        let busy = state.requests.len() != state.on_rings;
+        busy.then(|| u32::from(state.used).wrapping_sub(self.rings_done()))
+    }
+
+    /// Whether a ring may get more work. Stuck rings must leave room for others.
+    pub(super) fn has_room(&self, ring: &Ring) -> bool {
+        let state = self.state.lock();
+        state.requests.free() > usize::from(state.layout.size) / 2
+            && ring.fences.lock().pending() < MAX_RING_FENCES
     }
 
     /// Whether it is worth to call [`Self::reap`].
@@ -302,7 +373,7 @@ impl ControlQueue {
         let mut state = self.state.lock();
         let before = state.finished.len();
         if state.broken.is_none()
-            && let Err(error) = state.collect()
+            && let Err(error) = state.collect(&self.rings_done)
         {
             state.broken = Some(error);
             self.dead.store(true, Ordering::Release);
@@ -411,6 +482,7 @@ impl ControlQueue {
                     kind: command.kind,
                     context: command.context,
                     fence: 0,
+                    ring: command.ring.take(),
                     response: command.response,
                     answer: command.answer.take(),
                     #[cfg(feature = "user-test")]
@@ -522,6 +594,9 @@ impl ControlQueue {
             if let Some(answer) = &request.answer {
                 *answer.state.lock() = AnswerState::Failed("VirtIO GPU was reset");
             }
+            if let Some(ring) = &request.ring {
+                ring.progress.publish(Fence::DONE, true);
+            }
             if !reset {
                 // The device may still write to its memory.
                 core::mem::forget(request);
@@ -554,14 +629,19 @@ impl Drop for ControlQueue {
 impl State {
     fn push(&mut self, mut request: Request, inline: usize, fenced: bool) -> u64 {
         let memory = request.memory.as_ref().expect("request memory");
-        let fence_id = if fenced {
-            self.requests.next_fence()
-        } else {
-            0
-        };
-        request.fence = fence_id;
         let base = memory.as_ptr() as u64;
-        write(base, 4, if fenced { FENCE } else { 0 });
+        let (fence_id, flags) = match &request.ring {
+            Some(ring) if fenced => {
+                self.on_rings += 1;
+                write(base, 20, ring.index);
+                (ring.fences.lock().start(), FENCE | RING_IDX)
+            }
+            _ if fenced => (self.requests.next_fence(), FENCE),
+            _ => (0, 0),
+        };
+        let fenced = fenced && request.ring.is_none();
+        request.fence = fence_id;
+        write(base, 4, flags);
         write(base, 8, fence_id);
         memory.sync_for_device();
 
@@ -596,7 +676,7 @@ impl State {
         fence_id
     }
 
-    fn collect(&mut self) -> Result<(), &'static str> {
+    fn collect(&mut self, rings_done: &AtomicU32) -> Result<(), &'static str> {
         let Layout { size, used, .. } = self.layout;
         let ring = self.ring.as_ptr() as u64;
         loop {
@@ -616,6 +696,13 @@ impl State {
                 .requests
                 .finish(head)
                 .ok_or("invalid VirtIO GPU completion descriptor or length")?;
+            if let Some(ring) = &request.ring
+                && request.fence != 0
+            {
+                self.on_rings -= 1;
+                ring.finish(request.fence);
+                rings_done.fetch_add(1, Ordering::AcqRel);
+            }
             self.finish(request, length)?;
         }
     }

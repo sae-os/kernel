@@ -2,7 +2,7 @@
 //! jobs reach `poll` and eventfds.
 
 use super::abi;
-use super::sync::{Fence, Payload};
+use super::sync::{self, Fence, Work};
 use crate::fs::credentials::Permissions;
 use crate::fs::event_fds::EventFdInode;
 use crate::fs::inode::UserIo;
@@ -16,6 +16,9 @@ use core::any::Any;
 use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// What a sync object holds.
+pub(crate) type Payload = sync::Payload<Fences>;
+
 const MAX_EVENTS: usize = 4096;
 /// The most sync objects that one request can name.
 pub(crate) const MAX_HANDLES: usize = 1024;
@@ -24,7 +27,8 @@ const MAX_WAIT_NS: u64 = 5_000_000_000;
 /// A GPU whose jobs fences stand for.
 pub(crate) trait FenceSource: Send + Sync {
     fn progress(&self) -> &Arc<Progress>;
-    /// Ask the GPU what it finished, and whether it is dead.
+    /// Ask the GPU what it finished, and whether it is dead. This also updates
+    /// fences that do not count as its own progress.
     fn refresh(&self) -> (Fence, bool);
     /// Changes whenever a job may have finished.
     fn interrupts(&self) -> u32;
@@ -83,7 +87,7 @@ pub(crate) struct Progress {
     dead: AtomicBool,
     /// Whether `poll` saw unfinished work since the worker last looked.
     polled: AtomicBool,
-    events: SpinMutex<Vec<(Fence, Arc<dyn Inode>)>>,
+    events: SpinMutex<Vec<(Fences, Arc<dyn Inode>)>>,
 }
 
 impl Progress {
@@ -140,10 +144,10 @@ impl Progress {
     }
 
     fn fire_events(&self) {
-        let (completed, dead) = (self.completed(), self.is_dead());
+        let dead = self.is_dead();
         let mut ready = Vec::new();
-        self.events.lock().retain(|(fence, event)| {
-            let pending = !dead && !fence.is_done(completed);
+        self.events.lock().retain(|(fences, event)| {
+            let pending = !dead && !fences.is_over();
             if !pending {
                 ready.push(event.clone());
             }
@@ -152,6 +156,90 @@ impl Progress {
         for event in ready {
             signal_event(&event);
         }
+    }
+}
+
+/// Work that may be on several GPU queues, each of which finishes its work in
+/// order. An empty list is done.
+#[derive(Clone, Default)]
+pub(crate) struct Fences(Vec<(Arc<Progress>, Fence)>);
+
+impl Fences {
+    pub(crate) fn of(progress: &Arc<Progress>, fence: Fence) -> Self {
+        Self(alloc::vec![(progress.clone(), fence)])
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        let mut queues = self.0.iter();
+        queues.all(|(progress, fence)| fence.is_done(progress.completed()))
+    }
+
+    /// Whether everything is done, or will never be.
+    pub(crate) fn is_over(&self) -> bool {
+        let mut queues = self.0.iter();
+        queues.all(|(progress, fence)| fence.is_done(progress.completed()) || progress.is_dead())
+    }
+
+    fn poll(&self) -> bool {
+        self.0.iter().all(|(progress, fence)| progress.poll(*fence))
+    }
+
+    /// The fence, if all unfinished work is on one queue.
+    pub(crate) fn on(&self, progress: &Arc<Progress>) -> Option<Fence> {
+        let mut only = Fence::DONE;
+        for (queue, fence) in &self.0 {
+            if Arc::ptr_eq(queue, progress) {
+                only = only.merge(*fence);
+            } else if !fence.is_done(queue.completed()) {
+                return None;
+            }
+        }
+        Some(only)
+    }
+
+    /// For a caller whose GPU has just one queue.
+    #[cfg(feature = "amdgpu")]
+    pub(crate) fn only(&self, progress: &Arc<Progress>) -> FsResult<Fence> {
+        self.on(progress).ok_or(Errno::EINVAL)
+    }
+
+    fn driver(&self) -> &'static str {
+        self.0.first().map_or("", |(progress, _)| progress.driver)
+    }
+}
+
+impl PartialEq for Fences {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|((a, x), (b, y))| Arc::ptr_eq(a, b) && x == y)
+    }
+}
+
+impl Work for Fences {
+    fn and(mut self, other: &Self) -> Self {
+        for (progress, fence) in &other.0 {
+            match self
+                .0
+                .iter_mut()
+                .find(|(known, _)| Arc::ptr_eq(known, progress))
+            {
+                Some((_, known)) => *known = known.merge(*fence),
+                None => self.0.push((progress.clone(), *fence)),
+            }
+        }
+        // Finished work would pile up. One entry still tells whose it was.
+        let mut removed = 0;
+        let count = self.0.len();
+        self.0.retain(|(progress, fence)| {
+            let keep = removed + 1 == count || !fence.is_done(progress.completed());
+            removed += usize::from(!keep);
+            keep
+        });
+        self
     }
 }
 
@@ -187,21 +275,25 @@ impl SyncObj {
         })
     }
 
-    fn find(&self, point: u64) -> Option<Fence> {
+    fn find(&self, point: u64) -> Option<Fences> {
         self.state.lock().payload.find(point)
     }
 
     /// Set a point, or with zero the whole object.
-    pub(crate) fn set(&self, progress: &Progress, point: u64, fence: Fence) {
+    pub(crate) fn set(&self, progress: &Progress, point: u64, fences: Fences) {
         let mut ready = Vec::new();
         {
             let mut state = self.state.lock();
             let SyncState { payload, events } = &mut *state;
-            payload.set(point, fence, progress.completed());
+            payload.set(point, fences, Fences::is_done);
             events.retain(|wait| match payload.find(wait.point) {
-                Some(fence) => {
-                    let fence = if wait.available { Fence::DONE } else { fence };
-                    ready.push((fence, wait.event.clone()));
+                Some(fences) => {
+                    let fences = if wait.available {
+                        Fences::default()
+                    } else {
+                        fences
+                    };
+                    ready.push((fences, wait.event.clone()));
                     false
                 }
                 None => true,
@@ -273,35 +365,30 @@ impl Inode for SyncObjFile {
     }
 }
 
-/// Linux's `sync_file`: one fence that never changes.
+/// Linux's `sync_file`: fences that never change.
 pub(crate) struct SyncFile {
-    progress: Arc<Progress>,
-    fence: Fence,
-    /// When the fence was first seen done.
+    fences: Fences,
+    /// When they were first seen done.
     done_ns: AtomicU64,
 }
 
 impl SyncFile {
-    pub(crate) fn create(progress: &Arc<Progress>, fence: Fence) -> Arc<dyn Inode> {
+    pub(crate) fn create(fences: Fences) -> Arc<dyn Inode> {
         Arc::new(Self {
-            progress: progress.clone(),
-            fence,
+            fences,
             done_ns: AtomicU64::new(0),
         })
     }
 
-    /// The fence behind a file descriptor of this GPU.
-    pub(crate) fn open(io: &dyn UserIo, progress: &Arc<Progress>, fd: i32) -> FsResult<Fence> {
+    /// The fences behind a file descriptor.
+    pub(crate) fn open(io: &dyn UserIo, fd: i32) -> FsResult<Fences> {
         let inode = io.get_fd_inode(u32::try_from(fd).map_err(|_| Errno::EBADF)?)?;
         let file = inode.as_any().downcast_ref::<Self>().ok_or(Errno::EINVAL)?;
-        if !Arc::ptr_eq(&file.progress, progress) {
-            return Err(Errno::EINVAL);
-        }
-        Ok(file.fence)
+        Ok(file.fences.clone())
     }
 
     fn poll(&self) -> bool {
-        let ready = self.progress.poll(self.fence);
+        let ready = self.fences.poll();
         if ready {
             let _ = self.done_ns.compare_exchange(
                 0,
@@ -320,8 +407,8 @@ impl SyncFile {
         if abi::read_u64(&buf, 40) != 0 {
             return Err(Errno::EINVAL);
         }
-        let other = Self::open(io, &self.progress, abi::read_i32(&buf, 32))?;
-        let merged = Self::create(&self.progress, self.fence.merge(other));
+        let other = Self::open(io, abi::read_i32(&buf, 32))?;
+        let merged = Self::create(self.fences.clone().and(&other));
         let fd = io.insert_fd(merged, true, true)?;
         io.write_user(arg + 36, &fd.to_ne_bytes())?;
         Ok(0)
@@ -335,28 +422,39 @@ impl SyncFile {
         if abi::read_u32(&buf, 36) != 0 || abi::read_u32(&buf, 44) != 0 {
             return Err(Errno::EINVAL);
         }
-        let name = self.progress.driver.as_bytes();
-        let status = if !self.poll() {
-            0
-        } else if self.fence.is_done(self.progress.completed()) {
-            1
-        } else {
-            -Errno::EIO.code()
+        let status = |over: bool, done: bool| match (over, done) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => -Errno::EIO.code(),
         };
-        if abi::read_u32(&buf, 40) != 0 {
+        let all = status(self.poll(), self.fences.is_done());
+        let count = self.fences.0.len();
+        let room = abi::read_u32(&buf, 40) as usize;
+        if room != 0 {
+            if room < count {
+                return Err(Errno::EINVAL);
+            }
             // struct sync_fence_info: obj_name[32], driver_name[32],
             // status@64, flags@68, timestamp_ns@72
-            let mut info = [0u8; 80];
-            info[..name.len()].copy_from_slice(name);
-            info[32..32 + name.len()].copy_from_slice(name);
-            abi::write_i32(&mut info, 64, status);
-            abi::write_u64(&mut info, 72, self.done_ns.load(Ordering::Relaxed));
-            io.write_user(abi::read_u64(&buf, 48), &info)?;
+            let mut infos = alloc::vec![[0u8; 80]; count];
+            for (info, (progress, fence)) in infos.iter_mut().zip(&self.fences.0) {
+                let name = progress.driver.as_bytes();
+                info[..name.len()].copy_from_slice(name);
+                info[32..32 + name.len()].copy_from_slice(name);
+                let done = fence.is_done(progress.completed());
+                let one = status(done || progress.is_dead(), done);
+                abi::write_i32(info, 64, one);
+                if one != 0 {
+                    abi::write_u64(info, 72, self.done_ns.load(Ordering::Relaxed));
+                }
+            }
+            io.write_user(abi::read_u64(&buf, 48), infos.as_flattened())?;
         }
+        let name = self.fences.driver().as_bytes();
         buf[..32].fill(0);
         buf[..name.len()].copy_from_slice(name);
-        abi::write_i32(&mut buf, 32, status);
-        abi::write_u32(&mut buf, 40, 1);
+        abi::write_i32(&mut buf, 32, all);
+        abi::write_u32(&mut buf, 40, count as u32);
         io.write_user(arg, &buf)?;
         Ok(0)
     }
@@ -395,8 +493,7 @@ impl Inode for SyncFile {
 
 /// Turn the jobs that use a buffer into a sync file.
 pub(crate) fn export_sync_file(
-    progress: &Arc<Progress>,
-    fence: impl FnOnce() -> Fence,
+    fences: impl FnOnce() -> Fences,
     arg: u64,
     io: &dyn UserIo,
 ) -> FsResult<u64> {
@@ -406,24 +503,20 @@ pub(crate) fn export_sync_file(
         return Err(Errno::EINVAL);
     }
     // Every job may write, so readers wait for all of them too.
-    let fd = io.insert_fd(SyncFile::create(progress, fence()), true, true)?;
+    let fd = io.insert_fd(SyncFile::create(fences()), true, true)?;
     io.write_user(arg + 4, &fd.to_ne_bytes())?;
     Ok(0)
 }
 
-/// The fence that a buffer gets from a sync file.
-pub(crate) fn import_sync_file(
-    progress: &Arc<Progress>,
-    arg: u64,
-    io: &dyn UserIo,
-) -> FsResult<Fence> {
+/// The fences that a buffer gets from a sync file.
+pub(crate) fn import_sync_file(arg: u64, io: &dyn UserIo) -> FsResult<Fences> {
     // struct dma_buf_import_sync_file: flags@0, fd@4
     let request = super::read::<8>(io, arg)?;
     let flags = abi::read_u32(&request, 0);
     if flags == 0 || flags & !abi::DMA_BUF_SYNC_RW != 0 {
         return Err(Errno::EINVAL);
     }
-    SyncFile::open(io, progress, abi::read_i32(&request, 4))
+    SyncFile::open(io, abi::read_i32(&request, 4))
 }
 
 /// A sync object, a point (or zero), and `DRM_SYNCOBJ_WAIT_FLAGS_*`.
@@ -464,6 +557,18 @@ impl SyncObjects {
                 return handle;
             }
         }
+    }
+
+    /// A signal from the CPU.
+    fn done(&self) -> Fences {
+        Fences::of(self.gpu.progress(), Fence::DONE)
+    }
+
+    /// Returns whether the GPU is dead.
+    fn refresh(&self) -> bool {
+        let (completed, dead) = self.gpu.refresh();
+        self.gpu.progress().publish(completed, dead);
+        dead
     }
 
     /// Returns `None` if the request is not about sync objects.
@@ -530,7 +635,7 @@ impl SyncObjects {
         let payload = if flags == 0 {
             Payload::Empty
         } else {
-            Payload::Binary(Fence::DONE)
+            Payload::Binary(self.done())
         };
         let handle = self.add(SyncObj::with(payload));
         io.write_user(arg, &handle.to_ne_bytes())?;
@@ -553,9 +658,7 @@ impl SyncObjects {
         let progress = self.gpu.progress().clone();
         let file: Arc<dyn Inode> = match abi::read_u32(&buf, 4) {
             0 => Arc::new(SyncObjFile { progress, object }),
-            abi::DRM_SYNCOBJ_FD_SYNC_FILE => {
-                SyncFile::create(&progress, object.find(0).ok_or(Errno::EINVAL)?)
-            }
+            abi::DRM_SYNCOBJ_FD_SYNC_FILE => SyncFile::create(object.find(0).ok_or(Errno::EINVAL)?),
             _ => return Err(Errno::EINVAL),
         };
         if abi::read_u32(&buf, 12) != 0 {
@@ -587,8 +690,8 @@ impl SyncObjects {
             }
             // This one replaces what an existing object holds.
             abi::DRM_SYNCOBJ_FD_SYNC_FILE => {
-                let fence = SyncFile::open(io, progress, fd)?;
-                self.get(abi::read_u32(&buf, 0))?.set(progress, 0, fence);
+                let fences = SyncFile::open(io, fd)?;
+                self.get(abi::read_u32(&buf, 0))?.set(progress, 0, fences);
             }
             _ => return Err(Errno::EINVAL),
         }
@@ -605,7 +708,7 @@ impl SyncObjects {
         let objects = self.read_objects(io, abi::read_u64(&buf, 0), abi::read_u32(&buf, 8))?;
         for object in &objects {
             if signal {
-                object.set(self.gpu.progress(), 0, Fence::DONE);
+                object.set(self.gpu.progress(), 0, self.done());
             } else {
                 object.reset();
             }
@@ -628,7 +731,7 @@ impl SyncObjects {
             pointer => Self::read_points(io, pointer, count)?,
         };
         for (object, point) in objects.iter().zip(points) {
-            object.set(self.gpu.progress(), point, Fence::DONE);
+            object.set(self.gpu.progress(), point, self.done());
         }
         Ok(0)
     }
@@ -642,13 +745,13 @@ impl SyncObjects {
             return Err(Errno::EINVAL);
         }
         let objects = self.read_objects(io, abi::read_u64(&buf, 0), count)?;
-        let (completed, _) = self.gpu.refresh();
+        self.refresh();
         let points: Vec<[u8; 8]> = objects
             .iter()
             .map(|object| {
                 let payload = &mut object.state.lock().payload;
                 let point = if flags == 0 {
-                    payload.signaled(completed)
+                    payload.signaled(Fences::is_done)
                 } else {
                     payload.submitted()
                 };
@@ -673,8 +776,8 @@ impl SyncObjects {
             point: abi::read_u64(&buf, 8),
             flags: abi::read_u32(&buf, 24),
         };
-        let fence = self.submitted_fence(&[from])?;
-        to.set(self.gpu.progress(), abi::read_u64(&buf, 16), fence);
+        let fences = self.submitted_fences(&[from])?;
+        to.set(self.gpu.progress(), abi::read_u64(&buf, 16), fences);
         Ok(0)
     }
 
@@ -695,9 +798,9 @@ impl SyncObjects {
         }
         let point = abi::read_u64(&buf, 8);
         let available = flags != 0;
-        let fence = {
+        let fences = {
             let mut state = object.state.lock();
-            let Some(fence) = state.payload.find(point) else {
+            let Some(fences) = state.payload.find(point) else {
                 if state.events.len() >= MAX_EVENTS {
                     return Err(Errno::ENOSPC);
                 }
@@ -708,14 +811,14 @@ impl SyncObjects {
                 });
                 return Ok(0);
             };
-            if available { Fence::DONE } else { fence }
+            if available { Fences::default() } else { fences }
         };
         {
             let mut events = self.gpu.progress().events.lock();
             if events.len() >= MAX_EVENTS {
                 return Err(Errno::ENOSPC);
             }
-            events.push((fence, event));
+            events.push((fences, event));
         }
         notify();
         Ok(0)
@@ -764,10 +867,10 @@ impl SyncObjects {
         let available = flags & abi::DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
         let for_submit = available || flags & abi::DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT != 0;
         let _waiter = for_submit.then(SubmitWaiter::new);
-        let mut fences = alloc::vec![None; objects.len()];
+        let mut fences: Vec<Option<Fences>> = alloc::vec![None; objects.len()];
         loop {
             let seen = event_count(self.gpu.interrupts());
-            let (completed, dead) = self.gpu.refresh();
+            let dead = self.refresh();
             // A fence that was found stays, even if the object changes later.
             for ((fence, object), &point) in fences.iter_mut().zip(objects).zip(points) {
                 if fence.is_none() {
@@ -777,8 +880,9 @@ impl SyncObjects {
                     return Err(Errno::EINVAL);
                 }
             }
-            let ready = |fence: &Option<Fence>| {
-                fence.is_some_and(|fence| available || fence.is_done(completed))
+            let ready = |fences: &Option<Fences>| {
+                let fences = fences.as_ref();
+                fences.is_some_and(|fences| available || fences.is_done())
             };
             if flags & abi::DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL != 0 {
                 if fences.iter().all(ready) {
@@ -798,10 +902,10 @@ impl SyncObjects {
         }
     }
 
-    /// The fence of points that must be submitted, or will be soon if their
+    /// The fences of points that must be submitted, or will be soon if their
     /// flags say so.
-    pub(crate) fn submitted_fence(&self, points: &[SyncRef]) -> FsResult<Fence> {
-        let mut all = Fence::DONE;
+    pub(crate) fn submitted_fences(&self, points: &[SyncRef]) -> FsResult<Fences> {
+        let mut all = self.done();
         for at in points {
             if at.flags & !abi::DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT != 0 {
                 return Err(Errno::EINVAL);
@@ -822,7 +926,7 @@ impl SyncObjects {
                 }
                 None => return Err(Errno::EINVAL),
             };
-            all = all.merge(fence);
+            all = all.and(&fence);
         }
         Ok(all)
     }

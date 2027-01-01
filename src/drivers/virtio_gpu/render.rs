@@ -3,7 +3,8 @@
 //! Each open file is a client with its own context on the host. Its buffers have
 //! guest memory, which the host copies from and to only if a client asks for it.
 //! Commands run in order, so most of them need no answer. A fence tells when the
-//! GPU of the host finished everything before it.
+//! GPU of the host finished everything before it. Only fences of a ring are just
+//! about the work on this ring.
 //!
 //! If QEMU is told to offer it, the same node serves Mesa's Vulkan driver, Venus.
 //! It writes its commands to memory of the host, which `blob.rs` is about.
@@ -11,12 +12,15 @@
 use super::blob::{Cache, HostMemory, Part, Share};
 use super::protocol::Response;
 use super::queue::{
-    Answer, Command, ControlQueue, DISPLAY_RESERVE, SendError, TICK_NS, alloc_pieces,
+    Answer, Command, ControlQueue, DISPLAY_RESERVE, Ring, SendError, TICK_NS, alloc_pieces,
 };
-use super::{GET_DISPLAY_INFO, OK_DISPLAY_INFO, RESOURCE_ATTACH_BACKING, RESOURCE_UNREF, virgl};
+use super::{
+    GET_DISPLAY_INFO, OK_DISPLAY_INFO, RESOURCE_ATTACH_BACKING, RESOURCE_UNREF, gpu_fence as fence,
+    virgl,
+};
 use crate::drivers::drm::abi::{self, read_i32, read_u32, read_u64, write_u32};
-use crate::drivers::drm::sync::Fence;
-use crate::drivers::drm::syncobj::{self, FenceSource, Progress, SyncFile, SyncObjects};
+use crate::drivers::drm::sync::{Fence, Work};
+use crate::drivers::drm::syncobj::{self, FenceSource, Fences, Progress, SyncFile, SyncObjects};
 use crate::drivers::drm::{self, RenderNode};
 use crate::drivers::pci::config::Address;
 use crate::fs::credentials::Permissions;
@@ -91,7 +95,12 @@ const MAX_HANDLES: usize = 16384;
 /// `VIRTGPU_EXECBUF_FENCE_FD_IN` and `_OUT`.
 const FENCE_IN: u32 = 1;
 const FENCE_OUT: u32 = 2;
+/// `VIRTGPU_EXECBUF_RING_IDX`.
+const ON_RING: u32 = 4;
 const WAIT_NS: u64 = 15_000_000_000;
+/// QEMU never answers requests on rings of a destroyed context, so a context
+/// stays until they are done, or for this long.
+const LINGER_NS: u64 = 10_000_000_000;
 
 // Lower numbers belong to the kernel's own context and buffers.
 const FIRST_CONTEXT: u32 = 16;
@@ -126,9 +135,21 @@ impl Names {
 
 /// What the host must forget.
 enum Dead {
-    Context(u32),
+    /// With its rings, and when to stop waiting for them.
+    Context(u32, Vec<Arc<Ring>>, u64),
     /// Its guest memory, and its part of the window for host memory.
     Buffer(u32, Vec<DmaBuffer>, Option<Part>),
+}
+
+impl Dead {
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::Context(_, rings, deadline) => {
+                rings.iter().all(|ring| ring.is_idle()) || crate::time::now_ns() >= *deadline
+            }
+            Self::Buffer(..) => true,
+        }
+    }
 }
 
 /// Answers about capability sets, by ID and version.
@@ -146,11 +167,6 @@ pub(super) struct Device {
     memory: AtomicU64,
     host: Option<HostMemory>,
     progress: Arc<Progress>,
-}
-
-/// The host runs everything in order, so there is only one line of fences.
-fn fence(seq: u64) -> Fence {
-    Fence { gfx: seq, sdma: 0 }
 }
 
 static DEVICES: SpinMutex<Vec<Arc<Device>>> = SpinMutex::new(Vec::new());
@@ -198,11 +214,11 @@ impl Device {
         })
     }
 
-    /// Wait until the GPU is done with a fence. Returns whether it is.
-    fn wait(&self, fence: u64, deadline: u64) -> FsResult<bool> {
+    /// Wait until the GPU is done with something. Returns whether it is.
+    fn wait(&self, done: impl Fn() -> bool, deadline: u64) -> FsResult<bool> {
         wait_io(|| {
             self.queue.drain();
-            if self.queue.completed() >= fence {
+            if done() {
                 return ControlFlow::Break(Ok(true));
             }
             if self.queue.is_dead() {
@@ -318,8 +334,12 @@ impl Device {
     /// Tell the host about everything that is gone. Returns whether it worked.
     fn bury(&self) -> bool {
         loop {
-            let Some(mut dead) = self.dead.lock().pop() else {
-                return true;
+            let mut dead = {
+                let mut dead = self.dead.lock();
+                match dead.iter().rposition(Dead::is_ready) {
+                    Some(index) => dead.remove(index),
+                    None => return dead.is_empty(),
+                }
             };
             if let Some(reset) = self.queue.was_reset() {
                 if !reset {
@@ -334,7 +354,7 @@ impl Device {
             }
             let (resource, context);
             let mut command = match &mut dead {
-                Dead::Context(name) => {
+                Dead::Context(name, ..) => {
                     context = *name;
                     Command::new(CTX_DESTROY, context, &[])
                 }
@@ -350,7 +370,13 @@ impl Device {
                 Ok(_) => {
                     self.memory.fetch_sub(bytes as u64, Ordering::Relaxed);
                     match dead {
-                        Dead::Context(name) => self.contexts.lock().used.remove(&name),
+                        Dead::Context(name, rings, _) => {
+                            for ring in rings {
+                                ring.give_up();
+                            }
+                            syncobj::notify();
+                            self.contexts.lock().used.remove(&name)
+                        }
                         Dead::Buffer(name, ..) => self.resources.lock().used.remove(&name),
                     };
                 }
@@ -382,7 +408,9 @@ impl FenceSource for Device {
     }
 
     fn interrupts(&self) -> u32 {
-        (self.queue.completed() as u32).wrapping_add(self.queue.is_dead().into())
+        (self.queue.completed() as u32)
+            .wrapping_add(self.queue.rings_done())
+            .wrapping_add(self.queue.is_dead().into())
     }
 }
 
@@ -443,6 +471,8 @@ pub(super) struct Buffer {
     created: Arc<Answer>,
     /// The newest command that uses it.
     last: AtomicU64,
+    /// Work on rings that uses it.
+    on_rings: SpinMutex<Fences>,
 }
 
 impl Buffer {
@@ -454,9 +484,27 @@ impl Buffer {
         self.last.load(Ordering::SeqCst)
     }
 
+    /// Like [`Self::used_by`], for any work.
+    fn used_by_all(&self, work: &Fences) {
+        if let Some(fence) = work.on(&self.device.progress) {
+            self.used_by(fence.gfx);
+        } else {
+            let mut known = self.on_rings.lock();
+            *known = core::mem::take(&mut *known).and(work);
+        }
+    }
+
+    /// Everything that uses it.
+    fn work(&self) -> Fences {
+        Fences::of(&self.device.progress, fence(self.last())).and(&self.on_rings.lock())
+    }
+
+    fn is_done(&self) -> bool {
+        self.device.queue.completed() >= self.last() && self.on_rings.lock().is_done()
+    }
+
     fn is_idle(&self) -> bool {
-        let queue = &self.device.queue;
-        queue.completed() >= self.last() || queue.is_dead()
+        self.is_done() || self.device.queue.is_dead()
     }
 
     fn mapping(self: &Arc<Self>, offset: u64, length: u64) -> FsResult<DeviceMapping> {
@@ -551,12 +599,19 @@ impl Handles {
     }
 }
 
+struct Context {
+    name: u32,
+    /// How many rings it may use, and those it did.
+    rings: u32,
+    used: BTreeMap<u32, Arc<Ring>>,
+}
+
 /// An open file of the render node.
 struct Client {
     device: Arc<Device>,
     stat: Stat,
     /// The context on the host. Programs that only look around need none.
-    context: SleepMutex<Option<u32>>,
+    context: SleepMutex<Option<Context>>,
     buffers: SpinMutex<Handles>,
     /// How much memory of the host it has.
     hosted: Arc<AtomicU64>,
@@ -565,8 +620,11 @@ struct Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Some(context) = *self.context.get_mut() {
-            self.device.bury_later(Dead::Context(context));
+        if let Some(context) = self.context.get_mut().take() {
+            let rings = context.used.into_values().collect();
+            let deadline = crate::time::now_ns().saturating_add(LINGER_NS);
+            self.device
+                .bury_later(Dead::Context(context.name, rings, deadline));
         }
     }
 }
@@ -574,12 +632,26 @@ impl Drop for Client {
 impl Client {
     fn context(&self) -> FsResult<u32> {
         let mut context = self.context.lock();
-        if let Some(context) = *context {
-            return Ok(context);
+        if let Some(context) = &*context {
+            return Ok(context.name);
         }
         let name = self.create_context(0)?;
-        *context = Some(name);
+        *context = Some(Context {
+            name,
+            rings: 0,
+            used: BTreeMap::new(),
+        });
         Ok(name)
+    }
+
+    fn ring(&self, index: u32) -> FsResult<Arc<Ring>> {
+        let mut context = self.context.lock();
+        let context = context
+            .as_mut()
+            .filter(|context| index < context.rings)
+            .ok_or(Errno::EINVAL)?;
+        let ring = context.used.entry(index);
+        Ok(ring.or_insert_with(|| Ring::new(index as u8)).clone())
     }
 
     /// `kind` is a capability set, or zero for the one of OpenGL.
@@ -635,7 +707,11 @@ impl Client {
         if context.is_some() {
             return Err(Errno::EEXIST);
         }
-        *context = Some(self.create_context(kind.unwrap_or(0))?);
+        *context = Some(Context {
+            name: self.create_context(kind.unwrap_or(0))?,
+            rings: rings.unwrap_or(0),
+            used: BTreeMap::new(),
+        });
         Ok(())
     }
 
@@ -724,6 +800,7 @@ impl Client {
             blob: None,
             created: Arc::new(Answer::new(false)),
             last: AtomicU64::new(0),
+            on_rings: SpinMutex::new(Fences::default()),
         });
         let mut entries = Vec::new();
         entries
@@ -845,6 +922,7 @@ impl Client {
             }),
             created: Arc::new(Answer::new(false)),
             last: AtomicU64::new(0),
+            on_rings: SpinMutex::new(Fences::default()),
         });
         self.add_buffer(buffer, arg + 8, io)
     }
@@ -884,13 +962,17 @@ impl Client {
 
     fn ioctl_execbuffer(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<()> {
         // struct drm_virtgpu_execbuffer: flags@0, size@4, command@8,
-        // bo_handles@16, num_bo_handles@24, fence_fd@28, then sync objects
+        // bo_handles@16, num_bo_handles@24, fence_fd@28, ring_idx@32, then sync
+        // objects
         let request = drm::read_grown::<64>(io, arg, request, 32)?;
         let length = read_u32(&request, 4) as usize;
         let count = read_u32(&request, 24) as usize;
         let flags = read_u32(&request, 0);
-        if flags & !(FENCE_IN | FENCE_OUT) != 0
-            || request[32..].iter().any(|&byte| byte != 0)
+        let on_ring = flags & ON_RING != 0;
+        if flags & !(FENCE_IN | FENCE_OUT | ON_RING) != 0
+            || request[if on_ring { 36 } else { 32 }..]
+                .iter()
+                .any(|&byte| byte != 0)
             || length > MAX_COMMANDS
             || count > MAX_HANDLES
         {
@@ -905,11 +987,21 @@ impl Client {
                 .map(|&handle| known.get(u32::from_ne_bytes(handle)))
                 .collect::<FsResult<Vec<_>>>()?
         };
+        let ring = if on_ring {
+            Some(self.ring(read_u32(&request, 32))?)
+        } else {
+            None
+        };
+        let progress = ring
+            .as_ref()
+            .map_or(&self.device.progress, |ring| &ring.progress);
         if flags & FENCE_IN != 0 {
-            // The host runs work in order, so all fences of this GPU that exist
-            // come before the new one.
-            SyncFile::open(io, &self.device.progress, read_i32(&request, 28))
-                .map_err(|_| Errno::EINVAL)?;
+            let after = SyncFile::open(io, read_i32(&request, 28)).map_err(|_| Errno::EINVAL)?;
+            // The host runs work in order, but only within a ring, or else outside
+            // of them. It cannot be told to wait for anything else.
+            if after.on(progress).is_none() {
+                self.device.wait(|| after.is_over(), u64::MAX)?;
+            }
         }
         if length == 0 && flags & FENCE_OUT == 0 {
             return Ok(());
@@ -919,13 +1011,24 @@ impl Client {
         let data = [length as u32, 0];
         let mut command = Command::new(SUBMIT_3D, context, &data);
         command.bulk = bulk;
-        command.fenced = true;
-        let seq = self.device.submit(command)?;
+        // Vulkan programs do most of their work without asking for a fence.
+        command.fenced = ring.is_none() || flags & FENCE_OUT != 0 || count != 0;
+        let _turn = match &ring {
+            Some(ring) if command.fenced => {
+                let turn = ring.turn.lock();
+                let room = || self.device.queue.has_room(ring);
+                self.device.wait(room, u64::MAX)?;
+                Some(turn)
+            }
+            _ => None,
+        };
+        command.ring = ring.clone();
+        let work = Fences::of(progress, fence(self.device.submit(command)?));
         for buffer in &buffers {
-            buffer.used_by(seq);
+            buffer.used_by_all(&work);
         }
         if flags & FENCE_OUT != 0 {
-            let file = SyncFile::create(&self.device.progress, fence(seq));
+            let file = SyncFile::create(work);
             let fd = io.insert_fd(file, true, true)?;
             io.write_user(arg + 28, &fd.to_ne_bytes())?;
         }
@@ -967,7 +1070,7 @@ impl Client {
         } else {
             crate::time::now_ns().saturating_add(WAIT_NS)
         };
-        if self.device.wait(buffer.last(), deadline)? {
+        if self.device.wait(|| buffer.is_done(), deadline)? {
             Ok(())
         } else {
             Err(Errno::EBUSY)
@@ -976,10 +1079,10 @@ impl Client {
 
     fn close(&self, handle: u32) -> FsResult<()> {
         let buffer = self.buffers.lock().close(handle).ok_or(Errno::EINVAL)?;
-        if let Some(context) = *self.context.lock() {
+        if let Some(context) = &*self.context.lock() {
             let data = [buffer.resource, 0];
             self.device
-                .submit(Command::new(CTX_DETACH_RESOURCE, context, &data))?;
+                .submit(Command::new(CTX_DETACH_RESOURCE, context.name, &data))?;
         }
         Ok(())
     }
@@ -1136,7 +1239,8 @@ impl Inode for DmaBufFile {
                 }
                 if flags & abi::DMA_BUF_SYNC_END == 0 {
                     let deadline = crate::time::now_ns().saturating_add(WAIT_NS);
-                    if !self.buffer.device.wait(self.buffer.last(), deadline)? {
+                    let done = || self.buffer.is_done();
+                    if !self.buffer.device.wait(done, deadline)? {
                         return Err(Errno::EBUSY);
                     }
                 }
@@ -1144,12 +1248,11 @@ impl Inode for DmaBufFile {
             }
             abi::DMA_BUF_SET_NAME_A | abi::DMA_BUF_SET_NAME_B => Ok(Some(0)),
             abi::DMA_BUF_IOCTL_EXPORT_SYNC_FILE => {
-                let fence = || fence(self.buffer.last());
-                syncobj::export_sync_file(&self.buffer.device.progress, fence, arg, io).map(Some)
+                syncobj::export_sync_file(|| self.buffer.work(), arg, io).map(Some)
             }
             abi::DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
-                let fence = syncobj::import_sync_file(&self.buffer.device.progress, arg, io)?;
-                self.buffer.used_by(fence.gfx);
+                let work = syncobj::import_sync_file(arg, io)?;
+                self.buffer.used_by_all(&work);
                 Ok(Some(0))
             }
             _ => Err(Errno::ENOTTY),
@@ -1203,6 +1306,7 @@ fn worker() -> ! {
     let mut reports = 0u32;
     let mut reported = (Fence::DONE, false);
     loop {
+        let rings_done = queue.rings_done();
         let (completed, _) = device.refresh();
         device.progress.report(&mut reported);
         queue.reap();
@@ -1241,7 +1345,8 @@ fn worker() -> ! {
                 || (now.is_none() && queue.position().is_some())
                 || queue.has_garbage()
                 || device.host.as_ref().is_some_and(HostMemory::has_answers)
-                || queue.completed() != completed.gfx;
+                || queue.completed() != completed.gfx
+                || queue.rings_done() != rings_done;
             if work || (wait && crate::time::now_ns() >= tick) {
                 ControlFlow::Break(())
             } else {

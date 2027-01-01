@@ -1,8 +1,7 @@
 //! The fences of this GPU, and the worker that reports finished jobs.
 
 use super::*;
-use crate::drivers::drm::sync::Payload;
-use crate::drivers::drm::syncobj::{FenceSource, SyncFile, SyncObj, SyncObjFile};
+use crate::drivers::drm::syncobj::{FenceSource, Payload, SyncFile, SyncObj, SyncObjFile};
 
 /// How long a ring may take to finish its next job, as on Linux.
 const HANG_NS: u64 = 10_000_000_000;
@@ -46,7 +45,8 @@ impl RenderClient {
             drm_abi::read_u64(&buf, 16),
         )?;
         let progress = &self.dev.progress;
-        let object = || SyncObj::with(Payload::Binary(fence));
+        let fences = Fences::of(progress, fence);
+        let object = || SyncObj::with(Payload::Binary(fences.clone()));
         let handle = match drm_abi::read_u32(&buf, 24) {
             drm_abi::AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ => self.syncobjs.add(object()),
             drm_abi::AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD => {
@@ -57,7 +57,7 @@ impl RenderClient {
                 io.insert_fd(Arc::new(file), true, true)?
             }
             drm_abi::AMDGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD => {
-                io.insert_fd(SyncFile::create(progress, fence), true, true)?
+                io.insert_fd(SyncFile::create(fences), true, true)?
             }
             _ => return Err(Errno::EINVAL),
         };

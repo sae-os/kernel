@@ -2,6 +2,8 @@
 
 pub(super) const HEADER_SIZE: u32 = 24;
 pub(super) const FENCE: u32 = 1;
+/// The fence belongs to one ring of a context.
+pub(super) const RING_IDX: u32 = 2;
 
 #[derive(Clone, Copy)]
 pub(super) struct Response {

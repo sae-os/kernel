@@ -28,6 +28,56 @@ impl Layout {
     }
 }
 
+/// Fences that a device signals in order. A refused request comes back early,
+/// even if it has a fence. So a fence counts as done only once all fences before
+/// it are.
+pub struct Fences {
+    /// In order, and whether each came back.
+    pending: VecDeque<(u64, bool)>,
+    newest: u64,
+}
+
+impl Fences {
+    /// With room for `size` of them, which count from `newest` on.
+    pub fn new(size: usize, newest: u64) -> Self {
+        Self {
+            // Interrupt handlers must not allocate.
+            pending: VecDeque::with_capacity(size),
+            newest,
+        }
+    }
+
+    pub fn newest(&self) -> u64 {
+        self.newest
+    }
+
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn start(&mut self) -> u64 {
+        self.newest += 1;
+        self.pending.push_back((self.newest, false));
+        self.newest
+    }
+
+    pub fn finish(&mut self, fence: u64) {
+        if let Some(entry) = self.pending.iter_mut().find(|entry| entry.0 == fence) {
+            entry.1 = true;
+        }
+        while let Some((_, true)) = self.pending.front() {
+            self.pending.pop_front();
+        }
+    }
+
+    /// The newest fence that is done, along with all before it.
+    pub fn completed(&self) -> u64 {
+        self.pending
+            .front()
+            .map_or(self.newest, |&(oldest, _)| oldest - 1)
+    }
+}
+
 struct Slot<T> {
     request: T,
     fence: u64,
@@ -36,9 +86,7 @@ struct Slot<T> {
 /// The requests that the device has.
 ///
 /// A device may finish them in any order: it holds back the answer to a fenced
-/// request until the GPU is done, and answers others at once. A refused request
-/// comes back early too, even if it has a fence. So a fence counts as done only
-/// once all fences before it are.
+/// request until the GPU is done, and answers others at once.
 pub struct InFlight<T> {
     /// Descriptors that the device does not have.
     free: Vec<u16>,
@@ -47,22 +95,19 @@ pub struct InFlight<T> {
     /// By the first descriptor of the chain.
     slots: Vec<Option<Slot<T>>>,
     count: usize,
-    /// Fences in order, and whether each came back.
-    fences: VecDeque<(u64, bool)>,
-    newest: u64,
+    fences: Fences,
 }
 
 impl<T> InFlight<T> {
-    pub fn new(size: u16) -> Self {
+    /// Its fences count from `newest` on.
+    pub fn new(size: u16, newest: u64) -> Self {
         let size = usize::from(size);
         Self {
             free: (0..size as u16).rev().collect(),
             next: alloc::vec![None; size],
             slots: (0..size).map(|_| None).collect(),
             count: 0,
-            // Interrupt handlers must not allocate.
-            fences: VecDeque::with_capacity(size),
-            newest: 0,
+            fences: Fences::new(size, newest),
         }
     }
 
@@ -77,7 +122,7 @@ impl<T> InFlight<T> {
 
     /// The fence that the next fenced request gets.
     pub fn next_fence(&self) -> u64 {
-        self.newest + 1
+        self.fences.newest() + 1
     }
 
     /// Take `count` descriptors for a request, if there are as many.
@@ -90,13 +135,7 @@ impl<T> InFlight<T> {
         for pair in chain.windows(2) {
             self.next[usize::from(pair[0])] = Some(pair[1]);
         }
-        let fence = if fenced {
-            self.newest += 1;
-            self.fences.push_back((self.newest, false));
-            self.newest
-        } else {
-            0
-        };
+        let fence = if fenced { self.fences.start() } else { 0 };
         self.slots[usize::from(chain[0])] = Some(Slot { request, fence });
         self.count += 1;
         Ok(chain)
@@ -112,21 +151,14 @@ impl<T> InFlight<T> {
             self.free.push(descriptor);
         }
         if slot.fence != 0 {
-            if let Some(entry) = self.fences.iter_mut().find(|entry| entry.0 == slot.fence) {
-                entry.1 = true;
-            }
-            while let Some((_, true)) = self.fences.front() {
-                self.fences.pop_front();
-            }
+            self.fences.finish(slot.fence);
         }
         Some(slot.request)
     }
 
     /// The newest fence that is done, along with all before it.
     pub fn completed(&self) -> u64 {
-        self.fences
-            .front()
-            .map_or(self.newest, |&(oldest, _)| oldest - 1)
+        self.fences.completed()
     }
 
     /// Take a request back from a device that was reset.
@@ -159,7 +191,7 @@ mod tests {
 
     #[test]
     fn chains_return_their_descriptors() {
-        let mut ring = InFlight::new(8);
+        let mut ring = InFlight::new(8, 0);
         let a = ring.start(3, false, 'a').unwrap();
         let b = ring.start(5, false, 'b').unwrap();
         assert!(a.iter().all(|descriptor| !b.contains(descriptor)));
@@ -179,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_fence_waits_for_those_before_it() {
-        let mut ring = InFlight::new(8);
+        let mut ring = InFlight::new(8, 0);
         let heads: Vec<u32> = (0..4)
             .map(|i| u32::from(ring.start(2, i != 1, i).unwrap()[0]))
             .collect();
@@ -209,7 +241,7 @@ mod tests {
                 }
                 return;
             }
-            let mut ring = InFlight::new(5);
+            let mut ring = InFlight::new(5, 0);
             let heads: Vec<u32> = (0..5)
                 .map(|i| u32::from(ring.start(1, true, i).unwrap()[0]))
                 .collect();
@@ -224,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_reset_returns_everything() {
-        let mut ring = InFlight::new(8);
+        let mut ring = InFlight::new(8, 0);
         for i in 0..3 {
             ring.start(2, true, i).unwrap();
         }

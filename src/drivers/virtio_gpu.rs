@@ -14,6 +14,7 @@ mod window;
 
 #[cfg(feature = "virtio-gpu-virgl")]
 use super::drm::abi;
+use super::drm::sync::Fence;
 use super::fb::{self, GpuDriver, Mode, PixelOrder, Rect, ScanoutUpdate};
 #[cfg(feature = "framebuffer")]
 use super::pci::device::Bar;
@@ -53,6 +54,11 @@ const B8G8R8X8_UNORM: u32 = 2;
 /// What the text console draws on.
 const CONSOLE_RESOURCE: u32 = 0xffff;
 const MAX_PIXELS: usize = 4096 * 4096;
+
+/// The shared fences have several numbers for other GPUs.
+fn gpu_fence(seq: u64) -> Fence {
+    Fence { gfx: seq, sdma: 0 }
+}
 
 /// Display commands. They have no fence: the device answers once it ran them.
 impl ControlQueue {

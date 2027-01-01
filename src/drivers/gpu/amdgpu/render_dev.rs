@@ -21,7 +21,7 @@ use super::{
 };
 use crate::arch::x86_64::iommu::{self, DmaAccess, DmaMapping};
 use crate::drivers::drm::sync::Fence;
-use crate::drivers::drm::syncobj::{self, Progress, SyncObjects, SyncRef};
+use crate::drivers::drm::syncobj::{self, Fences, Progress, SyncObjects, SyncRef};
 use crate::drivers::pci::{config::Address, device::PciDevice};
 use crate::drivers::{drm, fb};
 use crate::fs::credentials::Permissions;
@@ -1759,9 +1759,10 @@ impl RenderClient {
             };
             bos
         };
+        let submitted = self.syncobjs.submitted_fences(&syncobj_in)?;
         let explicit = dependencies
             .into_iter()
-            .fold(self.syncobjs.submitted_fence(&syncobj_in)?, Fence::merge);
+            .fold(submitted.only(&self.dev.progress)?, Fence::merge);
 
         // Also order this job after the jobs of other clients on the same BOs.
         // A GFX job waits for GFX jobs on the GPU, below. The rings cannot wait
@@ -1913,7 +1914,11 @@ impl RenderClient {
 
         let fence = ring_fence(target_ip, ring_seq);
         for (object, point) in &out_syncs {
-            object.set(&self.dev.progress, *point, fence);
+            object.set(
+                &self.dev.progress,
+                *point,
+                Fences::of(&self.dev.progress, fence),
+            );
         }
         if was_idle {
             // The worker watches the rings only while they are busy.
@@ -2324,11 +2329,12 @@ impl Inode for DmaBufFile {
             }
             drm_abi::DMA_BUF_SET_NAME_A | drm_abi::DMA_BUF_SET_NAME_B => Ok(Some(0)),
             drm_abi::DMA_BUF_IOCTL_EXPORT_SYNC_FILE => {
-                let fence = || self.bo.uses.lock().fence();
-                syncobj::export_sync_file(&self.dev.progress, fence, arg, io).map(Some)
+                let fences = || Fences::of(&self.dev.progress, self.bo.uses.lock().fence());
+                syncobj::export_sync_file(fences, arg, io).map(Some)
             }
             drm_abi::DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
-                let fence = syncobj::import_sync_file(&self.dev.progress, arg, io)?;
+                let fences = syncobj::import_sync_file(arg, io)?;
+                let fence = fences.only(&self.dev.progress)?;
                 self.bo.uses.lock().import(fence);
                 Ok(Some(0))
             }
