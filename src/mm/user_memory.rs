@@ -13,7 +13,7 @@
 use crate::fs::{Errno, inode::DeviceMapping};
 use crate::mm::address_space::{self, OwnedSpace, UserPageAccess};
 use crate::mm::image::ImageFile;
-use crate::mm::paging::{AddressSpace, MappingOwnership, PageFlags};
+use crate::mm::paging::{AddressSpace, PageFlags};
 use crate::mm::uaccess::check_range;
 use crate::mm::vma::{BrkChange, PAGE_SIZE, Protection, RegionKind, Span};
 use crate::mm::{PhysFrame, VirtAddr, frame};
@@ -38,20 +38,10 @@ fn pages(span: &Span) -> impl Iterator<Item = u64> + Clone {
     (span.start..span.end).step_by(PAGE_SIZE as usize)
 }
 
-/// Unmap every mapped page of `span`, release owned RAM frames, and collect any
-/// removed device-mapping owners so callers can drop them AFTER releasing the
-/// `OWNED` and `AddressSpace.state` `IrqSpinMutex`es.
+/// Callers drop the owners of device mappings after releasing the `OWNED`
+/// spinlock.
 fn unmap_span(space: &AddressSpace, span: &Span, dropped: &mut Vec<Arc<dyn Send + Sync>>) {
-    for page in pages(span) {
-        if let Ok((mapping, owner)) = space.unmap_mapping_deferred(VirtAddr(page)) {
-            if mapping.ownership == MappingOwnership::Owned {
-                frame::free_frame(mapping.frame);
-            }
-            if let Some(owner) = owner {
-                dropped.push(owner);
-            }
-        }
-    }
+    space.unmap_span(span.start, span.end, dropped);
 }
 
 /// Back `span` with zeroed frames. On failure, the pages it did map are
@@ -263,52 +253,33 @@ pub fn mmap_device(
             (mapping.write_combining, false)
         };
         let flags = page_flags(protection).with_cache(pwt, pcd);
-        let mut mapped = change.new.start;
-        let mut result = Ok(());
-        for (page_idx, page) in pages(&change.new).enumerate() {
-            let frame_addr = match mapping.frames.as_deref() {
-                Some(frames) => {
-                    let Some(&addr) = frames.get(page_idx) else {
-                        result = Err(Errno::EINVAL);
-                        break;
-                    };
-                    addr
-                }
-                None => physical + (page - change.new.start),
-            };
-            let frame = crate::mm::PhysFrame(frame_addr);
-            if owned
+        let count = (change.new.end - change.new.start) / PAGE_SIZE;
+        let frame = |page: u64| match mapping.frames.as_deref() {
+            Some(frames) => PhysFrame(frames[page as usize]),
+            None => PhysFrame(physical + page * PAGE_SIZE),
+        };
+        let start = VirtAddr(change.new.start);
+        let owner = mapping.owner.clone();
+        let mut result = if mapping
+            .frames
+            .as_ref()
+            .is_some_and(|frames| (frames.len() as u64) < count)
+        {
+            Err(Errno::EINVAL)
+        } else {
+            let frames = (0..count as usize).map(|page| frame(page as u64));
+            owned
                 .space
-                .map_device(
-                    VirtAddr(page),
-                    frame,
-                    flags,
-                    mapping.dontfork,
-                    mapping.owner.clone(),
-                )
-                .is_err()
-            {
-                result = Err(Errno::ENOMEM);
-                break;
-            }
-            mapped = page + PAGE_SIZE;
-            if protection == Protection::NONE
-                && owned.space.protect_inaccessible(VirtAddr(page)).is_err()
-            {
-                result = Err(Errno::ENOMEM);
-                break;
-            }
+                .map_device(start, frames, flags, mapping.dontfork, owner)
+                .map_err(|_| Errno::ENOMEM)
+        };
+        if protection == Protection::NONE && result.is_ok() {
+            result = pages(&change.new)
+                .try_for_each(|page| owned.space.protect_inaccessible(VirtAddr(page)))
+                .map_err(|_| Errno::ENOMEM);
         }
         if let Err(error) = result {
-            unmap_span(
-                &owned.space,
-                &Span {
-                    start: change.new.start,
-                    end: mapped,
-                    protection,
-                },
-                &mut dropped,
-            );
+            unmap_span(&owned.space, &change.new, &mut dropped);
             owned.map = saved;
             owned.map.remove(change.new.start, change.new.end);
             return Err(error);

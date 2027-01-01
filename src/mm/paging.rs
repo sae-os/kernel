@@ -4,6 +4,7 @@ use super::frame::{self, PAGE_SIZE, PhysAddr, PhysFrame, VirtAddr};
 use super::image::Image;
 use super::layout::{self, static_phys};
 use super::mapping_model::{self, FOUR_LEVEL_LIMIT};
+use crate::arch::x86_64::tlb;
 use crate::boot::boot_info::KernelSections;
 use crate::sync::IrqSpinMutex;
 use alloc::sync::Arc;
@@ -288,6 +289,7 @@ struct AddressSpaceState {
     /// `try_reserve(1)` growth.
     owned: Vec<OwnedMapping>,
     /// Shared with a forked child (unless `dontfork`), retaining any backing owner.
+    /// Sorted like `owned`.
     devices: Vec<DevicePage>,
 }
 
@@ -428,7 +430,7 @@ impl AddressSpace {
     fn flush_if_active(&self, virtual_address: VirtAddr) {
         let mask = self.flush_mask();
         if mask != 0 {
-            crate::arch::x86_64::tlb::shootdown_page(mask, virtual_address);
+            tlb::shootdown_page(mask, virtual_address);
         }
     }
 
@@ -510,28 +512,46 @@ impl AddressSpace {
         )
     }
 
-    /// Map a shared device page, retaining reclaimable backing until unmap.
+    /// Map shared device pages from `start` on, where nothing is mapped yet.
+    /// Keeps reclaimable backing until they are unmapped. After an error, some
+    /// pages may be mapped.
     pub fn map_device(
         &self,
-        virtual_address: VirtAddr,
-        physical_frame: PhysFrame,
+        start: VirtAddr,
+        frames: impl ExactSizeIterator<Item = PhysFrame>,
         flags: PageFlags,
         dontfork: bool,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<(), AddressSpaceError> {
-        self.state
-            .lock()
+        let mut state = self.state.lock();
+        state
             .devices
-            .try_reserve(1)
+            .try_reserve(frames.len())
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
-        self.map(virtual_address, physical_frame, flags)?;
-        self.state.lock().devices.push(DevicePage {
-            virtual_address,
-            frame: physical_frame,
-            dontfork,
-            owner,
-        });
-        Ok(())
+        let at = state
+            .devices
+            .partition_point(|page| page.virtual_address.0 < start.0);
+        let old = state.devices.len();
+        let mut result = Ok(());
+        for (page, frame) in frames.enumerate() {
+            let virtual_address = VirtAddr(start.0 + page as u64 * PAGE_SIZE);
+            // A page that was absent needs no flush.
+            result = validate_user_mapping(virtual_address, frame, flags).and_then(|()| unsafe {
+                map_page_in_root(self.root, virtual_address, frame, flags.0)
+            });
+            if result.is_err() {
+                break;
+            }
+            state.devices.push(DevicePage {
+                virtual_address,
+                frame,
+                dontfork,
+                owner: owner.clone(),
+            });
+        }
+        let new = state.devices.len() - old;
+        state.devices[at..].rotate_right(new);
+        result
     }
 
     /// Map a permanent kernel-owned shared page (e.g. `[vvar]` / `[vdso]`):
@@ -542,25 +562,19 @@ impl AddressSpace {
         physical_frame: PhysFrame,
         flags: PageFlags,
     ) -> Result<(), AddressSpaceError> {
-        self.map_device(virtual_address, physical_frame, flags, false, None)
+        self.map_device(
+            virtual_address,
+            core::iter::once(physical_frame),
+            flags,
+            false,
+            None,
+        )
     }
 
     pub fn unmap_mapping(
         &self,
         virtual_address: VirtAddr,
     ) -> Result<UnmappedMapping, AddressSpaceError> {
-        let (mapping, dropped_owner) = self.unmap_mapping_deferred(virtual_address)?;
-        drop(dropped_owner);
-        Ok(mapping)
-    }
-
-    /// Unmap `virtual_address` and return any removed device owner separately
-    /// so callers holding outer spinlocks (such as `OWNED`) can defer dropping
-    /// the owner until all spinlocks are released and interrupts are enabled.
-    pub fn unmap_mapping_deferred(
-        &self,
-        virtual_address: VirtAddr,
-    ) -> Result<(UnmappedMapping, Option<Arc<dyn Send + Sync>>), AddressSpaceError> {
         let (frame, entry, tables) = {
             let _guard = self.state.lock();
             let entry = self.page_entry_inner(virtual_address)?;
@@ -571,16 +585,71 @@ impl AddressSpace {
         for table in tables.into_iter().flatten() {
             frame::free_frame(table);
         }
-        let (ownership, dropped_owner) = self.remove_owned(virtual_address, frame);
-        Ok((
-            UnmappedMapping {
-                frame,
-                ownership,
-                permissions: PageFlags(entry & !ADDRESS_MASK),
-                cache_attributes: entry & (PWT | PCD),
-            },
-            dropped_owner,
-        ))
+        // The owner goes away after the lock.
+        let (ownership, _owner) = self.remove_owned(virtual_address, frame);
+        Ok(UnmappedMapping {
+            frame,
+            ownership,
+            permissions: PageFlags(entry & !ADDRESS_MASK),
+            cache_attributes: entry & (PWT | PCD),
+        })
+    }
+
+    /// Unmap all pages in a range and free the frames that it owns. A caller
+    /// with spinlocks must drop the owners of device pages later, so they end up
+    /// in `dropped`.
+    pub fn unmap_span(&self, start: u64, end: u64, dropped: &mut Vec<Arc<dyn Send + Sync>>) {
+        const TABLE: u64 = 512 * PAGE_SIZE;
+        let mut address = start;
+        while address < end {
+            let next = end.min((address & !(TABLE - 1)) + TABLE);
+            let cleared = {
+                let _guard = self.state.lock();
+                unsafe { clear_leaves(self.root, address, next) }
+            };
+            if let Some(tables) = cleared {
+                let mask = self.flush_mask();
+                let pages = ((next - address) / PAGE_SIZE) as usize;
+                if mask == 0 {
+                } else if pages <= 32 {
+                    tlb::shootdown_range(mask, VirtAddr(address), pages);
+                } else {
+                    tlb::shootdown_all(mask);
+                }
+                for table in tables.into_iter().flatten() {
+                    frame::free_frame(table);
+                }
+            }
+            address = next;
+        }
+
+        // No CPU can reach the memory anymore.
+        let mut state = self.state.lock();
+        let first = state
+            .owned
+            .partition_point(|page| page.virtual_address.0 < start);
+        let last = state
+            .owned
+            .partition_point(|page| page.virtual_address.0 < end);
+        for mapping in state.owned.drain(first..last) {
+            frame::free_frame(mapping.frame);
+        }
+        let first = state
+            .devices
+            .partition_point(|page| page.virtual_address.0 < start);
+        let last = state
+            .devices
+            .partition_point(|page| page.virtual_address.0 < end);
+        for owner in state
+            .devices
+            .drain(first..last)
+            .filter_map(|page| page.owner)
+        {
+            // Pages next to each other usually have the same one.
+            if dropped.last().is_none_or(|last| !Arc::ptr_eq(last, &owner)) {
+                dropped.push(owner);
+            }
+        }
     }
 
     fn remove_owned(
@@ -589,12 +658,11 @@ impl AddressSpace {
         frame: PhysFrame,
     ) -> (MappingOwnership, Option<Arc<dyn Send + Sync>>) {
         let mut state = self.state.lock();
-        if let Some(index) = state
+        if let Ok(index) = state
             .devices
-            .iter()
-            .position(|mapping| mapping.virtual_address == virtual_address)
+            .binary_search_by_key(&virtual_address.0, |page| page.virtual_address.0)
         {
-            let removed = state.devices.swap_remove(index);
+            let removed = state.devices.remove(index);
             return (MappingOwnership::Borrowed, removed.owner);
         }
         if let Ok(index) = state
@@ -695,7 +763,7 @@ impl AddressSpace {
         if updated {
             let mask = self.flush_mask();
             if mask != 0 {
-                crate::arch::x86_64::tlb::shootdown_all(mask);
+                tlb::shootdown_all(mask);
             }
         }
         result
@@ -868,7 +936,7 @@ impl AddressSpace {
         if parent_changed {
             let mask = self.flush_mask();
             if mask != 0 {
-                crate::arch::x86_64::tlb::shootdown_all(mask);
+                tlb::shootdown_all(mask);
             }
         }
         mapped?;
@@ -1106,6 +1174,37 @@ unsafe fn unmap_page_in_root(
         }
         Ok((physical, tables))
     }
+}
+
+/// Clear the leaves of a range that one page table covers. Returns the tables
+/// that are empty now, for release after a flush, or `None` if nothing was mapped.
+unsafe fn clear_leaves(root: PhysFrame, start: u64, end: u64) -> Option<[Option<PhysFrame>; 3]> {
+    validate_user_mapping(VirtAddr(start), PhysFrame(0), PageFlags::USER_READ).ok()?;
+    let indices = table_indices(start);
+    // From the PML4 down to the page table.
+    let mut tables = [root; 4];
+    for level in 0..3 {
+        let entry = unsafe { (*table_ptr(tables[level])).0[indices[level]] };
+        if entry & PRESENT == 0 || entry & HUGE != 0 {
+            return None;
+        }
+        tables[level + 1] = PhysFrame(entry & ADDRESS_MASK);
+    }
+    let leaves = unsafe { &mut *table_ptr(tables[3]) };
+    let mut mapped = false;
+    for entry in &mut leaves.0[indices[3]..][..((end - start) / PAGE_SIZE) as usize] {
+        mapped |= *entry & PRESENT != 0;
+        *entry = 0;
+    }
+    let mut empty = [None; 3];
+    for level in (1..4).rev() {
+        if !mapped || !table_empty(unsafe { &*table_ptr(tables[level]) }) {
+            break;
+        }
+        empty[level - 1] = Some(tables[level]);
+        unsafe { (*table_ptr(tables[level - 1])).0[indices[level - 1]] = 0 };
+    }
+    mapped.then_some(empty)
 }
 
 fn table_empty(table: &PageTable) -> bool {
@@ -1869,8 +1968,8 @@ fn perform_kernel_flush(flush: KernelTlbFlush) {
     let mask = crate::arch::x86_64::percpu::online_mask();
     match flush {
         KernelTlbFlush::None => {}
-        KernelTlbFlush::Page(va) => crate::arch::x86_64::tlb::shootdown_page(mask, va),
-        KernelTlbFlush::All => crate::arch::x86_64::tlb::shootdown_all(mask),
+        KernelTlbFlush::Page(va) => tlb::shootdown_page(mask, va),
+        KernelTlbFlush::All => tlb::shootdown_all(mask),
     }
 }
 
@@ -2079,9 +2178,9 @@ pub(super) fn unmap_heap_pages(base: VirtAddr, frames: &mut [PhysFrame], flush_a
         if flush_all {
             // Page-heap leaves are non-global and the kernel does not enable
             // PCID, so reloading the active CR3 drops their cached translations.
-            crate::arch::x86_64::tlb::shootdown_all(mask);
+            tlb::shootdown_all(mask);
         } else {
-            crate::arch::x86_64::tlb::shootdown_range(mask, base, frames.len());
+            tlb::shootdown_range(mask, base, frames.len());
         }
     }
     removed
