@@ -423,17 +423,17 @@ pub fn thread_should_stop() -> bool {
 /// a pending deliverable signal, `group_exit_status`, or sibling `execve`.
 ///
 /// Lock order: `SCHEDULER` (already held) -> `PROCESSES`.
-pub(super) fn should_interrupt_current_locked(scheduler: &Scheduler) -> bool {
+pub(super) fn should_interrupt_current_locked(scheduler: &mut Scheduler) -> bool {
     let Some(current) = scheduler.current() else {
         return false;
     };
-    let Some(task) = scheduler.task(current) else {
+    let Some(task) = scheduler.task_mut(current) else {
         return false;
     };
     let Some(pid) = task.process_id else {
         return false;
     };
-    PROCESSES.lock().process(pid).is_some_and(|process| {
+    let interrupted = PROCESSES.lock().process(pid).is_some_and(|process| {
         process.group_exit_status.is_some()
             || process.stopped
             || process.exec_leader.is_some_and(|leader| leader != current)
@@ -441,7 +441,9 @@ pub(super) fn should_interrupt_current_locked(scheduler: &Scheduler) -> bool {
                 .signals
                 .next_pending_for(task.pending_signals, task.signal_mask)
                 .is_some()
-    })
+    });
+    task.wait_interrupted |= interrupted;
+    interrupted
 }
 
 /// Update a process signal disposition and scrub any newly-ignored signal bits
@@ -505,7 +507,7 @@ pub fn termination_pending() -> Option<i32> {
 }
 
 pub fn signal_pending() -> bool {
-    with_scheduler(|scheduler| should_interrupt_current_locked(scheduler))
+    with_scheduler(should_interrupt_current_locked)
 }
 
 pub fn has_pending_signal_matching(mask: u64) -> bool {

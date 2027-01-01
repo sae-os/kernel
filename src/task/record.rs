@@ -93,6 +93,8 @@ pub struct TaskControlBlock {
     pub(crate) wait_deadline: Option<u64>,
     /// The next timed wait continues the last one, with its deadline.
     pub(crate) wait_resumes: bool,
+    /// A wait ended early because of a signal. Another thread may take it.
+    pub(crate) wait_interrupted: bool,
     /// Per-thread directed pending signals (`tgkill`).
     pub pending_signals: u64,
     /// Where handlers with `SA_ONSTACK` run (`sigaltstack`).
@@ -163,6 +165,7 @@ impl TaskControlBlock {
             saved_wait_mask: None,
             wait_deadline: None,
             wait_resumes: false,
+            wait_interrupted: false,
             pending_signals: 0,
             signal_stack: Default::default(),
             on_cpu: AtomicBool::new(false),

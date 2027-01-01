@@ -12,6 +12,7 @@ use crate::process::signal_frame::{
 use crate::process::signals::{
     SA_ONSTACK, SA_RESTART, SIGSEGV, SignalAction, is_stop_signal, sanitize_mask,
 };
+use crate::syscall::numbers::{CLOCK_NANOSLEEP, NANOSLEEP};
 
 /// Something a thread did that raises a signal at once, in the same thread.
 #[derive(Clone, Copy, Debug, Default)]
@@ -67,7 +68,8 @@ impl Fault {
 }
 
 enum UserReturnAction {
-    Continue,
+    /// With whether a signal interrupted the system call.
+    Continue(bool),
     ExitThread(ExitStatus),
     ParkStopped(ProcessId),
     Kill(Fault),
@@ -102,13 +104,15 @@ pub fn prepare_user_return(
     if !from_user(frame.cs) {
         return;
     }
-    // A signal that only stopped the process, or was discarded, does not end
-    // the interrupted call.
-    let mut resumed = false;
+    // A signal that only stopped the process, was discarded, or went to another
+    // thread does not end the interrupted call. Only a signal ends a sleep early.
+    let mut resumed = matches!(restart_syscall, Some(NANOSLEEP | CLOCK_NANOSLEEP));
     loop {
         let delivery = match next_action(fault) {
-            UserReturnAction::Continue => {
-                if resumed && let Some(number) = restart_syscall {
+            UserReturnAction::Continue(interrupted) => {
+                if (resumed || interrupted)
+                    && let Some(number) = restart_syscall
+                {
                     set_wait_resumes(is_timed_wait(number));
                     frame.rip -= 2;
                     frame.rax = number;
@@ -132,6 +136,7 @@ pub fn prepare_user_return(
         let Delivery { signal, action, .. } = delivery;
         if action.ignores(signal) {
             keep_wait_mask(delivery.mask);
+            resumed = true;
             continue;
         }
         if action.handler == 0 {
@@ -163,17 +168,17 @@ pub fn prepare_user_return(
 fn next_action(fault: Option<Fault>) -> UserReturnAction {
     with_scheduler(|scheduler| {
         let Some(current) = scheduler.current() else {
-            return UserReturnAction::Continue;
+            return UserReturnAction::Continue(false);
         };
         let Some(task) = scheduler.task_mut(current) else {
-            return UserReturnAction::Continue;
+            return UserReturnAction::Continue(false);
         };
         let Some(pid) = task.process_id else {
-            return UserReturnAction::Continue;
+            return UserReturnAction::Continue(false);
         };
         let mut processes = PROCESSES.lock();
         let Some(process) = processes.process_mut(pid) else {
-            return UserReturnAction::Continue;
+            return UserReturnAction::Continue(false);
         };
         if let Some(status) = process.group_exit_status {
             return UserReturnAction::ExitThread(status);
@@ -184,6 +189,7 @@ fn next_action(fault: Option<Fault>) -> UserReturnAction {
         if process.stopped {
             return UserReturnAction::ParkStopped(pid);
         }
+        let interrupted = core::mem::take(&mut task.wait_interrupted);
         let blocked = task.signal_mask;
         let taken = match fault {
             Some(fault) => match process.signals.force(fault.signal, blocked) {
@@ -197,7 +203,7 @@ fn next_action(fault: Option<Fault>) -> UserReturnAction {
         let mask = task.saved_wait_mask.take().unwrap_or(blocked);
         let Some((signal, action, handler_mask)) = taken else {
             task.signal_mask = mask;
-            return UserReturnAction::Continue;
+            return UserReturnAction::Continue(interrupted);
         };
         UserReturnAction::Signal(Delivery {
             process: pid,
