@@ -20,8 +20,8 @@ use super::{
     *,
 };
 use crate::arch::x86_64::iommu::{self, DmaAccess, DmaMapping};
-use crate::drivers::fb;
 use crate::drivers::pci::{config::Address, device::PciDevice};
+use crate::drivers::{drm, fb};
 use crate::fs::credentials::Permissions;
 use crate::fs::errno::{Errno, FsResult};
 use crate::fs::inode::{DeviceMapping, Inode, InodeKind, Stat, UserIo};
@@ -771,49 +771,7 @@ fn ring_fence(ip_type: u32, seq: u64) -> Fence {
     }
 }
 
-fn copy_str_to_user(io: &dyn UserIo, ptr: u64, cap: u64, text: &[u8]) -> FsResult<u64> {
-    let full = text.len() as u64;
-    if ptr != 0 && cap > 0 {
-        let n = (cap as usize).min(text.len());
-        io.write_user(ptr, &text[..n])?;
-    }
-    Ok(full)
-}
-
 impl RenderClient {
-    fn ioctl_version(&self, arg: u64, io: &dyn UserIo) -> FsResult<u64> {
-        // struct drm_version (64 bytes on x86_64)
-        let mut buf = [0u8; 64];
-        io.read_user(arg, &mut buf)?;
-        let name_len = drm_abi::read_u64(&buf, 16);
-        let name_ptr = drm_abi::read_u64(&buf, 24);
-        let date_len = drm_abi::read_u64(&buf, 32);
-        let date_ptr = drm_abi::read_u64(&buf, 40);
-        let desc_len = drm_abi::read_u64(&buf, 48);
-        let desc_ptr = drm_abi::read_u64(&buf, 56);
-
-        drm_abi::write_i32(&mut buf, 0, drm_abi::AMDGPU_DRM_MAJOR);
-        drm_abi::write_i32(&mut buf, 4, drm_abi::AMDGPU_DRM_MINOR);
-        drm_abi::write_i32(&mut buf, 8, drm_abi::AMDGPU_DRM_PATCH);
-        drm_abi::write_u64(
-            &mut buf,
-            16,
-            copy_str_to_user(io, name_ptr, name_len, drm_abi::AMDGPU_DRM_NAME)?,
-        );
-        drm_abi::write_u64(
-            &mut buf,
-            32,
-            copy_str_to_user(io, date_ptr, date_len, drm_abi::AMDGPU_DRM_DATE)?,
-        );
-        drm_abi::write_u64(
-            &mut buf,
-            48,
-            copy_str_to_user(io, desc_ptr, desc_len, drm_abi::AMDGPU_DRM_DESC)?,
-        );
-        io.write_user(arg, &buf)?;
-        Ok(0)
-    }
-
     fn ioctl_get_cap(&self, arg: u64, io: &dyn UserIo) -> FsResult<u64> {
         let mut buf = [0u8; 16];
         io.read_user(arg, &mut buf)?;
@@ -830,27 +788,15 @@ impl RenderClient {
     }
 
     fn ioctl_prime_handle_to_fd(&self, arg: u64, io: &dyn UserIo) -> FsResult<u64> {
-        // struct drm_prime_handle (12 bytes): handle@0, flags@4, fd@8
-        let mut buf = [0u8; 12];
-        io.read_user(arg, &mut buf)?;
-        let handle = drm_abi::read_u32(&buf, 0);
-        let flags = drm_abi::read_u32(&buf, 4);
-        const DRM_CLOEXEC: u32 = 0o200_0000;
-        const DRM_RDWR: u32 = 2;
-        if (flags & !(DRM_CLOEXEC | DRM_RDWR)) != 0 {
-            return Err(Errno::EINVAL);
-        }
+        let request = drm::PrimeExport::read(io, arg)?;
         let bo = self
             .inner
             .lock()
             .bos
-            .get(&handle)
+            .get(&request.handle)
             .cloned()
             .ok_or(Errno::ENOENT)?;
-        let dmabuf: Arc<dyn Inode> = Arc::new(DmaBufFile::new(self.dev.clone(), bo));
-        let fd = io.insert_fd(dmabuf, (flags & DRM_CLOEXEC) != 0, (flags & DRM_RDWR) != 0)?;
-        drm_abi::write_i32(&mut buf, 8, fd as i32);
-        io.write_user(arg, &buf)?;
+        request.finish(io, Arc::new(DmaBufFile::new(self.dev.clone(), bo)))?;
         Ok(0)
     }
 
@@ -2199,7 +2145,15 @@ impl Inode for RenderClient {
 
     fn ioctl_user(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<Option<u64>> {
         let res = match request {
-            drm_abi::DRM_IOCTL_VERSION => self.ioctl_version(arg, io),
+            drm_abi::DRM_IOCTL_VERSION => drm::version(
+                arg,
+                io,
+                drm_abi::AMDGPU_DRM_VERSION,
+                drm_abi::AMDGPU_DRM_NAME,
+                drm_abi::AMDGPU_DRM_DATE,
+                drm_abi::AMDGPU_DRM_DESC,
+            )
+            .map(|()| 0),
             drm_abi::DRM_IOCTL_GET_CAP => self.ioctl_get_cap(arg, io),
             // Render nodes are never DRM master; libdrm's drmIsMaster() probes this for EACCES.
             drm_abi::DRM_IOCTL_AUTH_MAGIC => Err(Errno::EACCES),
@@ -2943,6 +2897,28 @@ impl fb::GpuDriver for DesktopOutput {
     }
 }
 
+/// What the kernel knows the GPU by, in contrast to its clients.
+struct Node(Arc<RenderDevice>);
+
+impl drm::RenderNode for Node {
+    fn driver(&self) -> &'static str {
+        "amdgpu"
+    }
+
+    fn address(&self) -> Address {
+        self.0.info.pci_addr
+    }
+
+    fn open(&self, stat: Stat) -> FsResult<Arc<dyn Inode>> {
+        self.0.open_client(stat)
+    }
+}
+
+fn publish(dev: Arc<RenderDevice>) {
+    *RENDER_DEV.lock() = Some(dev.clone());
+    drm::register(Arc::new(Node(dev)));
+}
+
 fn create_device(
     device: &PciDevice,
     layout: inventory::Layout,
@@ -3018,7 +2994,7 @@ pub(super) fn register(
     fw: FwVersions,
 ) -> Res<()> {
     let dev = create_device(device, layout, &atom, fw, Mode::Render, None)?;
-    *RENDER_DEV.lock() = Some(dev);
+    publish(dev);
     crate::kinfo!(
         "amdgpu: {} DRM renderD128 registered (quiescent bm=0)",
         device.address
@@ -3095,7 +3071,7 @@ pub(super) fn register_desktop(
     ) {
         return Err("desktop display registration failed");
     }
-    *RENDER_DEV.lock() = Some(dev);
+    publish(dev);
     crate::kinfo!(
         "amdgpu: {} unified desktop registered (renderD128 + HDMI zero-copy, mode={:?}, bm=0)",
         device.address,
@@ -3154,19 +3130,6 @@ pub fn show_console_for_panic() {
     {
         let _ = dce::show_surface(&st.session, target, DESKTOP_SIZE.0);
     }
-}
-
-pub fn available() -> bool {
-    RENDER_DEV.lock().is_some()
-}
-
-pub fn pci_address() -> Option<Address> {
-    RENDER_DEV.lock().as_ref().map(|d| d.info.pci_addr)
-}
-
-pub fn open(stat: Stat) -> FsResult<Arc<dyn Inode>> {
-    let dev = RENDER_DEV.lock().clone().ok_or(Errno::ENODEV)?;
-    dev.open_client(stat)
 }
 
 pub fn start_worker() {

@@ -133,44 +133,10 @@ impl Mode {
     }
 }
 
-#[cfg(feature = "iommu")]
-pub fn render_available() -> bool {
-    render_dev::available()
-}
-
-#[cfg(not(feature = "iommu"))]
-pub fn render_available() -> bool {
-    false
-}
-
 /// Start reporting finished GPU jobs, if there is a render device.
 pub fn start_render_worker() {
     #[cfg(feature = "iommu")]
     render_dev::start_worker();
-}
-
-#[cfg(feature = "iommu")]
-pub fn render_pci_address() -> Option<Address> {
-    render_dev::pci_address()
-}
-
-#[cfg(not(feature = "iommu"))]
-pub fn render_pci_address() -> Option<Address> {
-    None
-}
-
-#[cfg(feature = "iommu")]
-pub fn open_render(
-    stat: crate::fs::inode::Stat,
-) -> crate::fs::FsResult<alloc::sync::Arc<dyn crate::fs::inode::Inode>> {
-    render_dev::open(stat)
-}
-
-#[cfg(not(feature = "iommu"))]
-pub fn open_render(
-    _stat: crate::fs::inode::Stat,
-) -> crate::fs::FsResult<alloc::sync::Arc<dyn crate::fs::inode::Inode>> {
-    Err(crate::fs::Errno::ENODEV)
 }
 
 #[cfg(all(feature = "iommu", feature = "framebuffer"))]

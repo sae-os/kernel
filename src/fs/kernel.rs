@@ -15,6 +15,7 @@ use crate::boot::boot_info::{BootInfo, DisplayMode, PhysicalRange};
 use crate::drivers::{fb, pci};
 use crate::mm::PhysAddr;
 use crate::mm::paging::phys_to_virt;
+use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, sync::Arc, vec};
 
@@ -207,10 +208,12 @@ fn sysfs() -> Arc<SysFs> {
         })
         .collect();
 
-    #[cfg(feature = "amdgpu")]
-    let render_pci = crate::drivers::gpu::amdgpu::render_pci_address();
-    #[cfg(not(feature = "amdgpu"))]
-    let render_pci: Option<pci::config::Address> = None;
+    // The address, the driver, and the name of each render node.
+    let renderers: Vec<_> = crate::drivers::drm::nodes()
+        .into_iter()
+        .zip(crate::drivers::drm::FIRST_MINOR..)
+        .map(|(node, minor)| (node.address(), node.driver(), minor))
+        .collect();
 
     let mut devices = pci::devices();
     devices.sort_unstable_by_key(|device| device.address);
@@ -225,16 +228,16 @@ fn sysfs() -> Arc<SysFs> {
                     Ok(show(&device))
                 })
             };
-            #[cfg(feature = "amdgpu")]
             let subsys_raw = {
                 use crate::drivers::pci::config::ConfigSpace;
                 pci::config_space().read32(address, 0x2c)
             };
-            #[cfg(not(feature = "amdgpu"))]
-            let subsys_raw = 0u32;
             let subsys_vendor = (subsys_raw & 0xffff) as u16;
             let subsys_device = (subsys_raw >> 16) as u16;
-            let is_render = render_pci == Some(address);
+            let renderer = renderers
+                .iter()
+                .find(|(at, ..)| *at == address)
+                .map(|&(_, driver, minor)| (driver, minor));
             let mut entries = vec![
                 (
                     "vendor".into(),
@@ -272,7 +275,8 @@ fn sysfs() -> Arc<SysFs> {
                     Entry::file(move || {
                         let d =
                             pci::find(|device| device.address == address).ok_or(Errno::ENODEV)?;
-                        let driver_line = if is_render { "DRIVER=amdgpu\n" } else { "" };
+                        let driver_line = renderer
+                            .map_or_else(String::new, |(driver, _)| format!("DRIVER={driver}\n"));
                         Ok(format!(
                             "{driver_line}PCI_CLASS={:02X}{:02X}{:02X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME=0000:{address}\n",
                             d.class,
@@ -287,10 +291,11 @@ fn sysfs() -> Arc<SysFs> {
                     }),
                 ),
             ];
-            if is_render {
+            if let Some((_, minor)) = renderer {
+                let name = format!("renderD{minor}");
                 entries.push((
                     "drm".into(),
-                    Entry::Directory(vec![("renderD128".into(), Entry::Directory(vec![]))]),
+                    Entry::Directory(vec![(name, Entry::Directory(vec![]))]),
                 ));
             }
             (format!("0000:{address}"), Entry::Directory(entries))
@@ -299,36 +304,43 @@ fn sysfs() -> Arc<SysFs> {
 
     let mut class_entries = vec![("graphics".into(), Entry::Directory(framebuffers))];
     let mut root_entries = vec![];
-    if let Some(addr) = render_pci {
-        class_entries.push((
-            "drm".into(),
-            Entry::Directory(vec![(
-                "renderD128".into(),
-                Entry::Directory(vec![
-                    ("dev".into(), Entry::file(|| Ok(b"226:128\n".to_vec()))),
+    if !renderers.is_empty() {
+        let nodes = renderers
+            .iter()
+            .map(|&(address, _, minor)| {
+                let uevent = format!(
+                    "MAJOR=226\nMINOR={minor}\nDEVNAME=dri/renderD{minor}\nDEVTYPE=drm_minor\n"
+                );
+                let node = vec![
+                    (
+                        "dev".into(),
+                        Entry::file(move || Ok(format!("226:{minor}\n").into_bytes())),
+                    ),
                     (
                         "uevent".into(),
-                        Entry::file(|| {
-                            Ok(b"MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n"
-                                .to_vec())
-                        }),
+                        Entry::file(move || Ok(uevent.clone().into_bytes())),
                     ),
                     (
                         "device".into(),
-                        Entry::symlink(format!("/sys/bus/pci/devices/0000:{addr}")),
+                        Entry::symlink(format!("/sys/bus/pci/devices/0000:{address}")),
                     ),
-                ]),
-            )]),
-        ));
+                ];
+                (format!("renderD{minor}"), Entry::Directory(node))
+            })
+            .collect();
+        class_entries.push(("drm".into(), Entry::Directory(nodes)));
+        let numbers = renderers
+            .iter()
+            .map(|(.., minor)| {
+                (
+                    format!("226:{minor}"),
+                    Entry::symlink(format!("/sys/class/drm/renderD{minor}")),
+                )
+            })
+            .collect();
         root_entries.push((
             "dev".into(),
-            Entry::Directory(vec![(
-                "char".into(),
-                Entry::Directory(vec![(
-                    "226:128".into(),
-                    Entry::symlink("/sys/class/drm/renderD128"),
-                )]),
-            )]),
+            Entry::Directory(vec![("char".into(), Entry::Directory(numbers))]),
         ));
     }
 

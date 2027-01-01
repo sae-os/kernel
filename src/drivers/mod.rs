@@ -5,6 +5,11 @@ pub mod atapi;
 #[cfg(feature = "bochs-vbe")]
 pub mod bochs_vbe;
 pub mod console;
+#[cfg_attr(
+    not(any(feature = "amdgpu", feature = "virtio-gpu-virgl")),
+    allow(dead_code)
+)]
+pub mod drm;
 #[cfg(feature = "e1000")]
 pub mod e1000;
 pub mod fb;

@@ -27,3 +27,15 @@ SPDX-FileCopyrightText = [
     "2009 Jerome Glisse",
 ]
 SPDX-License-Identifier = "AGPL-3.0-only AND MIT"
+
+[[annotations]]
+# Numbers and structure layouts of Linux's DRM interface, from the MIT-licensed
+# drm.h.
+path = "src/drivers/drm/**"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "2026 Sreehari Anil",
+    "1999 Precision Insight, Inc., Cedar Park, Texas.",
+    "2000 VA Linux Systems, Inc., Sunnyvale, California.",
+]
+SPDX-License-Identifier = "AGPL-3.0-only AND MIT"

@@ -213,14 +213,6 @@ mod kernel {
         CONFIG.segments().len()
     }
 
-    #[cfg(any(
-        feature = "amdgpu",
-        feature = "usb-keyboard",
-        feature = "usb-storage",
-        feature = "usb-mouse",
-        feature = "virtio-gpu",
-        feature = "virtio-rng"
-    ))]
     pub fn config_space() -> &'static impl ConfigSpace {
         &CONFIG
     }
