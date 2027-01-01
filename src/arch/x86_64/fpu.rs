@@ -11,6 +11,9 @@ use crate::task::FpuState;
 const CR0_MP: u64 = 1 << 1;
 const CR0_EM: u64 = 1 << 2;
 const CR0_TS: u64 = 1 << 3;
+/// Report x87 errors as #MF. Without it the CPU waits for an interrupt that
+/// only the first PCs had, and the program is stuck.
+const CR0_NE: u64 = 1 << 5;
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
 const CR4_OSXSAVE: u64 = 1 << 18;
@@ -21,7 +24,7 @@ pub fn init() {
     unsafe {
         let mut cr0: u64;
         core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        cr0 = (cr0 & !(CR0_EM | CR0_TS)) | CR0_MP;
+        cr0 = (cr0 & !(CR0_EM | CR0_TS)) | CR0_MP | CR0_NE;
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
