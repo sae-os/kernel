@@ -105,7 +105,7 @@ name = "VirtIO GPU VirGL"
 type = "bool"
 default = false
 feature = "virtio-gpu-virgl"
-help = "Enable classic VirGL capability discovery on VirtIO GPU devices with a host OpenGL renderer. Includes the VirtIO GPU 2D driver."
+help = "OpenGL on the GPU of the host, through the VirtIO GPU of QEMU. Programs use it at /dev/dri/renderD128. Includes the VirtIO GPU 2D driver."
 
 [[option]]
 id = "amdgpu"

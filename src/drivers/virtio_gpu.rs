@@ -1,26 +1,29 @@
 //! Scanouts on a modern VirtIO-GPU PCI adapter, sharing one control queue.
 
 mod protocol;
+mod queue;
+#[cfg(feature = "virtio-gpu-virgl")]
+mod render;
+mod ring;
 #[cfg(feature = "virtio-gpu-virgl")]
 mod virgl;
 
+#[cfg(feature = "virtio-gpu-virgl")]
+use super::drm::abi;
 use super::fb::{self, GpuDriver, Mode, PixelOrder, Rect, ScanoutUpdate};
 use super::pci::device::PciDevice;
 use super::virtio_pci::{Transport, read, write};
+#[cfg(feature = "virtio-gpu-virgl")]
+use crate::fs::Inode;
 use crate::fs::{Errno, FsResult};
 use crate::mm::dma::{DmaBuffer, DmaConstraints};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use protocol::{Completion, FENCE, HEADER_SIZE, Response};
+use protocol::Response;
+use queue::ControlQueue;
 
 const CONTROL_QUEUE: u16 = 0;
-const DESC: u64 = 0;
-const AVAIL: u64 = 32;
-const USED: u64 = 44;
-const REQUEST: u64 = 72;
-const MAX_REQUEST: u32 = 4096;
-const MAX_RESPONSE: u32 = 4096;
-const RESPONSE: u64 = REQUEST + MAX_REQUEST as u64;
 
 const GET_DISPLAY_INFO: u32 = 0x0100;
 const RESOURCE_CREATE_2D: u32 = 0x0101;
@@ -37,149 +40,11 @@ const MAX_SCANOUTS: u32 = 16;
 // ID 2 is reserved for the kernel's VirGL smoke test.
 const FIRST_NATIVE_RESOURCE: u32 = 3;
 const B8G8R8X8_UNORM: u32 = 2;
-const F_VIRGL: u32 = 1 << 0;
 const MAX_PIXELS: usize = 4096 * 4096;
 
-struct ControlQueue {
-    transport: Transport,
-    notify: u64,
-    ring: DmaBuffer,
-    used_index: u16,
-    fence_id: u64,
-    virgl: bool,
-    #[cfg(feature = "user-test")]
-    truncate_next: bool,
-}
-
+/// Display commands. They have no fence: the device answers once it ran them.
 impl ControlQueue {
-    fn start(device: &PciDevice) -> Result<Self, &'static str> {
-        let mut transport = Transport::open(device)?;
-        let optional = if cfg!(feature = "virtio-gpu-virgl") {
-            F_VIRGL
-        } else {
-            0
-        };
-        let accepted = transport
-            .negotiate_features(optional)
-            .inspect_err(|_| transport.mark_failed())?;
-        let ring = transport
-            .alloc_dma(
-                RESPONSE as usize + MAX_RESPONSE as usize,
-                DmaConstraints::BELOW_4G,
-            )
-            .map_err(|_| "could not allocate VirtIO GPU queue")?;
-        let notify = transport
-            .select_queue(device, CONTROL_QUEUE, 2)
-            .inspect_err(|_| transport.mark_failed())?;
-        write(ring.as_ptr() as u64, AVAIL, 1u16); // VRING_AVAIL_F_NO_INTERRUPT
-        ring.sync_for_device();
-        let phys = ring.device_address().0;
-        transport.enable_queue(phys + DESC, phys + AVAIL, phys + USED);
-        transport.start();
-        Ok(Self {
-            transport,
-            notify,
-            ring,
-            used_index: 0,
-            fence_id: 0,
-            virgl: accepted & F_VIRGL != 0,
-            #[cfg(feature = "user-test")]
-            truncate_next: false,
-        })
-    }
-
-    fn command(&mut self, command: u32, data: &[u32]) -> Result<(), &'static str> {
-        self.request(command, 0, data, OK_NODATA).map(|_| ())
-    }
-
-    fn request(
-        &mut self,
-        command: u32,
-        context: u32,
-        data: &[u32],
-        response: Response,
-    ) -> Result<&[u8], &'static str> {
-        if !self.transport.ready() {
-            return Err("VirtIO GPU is no longer ready");
-        }
-        if data.len() > ((MAX_REQUEST - HEADER_SIZE) / 4) as usize
-            || !(HEADER_SIZE..=MAX_RESPONSE).contains(&response.size)
-        {
-            return Err("VirtIO GPU control message exceeds buffer");
-        }
-        let base = self.ring.as_ptr() as u64;
-        let phys = self.ring.device_address().0;
-        self.fence_id = self.fence_id.wrapping_add(1);
-
-        write(base, REQUEST, command);
-        write(base, REQUEST + 4, FENCE);
-        write(base, REQUEST + 8, self.fence_id);
-        write(base, REQUEST + 16, context);
-        write(base, REQUEST + 20, 0u32); // ring index and padding
-        for (i, &word) in data.iter().enumerate() {
-            write(base, REQUEST + u64::from(HEADER_SIZE) + i as u64 * 4, word);
-        }
-
-        write(base, DESC, phys + REQUEST);
-        write(base, DESC + 8, HEADER_SIZE + data.len() as u32 * 4);
-        write(base, DESC + 12, 1u16); // VRING_DESC_F_NEXT
-        write(base, DESC + 14, 1u16);
-        write(base, DESC + 16, phys + RESPONSE);
-        write(base, DESC + 24, response.size);
-        write(base, DESC + 28, 2u16); // VRING_DESC_F_WRITE
-
-        let next_used = self.used_index.wrapping_add(1);
-        write(base, AVAIL + 4 + u64::from(self.used_index % 2) * 2, 0u16);
-        self.ring.sync_for_device();
-        write(base, AVAIL + 2, next_used);
-        self.ring.sync_for_device();
-        write(self.notify, 0, CONTROL_QUEUE);
-
-        // A 3D backend can signal the fence asynchronously on a host timer.
-        let (timeout, polls) = if self.virgl {
-            (1_000_000_000, 32_000_000)
-        } else {
-            (100_000_000, 1_000_000)
-        };
-        let deadline = crate::time::now_ns().saturating_add(timeout);
-        // Also bound polling when timekeeping has no advancing interrupt source.
-        for _ in 0..polls {
-            let reported = read::<u16>(base, USED + 2);
-            if reported != self.used_index {
-                self.ring.sync_for_cpu();
-                let entry = USED + 4 + u64::from(self.used_index % 2) * 8;
-                if reported != next_used {
-                    return Err("invalid VirtIO GPU used index");
-                }
-                let len = read::<u32>(base, entry + 4);
-                #[cfg(feature = "user-test")]
-                let len = if core::mem::take(&mut self.truncate_next) {
-                    HEADER_SIZE - 1
-                } else {
-                    len
-                };
-                Completion {
-                    descriptor: read(base, entry),
-                    len,
-                    kind: read(base, RESPONSE),
-                    flags: read(base, RESPONSE + 4),
-                    fence: read(base, RESPONSE + 8),
-                    context: read(base, RESPONSE + 16),
-                }
-                .validate(response, self.fence_id, context)?;
-                self.used_index = next_used;
-                let start = RESPONSE as usize + HEADER_SIZE as usize;
-                return Ok(&self.ring.as_slice()[start..RESPONSE as usize + len as usize]);
-            }
-            if crate::time::now_ns() >= deadline {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        Err("VirtIO GPU control request timed out or device stopped")
-    }
-
-    fn attach_backing(&mut self, resource: u32, backing: &DmaBuffer) -> Result<(), &'static str> {
+    fn attach_backing(&self, resource: u32, backing: &DmaBuffer) -> Result<(), &'static str> {
         let address = backing.device_address().0;
         backing.sync_for_device();
         self.command(
@@ -196,7 +61,7 @@ impl ControlQueue {
     }
 
     fn create_2d(
-        &mut self,
+        &self,
         resource: u32,
         width: u32,
         height: u32,
@@ -210,7 +75,7 @@ impl ControlQueue {
     }
 
     fn set_scanout(
-        &mut self,
+        &self,
         head: u32,
         resource: u32,
         width: u32,
@@ -220,7 +85,7 @@ impl ControlQueue {
     }
 
     fn transfer(
-        &mut self,
+        &self,
         resource: u32,
         rect: Rect,
         start: u64,
@@ -244,7 +109,7 @@ impl ControlQueue {
         Ok(())
     }
 
-    fn flush(&mut self, resource: u32, rect: Rect) -> Result<(), &'static str> {
+    fn flush(&self, resource: u32, rect: Rect) -> Result<(), &'static str> {
         self.command(
             RESOURCE_FLUSH,
             &[
@@ -258,12 +123,12 @@ impl ControlQueue {
         )
     }
 
-    fn destroy_2d(&mut self, resource: u32) -> Result<(), &'static str> {
+    fn destroy_2d(&self, resource: u32) -> Result<(), &'static str> {
         self.command(RESOURCE_DETACH_BACKING, &[resource, 0])?;
         self.command(RESOURCE_UNREF, &[resource, 0])
     }
 
-    fn scanouts(&mut self, count: u32) -> Result<fb::HostOutputs, &'static str> {
+    fn scanouts(&self, count: u32) -> Result<fb::HostOutputs, &'static str> {
         if !(1..=MAX_SCANOUTS).contains(&count) {
             return Err("invalid VirtIO GPU scanout count");
         }
@@ -344,7 +209,7 @@ impl LegacyScanout {
         }
     }
 
-    fn restore(&self, queue: &mut ControlQueue) -> Result<(), &'static str> {
+    fn restore(&self, queue: &ControlQueue) -> Result<(), &'static str> {
         queue.set_scanout(
             self.head,
             self.id,
@@ -354,7 +219,7 @@ impl LegacyScanout {
         queue.flush(self.id, self.rect())
     }
 
-    fn submit(&mut self, queue: &mut ControlQueue, rect: Rect) -> Result<(), &'static str> {
+    fn submit(&mut self, queue: &ControlQueue, rect: Rect) -> Result<(), &'static str> {
         let backing = self.backing.as_mut().unwrap();
         let start = rect.y * self.mode.stride + rect.x * 4;
         let row_bytes = rect.width * 4;
@@ -384,7 +249,7 @@ struct ScanoutResource {
 }
 
 struct Gpu {
-    control: Option<ControlQueue>,
+    control: Option<Arc<ControlQueue>>,
     legacy: Vec<LegacyScanout>,
     native: Vec<ScanoutResource>,
     disabled: u32,
@@ -393,8 +258,12 @@ struct Gpu {
     scanout_count: u32,
     events_read: u64,
     events_clear: u64,
+    /// The device for VirGL, if the host has it.
     #[cfg(feature = "virtio-gpu-virgl")]
-    virgl_available: bool,
+    render: Option<Arc<render::Device>>,
+    /// Buffers of programs that the host shows.
+    #[cfg(feature = "virtio-gpu-virgl")]
+    shown: [Option<Arc<render::Buffer>>; MAX_SCANOUTS as usize],
     #[cfg(feature = "user-test")]
     truncate_on_head: Option<u32>,
     #[cfg(feature = "user-test")]
@@ -418,7 +287,9 @@ impl Gpu {
             disabled: 0,
             active_resources: [0; MAX_SCANOUTS as usize],
             #[cfg(feature = "virtio-gpu-virgl")]
-            virgl_available: false,
+            render: None,
+            #[cfg(feature = "virtio-gpu-virgl")]
+            shown: [const { None }; MAX_SCANOUTS as usize],
             #[cfg(feature = "user-test")]
             truncate_on_head: None,
             #[cfg(feature = "user-test")]
@@ -426,7 +297,8 @@ impl Gpu {
             #[cfg(feature = "user-test")]
             delay_async: false,
         };
-        let queue = gpu.control.as_mut().unwrap();
+        let queue = gpu.control.clone().unwrap();
+        let queue = &*queue;
         let transport = queue.transport;
         gpu.events_read = transport.config_u32_address(device, 0)?;
         gpu.events_clear = transport.config_u32_address(device, 4)?;
@@ -456,16 +328,24 @@ impl Gpu {
         }
         #[cfg(feature = "virtio-gpu-virgl")]
         {
-            gpu.virgl_available = queue.virgl && virgl::discover(queue, device)?;
+            let capsets = if queue.virgl {
+                virgl::discover(queue, device)?
+            } else {
+                Vec::new()
+            };
+            let control = gpu.control.clone().unwrap();
+            gpu.render = (!capsets.is_empty())
+                .then(|| render::Device::new(control, device.address, capsets));
         }
         Ok(gpu)
     }
 
     fn reserve_batch(&mut self, updates: &[ScanoutUpdate<'_>]) -> FsResult<()> {
         let missing = |resources: &[ScanoutResource], update: &ScanoutUpdate<'_>| {
-            resources
-                .iter()
-                .all(|resource| (resource.head, resource.handle) != (update.head, update.handle))
+            !update.pixels.is_vram()
+                && resources.iter().all(|resource| {
+                    (resource.head, resource.handle) != (update.head, update.handle)
+                })
         };
         let count = updates
             .iter()
@@ -521,7 +401,7 @@ impl Gpu {
         updates: &[ScanoutUpdate<'_>],
         first_new: usize,
     ) -> Result<(), &'static str> {
-        let queue = self.control.as_mut().unwrap();
+        let queue = self.control.as_deref().unwrap();
         for resource in &self.native[first_new..] {
             queue.create_2d(
                 resource.id,
@@ -532,6 +412,17 @@ impl Gpu {
         }
         let mut targets = [(0, 0, 0, 0, full_rect(0, 0)); MAX_SCANOUTS as usize];
         for (update, target) in updates.iter().zip(&mut targets) {
+            #[cfg(feature = "virtio-gpu-virgl")]
+            if let Some(buffer) = shared_buffer(update) {
+                // The host would show what the GPU has drawn so far.
+                queue
+                    .wait_fence(buffer.last())
+                    .map_err(|()| "the GPU did not finish a frame")?;
+                let (width, height) = (update.mode.width, update.mode.height);
+                let rect = update.damage.unwrap_or_else(|| full_rect(width, height));
+                *target = (update.head, buffer.resource, width, height, rect);
+                continue;
+            }
             let index = self
                 .native
                 .iter()
@@ -560,7 +451,7 @@ impl Gpu {
             #[cfg(feature = "user-test")]
             if self.truncate_on_head == Some(head) {
                 self.truncate_on_head = None;
-                queue.truncate_next = true;
+                queue.truncate_next();
             }
             let active = &mut self.active_resources[head as usize];
             let flush = if *active == id {
@@ -573,12 +464,22 @@ impl Gpu {
             queue.flush(id, flush)?;
             self.disabled &= !(1 << head);
         }
+        // The host does not need the last ones anymore.
+        #[cfg(feature = "virtio-gpu-virgl")]
+        for update in updates {
+            self.shown[update.head as usize] = shared_buffer(update).cloned();
+        }
         Ok(())
     }
 
     fn restore_legacy(&mut self, head: u32) -> Result<(), &'static str> {
-        let queue = self.control.as_mut().unwrap();
+        let queue = self.control.as_deref().unwrap();
+        #[cfg(feature = "virtio-gpu-virgl")]
+        let shared = self.shown[head as usize].is_some();
+        #[cfg(not(feature = "virtio-gpu-virgl"))]
+        let shared = false;
         if self.disabled & (1 << head) == 0
+            && !shared
             && self.native.iter().all(|resource| resource.head != head)
         {
             return Ok(());
@@ -592,7 +493,14 @@ impl Gpu {
             legacy.restore(queue)?;
             self.active_resources[head as usize] = legacy.id;
         } else {
+            if shared {
+                queue.set_scanout(head, 0, 0, 0)?;
+            }
             self.active_resources[head as usize] = 0;
+        }
+        #[cfg(feature = "virtio-gpu-virgl")]
+        {
+            self.shown[head as usize] = None;
         }
         self.disabled &= !(1 << head);
         while let Some(index) = self
@@ -618,9 +526,8 @@ impl Gpu {
         let Some(control) = self.control.take() else {
             return true;
         };
-        let stopped = control.transport.stop();
+        let stopped = control.shut_down();
         if !stopped {
-            core::mem::forget(control.ring);
             core::mem::forget(core::mem::take(&mut self.native));
         } else {
             self.native.clear();
@@ -633,6 +540,27 @@ impl Gpu {
         }
         stopped
     }
+}
+
+/// A buffer of the render node, as opposed to memory that the host must copy.
+#[cfg(feature = "virtio-gpu-virgl")]
+struct SharedScanout(Arc<render::Buffer>);
+
+#[cfg(feature = "virtio-gpu-virgl")]
+impl fb::VramScanout for SharedScanout {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+#[cfg(feature = "virtio-gpu-virgl")]
+fn shared_buffer<'a>(update: &ScanoutUpdate<'a>) -> Option<&'a Arc<render::Buffer>> {
+    let shared = update
+        .pixels
+        .vram()?
+        .as_any()
+        .downcast_ref::<SharedScanout>();
+    shared.map(|shared| &shared.0)
 }
 
 fn full_rect(width: u32, height: u32) -> Rect {
@@ -653,11 +581,39 @@ impl Drop for Gpu {
 impl GpuDriver for Gpu {
     #[cfg(feature = "virtio-gpu-virgl")]
     fn render_driver(&self) -> Option<&'static str> {
-        (self.virgl_available && !self.failed()).then_some("VirGL")
+        (self.render.is_some() && !self.failed()).then_some("VirGL")
+    }
+
+    #[cfg(feature = "virtio-gpu-virgl")]
+    fn supports_dmabuf(&self) -> bool {
+        self.render.is_some() && !self.failed()
+    }
+
+    #[cfg(feature = "virtio-gpu-virgl")]
+    fn import_dmabuf(
+        &mut self,
+        inode: &Arc<dyn Inode>,
+        mode: fb::ScanoutMode,
+        stride: u32,
+        offset: u32,
+        format: u32,
+        modifier: u64,
+    ) -> FsResult<Arc<dyn fb::VramScanout>> {
+        let device = self.render.as_ref().ok_or(Errno::EOPNOTSUPP)?;
+        let known = [abi::DRM_FORMAT_XRGB8888, abi::DRM_FORMAT_ARGB8888];
+        // The host looks at the texture itself and takes no layout.
+        if !known.contains(&format)
+            || modifier != abi::DRM_FORMAT_MOD_LINEAR
+            || (stride, offset) != (mode.width * 4, 0)
+        {
+            return Err(Errno::EINVAL);
+        }
+        let buffer = render::open_for_scanout(device, inode, mode.width, mode.height)?;
+        Ok(Arc::new(SharedScanout(buffer)))
     }
 
     fn failed(&self) -> bool {
-        self.control.is_none()
+        self.control.as_ref().is_none_or(|queue| queue.is_dead())
     }
 
     fn enabled_heads(&self) -> u32 {
@@ -684,12 +640,16 @@ impl GpuDriver for Gpu {
             return Ok(None);
         }
         write(self.events_clear, 0, 1u32);
-        let queue = self.control.as_mut().unwrap();
+        let queue = self.control.as_deref().unwrap();
         let changed = queue.scanouts(self.scanout_count).and_then(|host| {
             for (head, size) in host.iter().enumerate() {
                 if size.is_none() && self.active_resources[head] != 0 {
                     queue.set_scanout(head as u32, 0, 0, 0)?;
                     self.active_resources[head] = 0;
+                    #[cfg(feature = "virtio-gpu-virgl")]
+                    {
+                        self.shown[head] = None;
+                    }
                 }
             }
             self.host = host;
@@ -709,9 +669,13 @@ impl GpuDriver for Gpu {
         self.reserve_batch(updates)?;
         let result = self.submit_batch(updates, first_new).and_then(|()| {
             for &head in disabled {
-                self.control.as_mut().unwrap().set_scanout(head, 0, 0, 0)?;
+                self.control.as_ref().unwrap().set_scanout(head, 0, 0, 0)?;
                 self.disabled |= 1 << head;
                 self.active_resources[head as usize] = 0;
+                #[cfg(feature = "virtio-gpu-virgl")]
+                {
+                    self.shown[head as usize] = None;
+                }
             }
             Ok(())
         });
@@ -719,7 +683,7 @@ impl GpuDriver for Gpu {
     }
 
     fn destroy_scanout(&mut self, head: u32, handle: u32) -> FsResult<()> {
-        let queue = self.control.as_mut().ok_or(Errno::EIO)?;
+        let queue = self.control.clone().ok_or(Errno::EIO)?;
         if let Some(index) = self
             .native
             .iter()
@@ -741,22 +705,29 @@ impl GpuDriver for Gpu {
     }
 
     fn present(&mut self, head: u32, rect: Rect) -> FsResult<()> {
-        let queue = self.control.as_mut().ok_or(Errno::EIO)?;
+        let queue = self.control.clone().ok_or(Errno::EIO)?;
         let output = self
             .legacy
             .iter_mut()
             .find(|output| output.head == head)
             .ok_or(Errno::EINVAL)?;
-        let result = output.submit(queue, rect).and_then(|()| {
+        let result = output.submit(&queue, rect).and_then(|()| {
             let index = head as usize;
             if self.host[index].is_some() && self.active_resources[index] != output.id {
-                output.restore(queue)?;
+                output.restore(&queue)?;
                 self.active_resources[index] = output.id;
             }
             Ok(())
         });
         self.finish_runtime(result)
     }
+}
+
+/// Tasks run now, so waiting for an adapter no longer blocks the processor.
+pub fn start_workers() {
+    queue::set_running();
+    #[cfg(feature = "virtio-gpu-virgl")]
+    render::start_workers();
 }
 
 pub fn matches(device: &PciDevice) -> bool {
@@ -773,12 +744,12 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         let mut gpu = gpu;
         let params = crate::cmdline::params();
         #[cfg(feature = "virtio-gpu-virgl")]
-        if params.flag("saeos.test.virgl") && gpu.virgl_available {
+        if params.flag("saeos.test.virgl") && gpu.render.is_some() {
             virgl::check_offscreen(&mut gpu)?;
             crate::serial_println!("virgl: {} red and green readbacks PASS", device.address);
         }
         if params.get("saeos.test.fb-fail").and_then(fb::parse_address) == Some(device.address) {
-            gpu.control.as_mut().unwrap().truncate_next = true;
+            gpu.control.as_ref().unwrap().truncate_next();
         }
         if params
             .get("saeos.test.gpu-fail")
@@ -809,14 +780,22 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         })
         .collect();
     let host = gpu.host;
-    fb::register_gpu(
+    #[cfg(feature = "virtio-gpu-virgl")]
+    let render = gpu.render.clone();
+    let registered = fb::register_gpu(
         device.address,
         "VirtIO GPU",
         &modes,
         &[(1024, 768), (1280, 720)],
         Box::new(gpu),
         host,
-    )
-    .then_some(())
-    .ok_or("duplicate VirtIO GPU display")
+    );
+    if !registered {
+        return Err("duplicate VirtIO GPU display");
+    }
+    #[cfg(feature = "virtio-gpu-virgl")]
+    if let Some(render) = render {
+        render.register();
+    }
+    Ok(())
 }

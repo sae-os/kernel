@@ -30,12 +30,13 @@ SPDX-License-Identifier = "AGPL-3.0-only AND MIT"
 
 [[annotations]]
 # Numbers and structure layouts of Linux's DRM interface, from the MIT-licensed
-# drm.h.
-path = "src/drivers/drm/**"
+# drm.h and virtgpu_drm.h.
+path = ["src/drivers/drm/**", "src/drivers/virtio_gpu/render.rs"]
 precedence = "override"
 SPDX-FileCopyrightText = [
     "2026 Sreehari Anil",
     "1999 Precision Insight, Inc., Cedar Park, Texas.",
     "2000 VA Linux Systems, Inc., Sunnyvale, California.",
+    "2013 Red Hat",
 ]
 SPDX-License-Identifier = "AGPL-3.0-only AND MIT"

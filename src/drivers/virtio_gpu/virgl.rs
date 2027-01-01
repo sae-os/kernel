@@ -1,7 +1,11 @@
 //! Classic VirGL capability discovery and a kernel-owned rendering test.
 
 use super::protocol::HEADER_SIZE;
-use super::{ControlQueue, MAX_RESPONSE, PciDevice, Response};
+use super::{ControlQueue, PciDevice, Response};
+use alloc::vec::Vec;
+
+/// The largest capability set that the device may have.
+const MAX_RESPONSE: u32 = 4096;
 
 const NUM_CAPSETS: u32 = 12;
 const GET_CAPSET_INFO: u32 = 0x0108;
@@ -9,9 +13,34 @@ const GET_CAPSET: u32 = 0x0109;
 const OK_CAPSET_INFO: Response = Response::new(0x1102, 16);
 const OK_CAPSET: u32 = 0x1103;
 const CAPSET_VIRGL: u32 = 1;
+const CAPSET_VIRGL2: u32 = 2;
 const MAX_CAPSETS: u32 = 16;
 
-pub(super) fn discover(queue: &mut ControlQueue, device: &PciDevice) -> Result<bool, &'static str> {
+/// What a renderer on the host can do. Mesa wants the second version.
+pub(super) struct Capset {
+    pub id: u32,
+    /// The newest version.
+    pub version: u32,
+    size: u32,
+}
+
+impl Capset {
+    pub(super) fn fetch(
+        &self,
+        queue: &ControlQueue,
+        version: u32,
+    ) -> Result<Vec<u8>, &'static str> {
+        let response = Response::new(OK_CAPSET, self.size);
+        queue.request(GET_CAPSET, 0, &[self.id, version], response)
+    }
+}
+
+/// The capability sets for VirGL, or nothing without VirGL.
+pub(super) fn discover(
+    queue: &ControlQueue,
+    device: &PciDevice,
+) -> Result<Vec<Capset>, &'static str> {
+    let mut found = Vec::new();
     let count = queue.transport.read_config_u32(device, NUM_CAPSETS)?;
     if count > MAX_CAPSETS {
         return Err("too many VirtIO GPU capability sets");
@@ -21,23 +50,21 @@ pub(super) fn discover(queue: &mut ControlQueue, device: &PciDevice) -> Result<b
         let [id, version, size] = core::array::from_fn(|i| {
             u32::from_le_bytes(info[i * 4..i * 4 + 4].try_into().unwrap())
         });
-        if id == CAPSET_VIRGL {
+        if matches!(id, CAPSET_VIRGL | CAPSET_VIRGL2) {
             if !(4..=MAX_RESPONSE - HEADER_SIZE).contains(&size) {
                 return Err("invalid VirGL capability set size");
             }
-            let caps = queue.request(
-                GET_CAPSET,
-                0,
-                &[id, version],
-                Response::new(OK_CAPSET, size),
-            )?;
-            if u32::from_le_bytes(caps[..4].try_into().unwrap()) != version {
-                return Err("unexpected VirGL capability set version");
-            }
-            return Ok(true);
+            found.push(Capset { id, version, size });
         }
     }
-    Ok(false)
+    let Some(first) = found.iter().find(|capset| capset.id == CAPSET_VIRGL) else {
+        return Ok(Vec::new());
+    };
+    let caps = first.fetch(queue, first.version)?;
+    if u32::from_le_bytes(caps[..4].try_into().unwrap()) != first.version {
+        return Err("unexpected VirGL capability set version");
+    }
+    Ok(found)
 }
 
 #[cfg(feature = "user-test")]
@@ -81,7 +108,7 @@ mod smoke {
     }
 
     fn context_command(
-        queue: &mut ControlQueue,
+        queue: &ControlQueue,
         command: u32,
         words: &[u32],
     ) -> Result<(), &'static str> {
@@ -91,7 +118,7 @@ mod smoke {
     }
 
     fn submit<const N: usize>(
-        queue: &mut ControlQueue,
+        queue: &ControlQueue,
         mut packet: [u32; N],
     ) -> Result<(), &'static str> {
         // The size excludes the two words preceding the VirGL command stream.
@@ -99,7 +126,7 @@ mod smoke {
         context_command(queue, SUBMIT_3D, &packet)
     }
 
-    fn run(queue: &mut ControlQueue, backing: &mut DmaBuffer) -> Result<(), &'static str> {
+    fn run(queue: &ControlQueue, backing: &mut DmaBuffer) -> Result<(), &'static str> {
         let mut create_context = [0; 18];
         create_context[0] = 11;
         create_context[2..5].copy_from_slice(&[
@@ -213,7 +240,7 @@ mod smoke {
             .transport
             .alloc_dma(SIZE as usize, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate VirGL readback backing")?;
-        let result = run(gpu.control.as_mut().unwrap(), &mut backing);
+        let result = run(gpu.control.as_ref().unwrap(), &mut backing);
         if result.is_err() && !gpu.stop_adapter() {
             core::mem::forget(backing);
         }

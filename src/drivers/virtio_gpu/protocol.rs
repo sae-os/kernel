@@ -19,7 +19,6 @@ impl Response {
 }
 
 pub(super) struct Completion {
-    pub descriptor: u32,
     pub len: u32,
     pub kind: u32,
     pub flags: u32,
@@ -28,18 +27,25 @@ pub(super) struct Completion {
 }
 
 impl Completion {
+    /// Whether the device follows the protocol. `fence` is zero for none.
     pub fn validate(
         &self,
         expected: Response,
         fence: u64,
         context: u32,
     ) -> Result<(), &'static str> {
-        if self.descriptor != 0 || self.len < HEADER_SIZE || self.len > expected.size {
+        if self.len < HEADER_SIZE || self.len > expected.size {
             return Err("invalid VirtIO GPU completion descriptor or length");
         }
-        if self.flags != FENCE || self.fence != fence || self.context != context {
+        if fence != 0 && (self.flags & FENCE == 0 || self.fence != fence || self.context != context)
+        {
             return Err("invalid VirtIO GPU completion fence");
         }
+        Ok(())
+    }
+
+    /// Whether the device did what it was asked.
+    pub fn accept(&self, expected: Response) -> Result<(), &'static str> {
         if self.kind != expected.kind || self.len != expected.size {
             return Err("unexpected VirtIO GPU control response");
         }

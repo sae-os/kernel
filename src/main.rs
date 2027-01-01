@@ -377,6 +377,8 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     drivers::fb::start_workers();
     #[cfg(feature = "amdgpu")]
     drivers::gpu::amdgpu::start_render_worker();
+    #[cfg(feature = "virtio-gpu")]
+    drivers::virtio_gpu::start_workers();
     drivers::seat::start();
     random::start();
     #[cfg(feature = "gpm")]

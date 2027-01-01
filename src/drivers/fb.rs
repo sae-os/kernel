@@ -119,7 +119,13 @@ pub(crate) struct ScanoutUpdate<'a> {
 
 /// Imported linear GPU VRAM buffer scanned out directly without a CPU copy.
 pub(crate) trait VramScanout: Send + Sync + Any {
-    #[cfg_attr(not(all(feature = "amdgpu", feature = "iommu")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "virtio-gpu-virgl",
+            all(feature = "amdgpu", feature = "iommu")
+        )),
+        allow(dead_code)
+    )]
     fn as_any(&self) -> &dyn Any;
 }
 

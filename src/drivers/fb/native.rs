@@ -92,7 +92,13 @@ enum PixelBacking {
         // Field order returns the charge after freeing the memory.
         _charge: PixelCharge,
     },
-    #[cfg_attr(not(all(feature = "amdgpu", feature = "iommu")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "virtio-gpu-virgl",
+            all(feature = "amdgpu", feature = "iommu")
+        )),
+        allow(dead_code)
+    )]
     Vram(Arc<dyn VramScanout>),
 }
 
@@ -113,10 +119,13 @@ impl Drop for PixelCharge {
 }
 
 impl ScanoutPixels {
-    pub(super) fn is_vram(&self) -> bool {
+    pub(crate) fn is_vram(&self) -> bool {
         matches!(self.backing, PixelBacking::Vram(_))
     }
-    #[cfg(all(feature = "amdgpu", feature = "iommu"))]
+    #[cfg(any(
+        feature = "virtio-gpu-virgl",
+        all(feature = "amdgpu", feature = "iommu")
+    ))]
     pub(crate) fn vram(&self) -> Option<&Arc<dyn VramScanout>> {
         match &self.backing {
             PixelBacking::Vram(v) => Some(v),
