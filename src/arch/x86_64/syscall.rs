@@ -29,9 +29,10 @@ const LSTAR: u32 = 0xc000_0082;
 const FMASK: u32 = 0xc000_0084;
 const EFER_SCE: u64 = 1 << 0;
 
-/// RFLAGS bits cleared on `syscall` entry: trap, interrupts, direction, and
-/// alignment check (so SMAP is enforced inside the kernel).
-const ENTRY_CLEARED_FLAGS: u64 = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 18);
+/// RFLAGS bits cleared on `syscall` entry: trap, interrupts, direction, nested
+/// task (with it, `iretq` faults in the kernel), and alignment check (so SMAP is
+/// enforced inside the kernel).
+const ENTRY_CLEARED_FLAGS: u64 = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18);
 
 /// Saved user registers, in push order reversed (r15 first), then the
 /// `iretq` frame. Identical to the timer interrupt's saved frame.
