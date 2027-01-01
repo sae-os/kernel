@@ -179,11 +179,9 @@ extern "sysv64" fn saeos_syscall_rust(frame: &mut UserFrame) {
     crate::scheduler::exit_if_termination_pending();
     let number = frame.rax;
     let mut restart = None;
+    let mut fault = None;
     if number == RT_SIGRETURN {
-        cli();
-        if let Err(error) = crate::scheduler::return_from_signal(frame) {
-            frame.rax = (-i64::from(error.code())) as u64;
-        }
+        fault = crate::scheduler::return_from_signal(frame).err();
     } else {
         let args = [
             frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
@@ -205,11 +203,11 @@ extern "sysv64" fn saeos_syscall_rust(frame: &mut UserFrame) {
         {
             restart = Some(number);
         }
-        // All syscall resources have been released. Keep interrupts off
-        // through signal delivery and IRET.
-        cli();
     }
-    crate::scheduler::prepare_user_return(frame, restart);
+    // All syscall resources have been released. Keep interrupts off up to IRET,
+    // except while a signal frame is written.
+    cli();
+    crate::scheduler::prepare_user_return(frame, restart, fault);
 }
 
 /// Enable `syscall`/`sysret` and point `syscall` at the entry stub.

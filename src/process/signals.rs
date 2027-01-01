@@ -227,6 +227,12 @@ impl Signals {
         Some((signal, action, new_mask))
     }
 
+    /// The action and the mask for a signal that the thread caused itself and
+    /// that can not wait, or `None` if it has to end the process.
+    pub fn force(&mut self, signal: i32, blocked: u64) -> Option<(SignalAction, u64)> {
+        (self.caught & !blocked & bit(signal) != 0).then(|| self.start_handler(signal, blocked))
+    }
+
     /// The action of `signal` and the mask its handler runs with. A one-shot
     /// handler is gone afterwards.
     fn start_handler(&mut self, signal: i32, blocked: u64) -> (SignalAction, u64) {
@@ -454,6 +460,27 @@ mod tests {
         signals.queue(SIGSEGV);
         let (_, action, mask) = signals.take_pending_for(&mut 0, 0).unwrap();
         assert_eq!((action.handler, mask), (0, 0));
+    }
+
+    #[test]
+    fn forced_signals_need_a_handler_that_can_run() {
+        let mut signals = Signals::default();
+        assert_eq!(signals.force(SIGSEGV, 0), None);
+        signals.set_action(
+            SIGSEGV,
+            SignalAction {
+                handler: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(signals.force(SIGSEGV, 0), None);
+        signals.set_action(SIGSEGV, handler(0));
+        assert_eq!(signals.force(SIGSEGV, bit(SIGSEGV)), None);
+        assert_eq!(
+            signals.force(SIGSEGV, bit(SIGHUP)),
+            Some((handler(0), bit(SIGSEGV) | bit(SIGHUP)))
+        );
+        assert_eq!(signals.pending(), 0);
     }
 
     #[test]

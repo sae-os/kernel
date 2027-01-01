@@ -20,6 +20,7 @@ pub mod futex;
 mod lifecycle;
 #[cfg(feature = "scheduler-selftest")]
 mod selftest;
+mod signal;
 mod wait;
 
 use dispatch::{
@@ -34,14 +35,14 @@ pub use lifecycle::{
 pub use lifecycle::{
     current_address_space, current_job, current_process, current_signal_mask,
     exit_if_termination_pending, hangup_terminal, has_pending_signal_matching, interrupt_group,
-    is_orphaned_group, kill_process_group, prepare_user_return, raise_sigpipe, resize_group,
-    return_from_signal, saeos_prepare_user_return, set_clear_child_tid, set_current_signal_mask,
-    set_signal_action, set_wait_signal_mask, sigint_ignored, signal_group,
+    is_orphaned_group, kill_process_group, raise_sigpipe, resize_group, set_clear_child_tid,
+    set_current_signal_mask, set_signal_action, set_wait_signal_mask, sigint_ignored, signal_group,
     signal_ignored_or_blocked, signal_pending, signal_process, take_pending_signal_matching,
     terminate_child, tgkill, thread_should_stop, wait_deadline,
 };
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};
+pub use signal::{Fault, prepare_user_return, return_from_signal};
 pub use wait::exit;
 pub use wait::{
     sleep_ms, sleep_until, sleep_until_interruptible, wait_event, wait_io, wake_all, wake_io,

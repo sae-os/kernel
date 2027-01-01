@@ -243,7 +243,6 @@ pub fn terminate_siblings_for_exec() -> Result<(), crate::fs::Errno> {
     with_scheduler(|scheduler| {
         if let Some(task) = scheduler.task_mut(current) {
             task.clear_child_tid = None;
-            task.signal_frames.clear();
             // The process keeps its number, so its only thread takes it.
             if let Some(process) = PROCESSES.lock().process_mut(pid) {
                 process.make_leader(current);
@@ -383,14 +382,14 @@ pub fn wait_deadline(deadline: Option<u64>) -> Option<u64> {
 }
 
 /// These calls end when a handler runs, even with `SA_RESTART`.
-fn is_timed_wait(number: u64) -> bool {
+pub(super) fn is_timed_wait(number: u64) -> bool {
     use crate::syscall::numbers::{CLOCK_NANOSLEEP, NANOSLEEP, POLL, PSELECT6};
     matches!(number, NANOSLEEP | CLOCK_NANOSLEEP | POLL | PSELECT6)
 }
 
 /// Finish deciding on a signal that ran no handler: the temporary mask of an
 /// interrupted `pselect` still has to be undone.
-fn keep_wait_mask(mask: u64) {
+pub(super) fn keep_wait_mask(mask: u64) {
     with_scheduler(|scheduler| {
         if let Some(task) = scheduler
             .current()
@@ -808,191 +807,6 @@ pub(super) fn wake_signaled(tasks: &[TaskId]) {
     crate::time::request_reschedule();
 }
 
-enum UserReturnAction {
-    Continue,
-    ExitThread(ExitStatus),
-    ParkStopped(ProcessId),
-    Signal(ProcessId, i32, crate::process::signals::SignalAction, u64),
-}
-
-/// Run with the selected task's address space and FPU live, on its kernel stack,
-/// before the assembly return to user mode. Kernel resume frames are ignored.
-#[unsafe(no_mangle)]
-pub extern "sysv64" fn saeos_prepare_user_return(
-    frame: &mut crate::arch::x86_64::syscall::UserFrame,
-) {
-    prepare_user_return(frame, None);
-}
-
-pub fn prepare_user_return(
-    frame: &mut crate::arch::x86_64::syscall::UserFrame,
-    restart_syscall: Option<u64>,
-) {
-    use crate::arch::x86_64::{fpu, syscall::from_user};
-    use crate::mm::uaccess::copy_to_user;
-    use crate::process::SavedSignal;
-
-    if !from_user(frame.cs) {
-        return;
-    }
-    // A signal that only stopped the process, or was discarded, does not end
-    // the interrupted call.
-    let mut resumed = false;
-    loop {
-        let decision = with_scheduler(|scheduler| {
-            let Some(current) = scheduler.current() else {
-                return UserReturnAction::Continue;
-            };
-            let Some(task) = scheduler.task_mut(current) else {
-                return UserReturnAction::Continue;
-            };
-            let Some(pid) = task.process_id else {
-                return UserReturnAction::Continue;
-            };
-            let mut processes = PROCESSES.lock();
-            let Some(process) = processes.process_mut(pid) else {
-                return UserReturnAction::Continue;
-            };
-            if let Some(status) = process.group_exit_status {
-                return UserReturnAction::ExitThread(status);
-            }
-            if process.exec_leader.is_some_and(|leader| leader != current) {
-                return UserReturnAction::ExitThread(ExitStatus(0));
-            }
-            if process.stopped {
-                return UserReturnAction::ParkStopped(pid);
-            }
-            let old_mask = task.signal_mask;
-            let restored = task.saved_wait_mask.take().unwrap_or(old_mask);
-            let Some((signal, action, new_mask)) = process
-                .signals
-                .take_pending_for(&mut task.pending_signals, old_mask)
-            else {
-                task.signal_mask = restored;
-                return UserReturnAction::Continue;
-            };
-            task.signal_mask = new_mask;
-            UserReturnAction::Signal(pid, signal, action, restored)
-        });
-
-        let (pid, signal, action, mask) = match decision {
-            UserReturnAction::Continue => {
-                if resumed && let Some(number) = restart_syscall {
-                    with_scheduler(|scheduler| {
-                        if let Some(task) = scheduler
-                            .current()
-                            .and_then(|current| scheduler.task_mut(current))
-                        {
-                            task.wait_resumes = is_timed_wait(number);
-                        }
-                    });
-                    frame.rip -= 2;
-                    frame.rax = number;
-                }
-                return;
-            }
-            UserReturnAction::ExitThread(status) => exit_thread(status),
-            UserReturnAction::ParkStopped(pid) => {
-                wait_event(&JOB_STOP_WAIT, || {
-                    PROCESSES.lock().process(pid).is_none_or(|p| {
-                        !p.stopped || p.group_exit_status.is_some() || p.exit_status.is_some()
-                    })
-                });
-                resumed = true;
-                continue;
-            }
-            UserReturnAction::Signal(pid, signal, action, mask) => (pid, signal, action, mask),
-        };
-        if action.ignores(signal) {
-            keep_wait_mask(mask);
-            continue;
-        }
-        if action.handler == 0 {
-            if crate::process::signals::is_stop_signal(signal) {
-                let wake = PROCESSES.lock().stop(pid, signal);
-                wake_signaled(&wake);
-                keep_wait_mask(mask);
-                resumed = true;
-                continue;
-            }
-            exit_group(ExitStatus::killed(signal));
-        }
-        // Respect the interrupted SysV red zone and the handler's call alignment.
-        const RED_ZONE: u64 = 128;
-        const MAX_SIGNAL_DEPTH: usize = 8;
-        let stack = frame
-            .rsp
-            .checked_sub(RED_ZONE)
-            .and_then(|address| (address & !15).checked_sub(8));
-        let Some(stack) = stack else {
-            exit_group(ExitStatus::killed(11));
-        };
-        if copy_to_user(stack, &action.restorer.to_le_bytes()).is_err() {
-            exit_group(ExitStatus::killed(11));
-        }
-        let mut saved = SavedSignal {
-            frame: *frame,
-            fpu: FpuState::INITIAL,
-            mask,
-        };
-        if action.flags & crate::process::signals::SA_RESTART != 0
-            && let Some(number) = restart_syscall
-            && !is_timed_wait(number)
-        {
-            // SYSCALL is two bytes. Replay it after the handler, with the
-            // original arguments still in the saved registers.
-            saved.frame.rip -= 2;
-            saved.frame.rax = number;
-        }
-        // The kernel never uses FPU/SSE registers except to save/restore user state.
-        unsafe { fpu::save(&mut saved.fpu) };
-        let stored = with_scheduler(|scheduler| {
-            let Some(current) = scheduler.current() else {
-                return false;
-            };
-            let Some(task) = scheduler.task_mut(current) else {
-                return false;
-            };
-            task.wait_resumes = false;
-            if task.signal_frames.len() == MAX_SIGNAL_DEPTH
-                || task.signal_frames.try_reserve(1).is_err()
-            {
-                false
-            } else {
-                task.signal_frames.push(saved);
-                true
-            }
-        });
-        if !stored {
-            exit_group(ExitStatus::killed(11));
-        }
-        frame.rip = action.handler;
-        frame.rsp = stack;
-        frame.rdi = signal as u64;
-        // The interrupted direction flag and single-step state belong to the
-        // saved frame. Enter the handler with the normal SysV direction flag.
-        frame.rflags &= !((1 << 10) | (1 << 8));
-        return;
-    }
-}
-
-pub fn return_from_signal(
-    frame: &mut crate::arch::x86_64::syscall::UserFrame,
-) -> Result<(), crate::fs::Errno> {
-    use crate::fs::Errno;
-    let saved = with_scheduler(|scheduler| -> Result<crate::process::SavedSignal, Errno> {
-        let current = scheduler.current().ok_or(Errno::ESRCH)?;
-        let task = scheduler.task_mut(current).ok_or(Errno::ESRCH)?;
-        let saved = task.signal_frames.pop().ok_or(Errno::EINVAL)?;
-        task.signal_mask = crate::process::signals::sanitize_mask(saved.mask);
-        Ok(saved)
-    })?;
-    *frame = saved.frame;
-    // This image comes only from FXSAVE in prepare_user_return.
-    unsafe { crate::arch::x86_64::fpu::restore(&saved.fpu) };
-    Ok(())
-}
-
 /// Block until `child` (a child of the current process) has exited and its
 /// last thread is retired, then collect its status. The child's address
 /// space is freed before this returns.
@@ -1202,11 +1016,11 @@ pub fn spawn_forked(
         (frame_address as *mut crate::arch::x86_64::syscall::UserFrame).write(frame);
     }
     let parent = current_process();
-    let (parent_mask, parent_frames) = with_scheduler(|scheduler| {
+    let parent_mask = with_scheduler(|scheduler| {
         scheduler
             .current()
             .and_then(|t| scheduler.task(t))
-            .map(|t| (t.signal_mask, t.signal_frames.clone()))
+            .map(|t| t.signal_mask)
             .unwrap_or_default()
     });
     let space = crate::mm::address_space::register_owned_with_map(space, map);
@@ -1245,7 +1059,6 @@ pub fn spawn_forked(
         task.fpu = fpu;
         task.fs_base = fs_base;
         task.signal_mask = parent_mask;
-        task.signal_frames = parent_frames;
         task.resume_kind = crate::task::ResumeKind::Interrupt;
         task.interrupt_stack_pointer = frame_address;
         Ok(process)

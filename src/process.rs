@@ -38,20 +38,8 @@ pub enum ProcessError {
 pub mod signals;
 use signals::{SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGWINCH, Signals, is_stop_signal};
 
-#[cfg(not(host_model))]
-#[derive(Clone)]
-pub(crate) struct SavedSignal {
-    pub frame: crate::arch::x86_64::syscall::UserFrame,
-    pub fpu: crate::task::FpuState,
-    pub mask: u64,
-}
-
-#[cfg(not(host_model))]
-impl core::fmt::Debug for SavedSignal {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SavedSignal").finish_non_exhaustive()
-    }
-}
+#[path = "process/signal_frame.rs"]
+pub mod signal_frame;
 
 /// What `execve` was given.
 #[derive(Debug)]
