@@ -6,8 +6,12 @@ use crate::arch::x86_64::cpu::{cli, sti};
 use crate::arch::x86_64::gdt::{USER_CODE, USER_DATA};
 use crate::arch::x86_64::{fpu, syscall::UserFrame, syscall::from_user};
 use crate::mm::uaccess::{copy_from_user, copy_to_user};
-use crate::process::signal_frame::{SI_KERNEL, SignalFrame, SignalInfo, UserContext, fpu_valid};
-use crate::process::signals::{SA_RESTART, SIGSEGV, SignalAction, is_stop_signal, sanitize_mask};
+use crate::process::signal_frame::{
+    HandlerStack, SI_KERNEL, SignalFrame, SignalInfo, UserContext, fpu_valid,
+};
+use crate::process::signals::{
+    SA_ONSTACK, SA_RESTART, SIGSEGV, SignalAction, is_stop_signal, sanitize_mask,
+};
 
 /// Something a thread did that raises a signal at once, in the same thread.
 #[derive(Clone, Copy, Debug, Default)]
@@ -206,6 +210,27 @@ fn next_action(fault: Option<Fault>) -> UserReturnAction {
     })
 }
 
+/// The stack of the current thread for handlers.
+pub fn signal_stack() -> HandlerStack {
+    with_scheduler(|scheduler| {
+        scheduler
+            .current()
+            .and_then(|current| scheduler.task(current))
+            .map_or(HandlerStack::default(), |task| task.signal_stack)
+    })
+}
+
+pub fn set_signal_stack(stack: HandlerStack) {
+    with_scheduler(|scheduler| {
+        if let Some(task) = scheduler
+            .current()
+            .and_then(|current| scheduler.task_mut(current))
+        {
+            task.signal_stack = stack;
+        }
+    });
+}
+
 fn set_wait_resumes(resumes: bool) {
     with_scheduler(|scheduler| {
         if let Some(task) = scheduler
@@ -221,7 +246,8 @@ fn set_wait_resumes(resumes: bool) {
 /// Changes nothing if there is no room.
 fn start_handler(frame: &mut UserFrame, restart_syscall: Option<u64>, delivery: &Delivery) -> bool {
     let Delivery { signal, action, .. } = *delivery;
-    let Some(address) = SignalFrame::place(frame.rsp) else {
+    let stack = signal_stack();
+    let Some(address) = SignalFrame::place(frame.rsp, stack, action.flags & SA_ONSTACK != 0) else {
         return false;
     };
     let mut interrupted = *frame;
@@ -241,6 +267,9 @@ fn start_handler(frame: &mut UserFrame, restart_syscall: Option<u64>, delivery: 
     let image = SignalFrame {
         restorer: action.restorer,
         context: UserContext {
+            stack_base: stack.base,
+            stack_flags: stack.flags(frame.rsp).into(),
+            stack_size: stack.size,
             r8: interrupted.r8,
             r9: interrupted.r9,
             r10: interrupted.r10,

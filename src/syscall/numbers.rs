@@ -129,4 +129,5 @@ pub const CLOSE_RANGE: u64 = 436;
 
 pub const SENDMSG: u64 = 46;
 pub const RECVMSG: u64 = 47;
+pub const SIGALTSTACK: u64 = 131;
 pub const SAEOS_SHM_CREATE: u64 = 0x5341_0001;

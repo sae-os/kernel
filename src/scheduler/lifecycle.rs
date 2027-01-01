@@ -243,6 +243,7 @@ pub fn terminate_siblings_for_exec() -> Result<(), crate::fs::Errno> {
     with_scheduler(|scheduler| {
         if let Some(task) = scheduler.task_mut(current) {
             task.clear_child_tid = None;
+            task.signal_stack = Default::default();
             // The process keeps its number, so its only thread takes it.
             if let Some(process) = PROCESSES.lock().process_mut(pid) {
                 process.make_leader(current);
@@ -1016,11 +1017,11 @@ pub fn spawn_forked(
         (frame_address as *mut crate::arch::x86_64::syscall::UserFrame).write(frame);
     }
     let parent = current_process();
-    let parent_mask = with_scheduler(|scheduler| {
+    let (parent_mask, signal_stack) = with_scheduler(|scheduler| {
         scheduler
             .current()
             .and_then(|t| scheduler.task(t))
-            .map(|t| t.signal_mask)
+            .map(|t| (t.signal_mask, t.signal_stack))
             .unwrap_or_default()
     });
     let space = crate::mm::address_space::register_owned_with_map(space, map);
@@ -1059,6 +1060,7 @@ pub fn spawn_forked(
         task.fpu = fpu;
         task.fs_base = fs_base;
         task.signal_mask = parent_mask;
+        task.signal_stack = signal_stack;
         task.resume_kind = crate::task::ResumeKind::Interrupt;
         task.interrupt_stack_pointer = frame_address;
         Ok(process)

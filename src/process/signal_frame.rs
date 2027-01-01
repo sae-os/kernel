@@ -2,7 +2,8 @@
 //! and the checks when the program gives it back.
 //!
 //! ```text
-//! high  interrupted stack, then the 128 bytes below it that belong to it
+//! high  interrupted stack, then the 128 bytes below it that belong to it,
+//!       or the end of the stack that the thread set with sigaltstack
 //!       FpuState (512 bytes, aligned to 16)
 //!       siginfo_t (32 bytes used, 128 reserved)      <- second argument
 //!       ucontext_t, with the layout of Linux         <- third argument
@@ -13,7 +14,12 @@
 //! without any handler. `IRET` with a bad instruction pointer faults inside the
 //! kernel, so nothing here is used before it was checked.
 
+use crate::fs::Errno;
+#[cfg(not(host_model))]
+use crate::mm::uaccess::check_range;
 use crate::task::FpuState;
+#[cfg(host_model)]
+use crate::uaccess::check_range;
 
 /// Bytes below the stack pointer that belong to the interrupted function.
 const RED_ZONE: u64 = 128;
@@ -101,12 +107,68 @@ const _: () = {
     assert!(size_of::<SignalFrame>() == 952);
 };
 
+/// The stack a thread set aside for handlers with `SA_ONSTACK`. Its own stack
+/// may be the problem. Without one, the size is zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandlerStack {
+    pub base: u64,
+    pub size: u64,
+}
+
+pub const SS_ONSTACK: u32 = 1;
+pub const SS_DISABLE: u32 = 2;
+
+impl HandlerStack {
+    /// The smallest one, as on Linux. A frame takes half of it.
+    const MINIMUM: u64 = 2048;
+
+    /// What `sigaltstack` asks for.
+    pub fn new(base: u64, flags: u32, size: u64) -> Result<Self, Errno> {
+        match flags {
+            SS_DISABLE => Ok(Self::default()),
+            0 | SS_ONSTACK if size < Self::MINIMUM => Err(Errno::ENOMEM),
+            0 | SS_ONSTACK => {
+                let length = usize::try_from(size).map_err(|_| Errno::EFAULT)?;
+                check_range(base, length)?;
+                Ok(Self { base, size })
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// Whether code with this stack pointer runs on it.
+    pub fn contains(self, rsp: u64) -> bool {
+        rsp > self.base && rsp - self.base <= self.size
+    }
+
+    /// `ss_flags` of a thread with this stack pointer.
+    pub fn flags(self, rsp: u64) -> u32 {
+        if self.size == 0 {
+            SS_DISABLE
+        } else if self.contains(rsp) {
+            SS_ONSTACK
+        } else {
+            0
+        }
+    }
+}
+
 impl SignalFrame {
-    /// The address of a frame for a program interrupted at `rsp`.
-    pub fn place(rsp: u64) -> Option<u64> {
+    /// The address of a frame for a thread interrupted at `rsp`. `stack` is the
+    /// one for handlers, and `wanted` says whether this handler asks for it.
+    pub fn place(rsp: u64, stack: HandlerStack, wanted: bool) -> Option<u64> {
+        let nested = stack.contains(rsp);
+        let switch = wanted && stack.size != 0 && !nested;
+        let top = if switch {
+            stack.base + stack.size
+        } else {
+            rsp.checked_sub(RED_ZONE)?
+        };
         // A called function finds its return address 8 bytes below an aligned
         // address. That also aligns the FPU state.
-        Some((rsp.checked_sub(RED_ZONE + size_of::<Self>() as u64 + 8)? & !15) + 8)
+        let address = (top.checked_sub(size_of::<Self>() as u64 + 8)? & !15) + 8;
+        // Nothing protects the memory below the stack for handlers.
+        ((!nested && !switch) || stack.contains(address)).then_some(address)
     }
 
     pub const fn info_address(frame: u64) -> u64 {
@@ -176,16 +238,57 @@ mod tests {
 
     #[test]
     fn frames_keep_the_red_zone_and_are_aligned() {
+        let place = |rsp| SignalFrame::place(rsp, HandlerStack::default(), true);
         for rsp in 0x7000_0000_0000..0x7000_0000_0040 {
-            let frame = SignalFrame::place(rsp).unwrap();
+            let frame = place(rsp).unwrap();
             assert_eq!(frame % 16, 8);
             assert_eq!(SignalFrame::fpu_address(frame) % 16, 0);
             let end = frame + size_of::<SignalFrame>() as u64;
             assert!(end <= rsp - 128 && end + 24 > rsp - 128);
         }
-        assert_eq!(SignalFrame::place(0), None);
-        assert_eq!(SignalFrame::place(1087), None);
-        assert_eq!(SignalFrame::place(1088), Some(8));
+        assert_eq!(place(0), None);
+        assert_eq!(place(1087), None);
+        assert_eq!(place(1088), Some(8));
+    }
+
+    #[test]
+    fn handler_stacks() {
+        let stack = HandlerStack::new(0x10000, 0, 0x2000).unwrap();
+        let place = |rsp, wanted| SignalFrame::place(rsp, stack, wanted);
+        // From its end, whatever the stack pointer was. No red zone is there.
+        for rsp in [0, 0x10000, 0x12001, 0x7000_0000_0000, u64::MAX] {
+            assert_eq!(place(rsp, true), Some(0x12000 - 952));
+        }
+        assert_eq!(
+            place(0x7000_0000_0000, false),
+            Some(0x7000_0000_0000 - 1080)
+        );
+        // A handler that is interrupted there stays, with or without the flag.
+        assert_eq!(place(0x12000, true), Some(0x12000 - 1080));
+        assert_eq!(place(0x12000, false), Some(0x12000 - 1080));
+        // It must not run over the other end.
+        assert_eq!(place(0x10000 + 1088, true), Some(0x10008));
+        assert_eq!(place(0x10000 + 1087, true), None);
+        assert_eq!(place(0x10001, false), None);
+        assert_eq!(stack.flags(0x10000), 0);
+        assert_eq!(stack.flags(0x10001), SS_ONSTACK);
+        assert_eq!(stack.flags(0x12000), SS_ONSTACK);
+        assert_eq!(stack.flags(0x12001), 0);
+        assert_eq!(HandlerStack::default().flags(0x10001), SS_DISABLE);
+        // The smallest stack has room for a frame.
+        let small = HandlerStack::new(0x10000, SS_ONSTACK, 2048).unwrap();
+        assert!(SignalFrame::place(0, small, true).is_some());
+    }
+
+    #[test]
+    fn handler_stack_arguments() {
+        let new = HandlerStack::new;
+        assert_eq!(new(1, SS_DISABLE, 1), Ok(HandlerStack::default()));
+        assert_eq!(new(0x10000, 0, 2047), Err(Errno::ENOMEM));
+        assert_eq!(new(0x10000, 3, 8192), Err(Errno::EINVAL));
+        assert_eq!(new(0x10000, 1 << 31, 8192), Err(Errno::EINVAL));
+        assert_eq!(new(0x10000, 0, u64::MAX), Err(Errno::EFAULT));
+        assert_eq!(new(1 << 47, 0, 8192), Err(Errno::EFAULT));
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub use lifecycle::{
 };
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};
-pub use signal::{Fault, prepare_user_return, return_from_signal};
+pub use signal::{Fault, prepare_user_return, return_from_signal, set_signal_stack, signal_stack};
 pub use wait::exit;
 pub use wait::{
     sleep_ms, sleep_until, sleep_until_interruptible, wait_event, wait_io, wake_all, wake_io,

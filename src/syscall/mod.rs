@@ -30,7 +30,7 @@ use crate::fs::inode::DeviceMapping;
 use crate::fs::terminal::Terminal;
 use crate::fs::vfs::Vfs;
 use crate::fs::{Errno, FileTable};
-use crate::process::{Job, signals::SignalAction};
+use crate::process::{Job, signal_frame::HandlerStack, signals::SignalAction};
 use crate::task::ProcessId;
 use alloc::string::String;
 // The model includes `uaccess.rs` at the crate root rather than under `mm`.
@@ -88,6 +88,11 @@ pub trait ProcessOps {
     fn signal_action(&self, signal: i32) -> SignalAction;
     fn set_signal_action(&self, signal: i32, action: SignalAction);
     fn signal_mask(&self) -> u64;
+    /// The stack for handlers, and the stack pointer of the caller.
+    fn signal_stack(&self) -> (HandlerStack, u64) {
+        (HandlerStack::default(), 0)
+    }
+    fn set_signal_stack(&self, _stack: HandlerStack) {}
     fn terminate_child(&self, _pid: u64) -> Result<(), Errno> {
         Err(Errno::EOPNOTSUPP)
     }
@@ -307,6 +312,7 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         BRK => Ok(memory::brk(context.process, a0)),
         RT_SIGACTION => signal::action(context, a0 as i32, a1, a2, a3),
         RT_SIGPROCMASK => signal::mask(context, a0 as i32, a1, a2, a3),
+        SIGALTSTACK => signal::stack(context, a0, a1),
         IOCTL => ioctl(context, a0, a1, a2),
         ACCESS if a1 <= 7 => path(context, a0).and_then(|name| {
             context
@@ -2012,7 +2018,7 @@ mod kernel {
     use crate::fs::Errno;
     use crate::mm::uaccess::KernelUserMemory;
     use crate::mm::user_memory;
-    use crate::process::Job;
+    use crate::process::{Job, signal_frame::HandlerStack};
     use crate::scheduler::PROCESSES;
     use crate::task::ProcessId;
 
@@ -2085,6 +2091,15 @@ mod kernel {
 
         fn set_signal_action(&self, signal: i32, action: SignalAction) {
             crate::scheduler::set_signal_action(signal, action);
+        }
+
+        fn signal_stack(&self) -> (HandlerStack, u64) {
+            let rsp = current_user_frame().map_or(0, |frame| frame.rsp);
+            (crate::scheduler::signal_stack(), rsp)
+        }
+
+        fn set_signal_stack(&self, stack: HandlerStack) {
+            crate::scheduler::set_signal_stack(stack);
         }
 
         fn terminate_child(&self, pid: u64) -> Result<(), Errno> {

@@ -95,6 +95,8 @@ pub struct TaskControlBlock {
     pub(crate) wait_resumes: bool,
     /// Per-thread directed pending signals (`tgkill`).
     pub pending_signals: u64,
+    /// Where handlers with `SA_ONSTACK` run (`sigaltstack`).
+    pub signal_stack: crate::process::signal_frame::HandlerStack,
     /// True while a CPU is actively executing on this task's kernel stack.
     /// Set under `SCHEDULER.lock()` when dispatched and cleared by assembly
     /// `finish_task_switch` immediately after `mov rsp, next_rsp`.
@@ -162,6 +164,7 @@ impl TaskControlBlock {
             wait_deadline: None,
             wait_resumes: false,
             pending_signals: 0,
+            signal_stack: Default::default(),
             on_cpu: AtomicBool::new(false),
             last_cpu: 0,
         }
