@@ -10,6 +10,8 @@ use super::queue::{
 };
 use super::{GET_DISPLAY_INFO, OK_DISPLAY_INFO, RESOURCE_ATTACH_BACKING, RESOURCE_UNREF, virgl};
 use crate::drivers::drm::abi::{self, read_i32, read_u32, read_u64, write_u32};
+use crate::drivers::drm::sync::Fence;
+use crate::drivers::drm::syncobj::{self, FenceSource, Progress, SyncFile, SyncObjects};
 use crate::drivers::drm::{self, RenderNode};
 use crate::drivers::pci::config::Address;
 use crate::fs::credentials::Permissions;
@@ -66,6 +68,9 @@ const MAX_BUFFER: u64 = MAX_MEMORY / 2;
 const MAX_PIECES: usize = 16384;
 const MAX_COMMANDS: usize = 512 * 1024;
 const MAX_HANDLES: usize = 16384;
+/// `VIRTGPU_EXECBUF_FENCE_FD_IN` and `_OUT`.
+const FENCE_IN: u32 = 1;
+const FENCE_OUT: u32 = 2;
 const WAIT_NS: u64 = 15_000_000_000;
 
 // Lower numbers belong to the kernel's own context and buffers.
@@ -118,6 +123,12 @@ pub(super) struct Device {
     /// Buffers can go away where nobody may sleep, so the worker buries them.
     dead: IrqSpinMutex<Vec<Dead>>,
     memory: AtomicU64,
+    progress: Arc<Progress>,
+}
+
+/// The host runs everything in order, so there is only one line of fences.
+fn fence(seq: u64) -> Fence {
+    Fence { gfx: seq, sdma: 0 }
 }
 
 static DEVICES: SpinMutex<Vec<Arc<Device>>> = SpinMutex::new(Vec::new());
@@ -137,6 +148,7 @@ impl Device {
             resources: IrqSpinMutex::new(Names::new(FIRST_RESOURCE)),
             dead: IrqSpinMutex::new(Vec::new()),
             memory: AtomicU64::new(0),
+            progress: Progress::new("virtio_gpu"),
         })
     }
 
@@ -273,6 +285,23 @@ impl Device {
     }
 }
 
+impl FenceSource for Device {
+    fn progress(&self) -> &Arc<Progress> {
+        &self.progress
+    }
+
+    fn refresh(&self) -> (Fence, bool) {
+        self.queue.drain();
+        let news = (fence(self.queue.completed()), self.queue.is_dead());
+        self.progress.publish(news.0, news.1);
+        news
+    }
+
+    fn interrupts(&self) -> u32 {
+        (self.queue.completed() as u32).wrapping_add(self.queue.is_dead().into())
+    }
+}
+
 impl RenderNode for Device {
     fn driver(&self) -> &'static str {
         "virtio_gpu"
@@ -293,6 +322,7 @@ impl RenderNode for Device {
             .cloned()
             .ok_or(Errno::ENODEV)?;
         Ok(Arc::new(Client {
+            syncobjs: SyncObjects::new(device.clone()),
             device,
             stat,
             context: SleepMutex::new(None),
@@ -427,6 +457,7 @@ struct Client {
     /// The context on the host. Programs that only look around need none.
     context: SleepMutex<Option<u32>>,
     buffers: SpinMutex<Handles>,
+    syncobjs: SyncObjects,
 }
 
 impl Drop for Client {
@@ -464,6 +495,7 @@ impl Client {
     fn ioctl_get_cap(&self, arg: u64, io: &dyn UserIo) -> FsResult<()> {
         let value = match read_u64(&drm::read::<16>(io, arg)?, 0) {
             abi::DRM_CAP_PRIME => abi::DRM_PRIME_CAP_IMPORT | abi::DRM_PRIME_CAP_EXPORT,
+            abi::DRM_CAP_SYNCOBJ | abi::DRM_CAP_SYNCOBJ_TIMELINE => 1,
             _ => 0,
         };
         io.write_user(arg + 8, &value.to_ne_bytes())
@@ -593,7 +625,8 @@ impl Client {
         let request = drm::read_grown::<64>(io, arg, request, 32)?;
         let length = read_u32(&request, 4) as usize;
         let count = read_u32(&request, 24) as usize;
-        if read_u32(&request, 0) != 0
+        let flags = read_u32(&request, 0);
+        if flags & !(FENCE_IN | FENCE_OUT) != 0
             || request[32..].iter().any(|&byte| byte != 0)
             || length > MAX_COMMANDS
             || count > MAX_HANDLES
@@ -609,7 +642,13 @@ impl Client {
                 .map(|&handle| known.get(u32::from_ne_bytes(handle)))
                 .collect::<FsResult<Vec<_>>>()?
         };
-        if length == 0 {
+        if flags & FENCE_IN != 0 {
+            // The host runs work in order, so all fences of this GPU that exist
+            // come before the new one.
+            SyncFile::open(io, &self.device.progress, read_i32(&request, 28))
+                .map_err(|_| Errno::EINVAL)?;
+        }
+        if length == 0 && flags & FENCE_OUT == 0 {
             return Ok(());
         }
         let context = self.context()?;
@@ -628,9 +667,14 @@ impl Client {
         let mut command = Command::new(SUBMIT_3D, context, &data);
         command.bulk = bulk;
         command.fenced = true;
-        let fence = self.device.submit(command)?;
+        let seq = self.device.submit(command)?;
         for buffer in &buffers {
-            buffer.used_by(fence);
+            buffer.used_by(seq);
+        }
+        if flags & FENCE_OUT != 0 {
+            let file = SyncFile::create(&self.device.progress, fence(seq));
+            let fd = io.insert_fd(file, true, true)?;
+            io.write_user(arg + 28, &fd.to_ne_bytes())?;
         }
         Ok(())
     }
@@ -722,6 +766,9 @@ impl Inode for Client {
     }
 
     fn ioctl_user(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<Option<u64>> {
+        if let Some(result) = self.syncobjs.ioctl(request, arg, io) {
+            return result.map(Some);
+        }
         let (number, size) = (request as u8, (request >> 16) as usize & 0x3fff);
         let sized = |expected: usize| {
             if size == expected {
@@ -732,7 +779,7 @@ impl Inode for Client {
         };
         match request {
             abi::DRM_IOCTL_VERSION => {
-                drm::version(arg, io, [0, 0, 0], b"virtio_gpu", b"0", b"virtio GPU")
+                drm::version(arg, io, [0, 1, 0], b"virtio_gpu", b"0", b"virtio GPU")
             }
             abi::DRM_IOCTL_GET_CAP => self.ioctl_get_cap(arg, io),
             // This is how libdrm asks for a master, which a render node never is.
@@ -839,6 +886,15 @@ impl Inode for DmaBufFile {
                 Ok(Some(0))
             }
             abi::DMA_BUF_SET_NAME_A | abi::DMA_BUF_SET_NAME_B => Ok(Some(0)),
+            abi::DMA_BUF_IOCTL_EXPORT_SYNC_FILE => {
+                let fence = || fence(self.buffer.last());
+                syncobj::export_sync_file(&self.buffer.device.progress, fence, arg, io).map(Some)
+            }
+            abi::DMA_BUF_IOCTL_IMPORT_SYNC_FILE => {
+                let fence = syncobj::import_sync_file(&self.buffer.device.progress, arg, io)?;
+                self.buffer.used_by(fence.gfx);
+                Ok(Some(0))
+            }
             _ => Err(Errno::ENOTTY),
         }
     }
@@ -888,8 +944,10 @@ fn worker() -> ! {
     let mut position = None;
     let mut ticks = 0;
     let mut reports = 0u32;
+    let mut reported = (Fence::DONE, false);
     loop {
-        queue.drain();
+        let (completed, _) = device.refresh();
+        device.progress.report(&mut reported);
         queue.reap();
         let buried = device.bury();
         if let Some((command, answer)) = queue.take_refused()
@@ -921,7 +979,8 @@ fn worker() -> ! {
         wait_io(|| {
             let work = (buried && !device.dead.lock().is_empty())
                 || (now.is_none() && queue.position().is_some())
-                || queue.has_garbage();
+                || queue.has_garbage()
+                || queue.completed() != completed.gfx;
             if work || (wait && crate::time::now_ns() >= tick) {
                 ControlFlow::Break(())
             } else {
