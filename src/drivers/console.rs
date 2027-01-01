@@ -30,12 +30,17 @@ pub enum ConsoleKind {
 
 struct ConsoleState {
     kind: ConsoleKind,
+    /// The firmware's screen, after [`attach_memory`].
+    #[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+    firmware: Option<(ConsoleKind, super::framebuffer::GopWriter)>,
     #[cfg(feature = "gpm")]
     mouse: super::text_mouse::TextMouse,
 }
 
 static CONSOLE_STATE: IrqSpinMutex<ConsoleState> = IrqSpinMutex::new(ConsoleState {
     kind: ConsoleKind::Vga,
+    #[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+    firmware: None,
     #[cfg(feature = "gpm")]
     mouse: super::text_mouse::TextMouse::new(),
 });
@@ -98,10 +103,40 @@ pub fn attach(info: crate::boot::boot_info::FramebufferInfo) -> bool {
             return false;
         }
         state.kind = ConsoleKind::Gop;
+        #[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+        {
+            state.firmware = None;
+        }
         GRAPHICS.store(false, Ordering::Release);
     }
     crate::klog::redraw_early_screen();
     true
+}
+
+/// Move the console to memory at `mapped`, which a driver copies to its screen
+/// when [`super::framebuffer::CHANGED`] is set. See [`attach`].
+#[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+pub fn attach_memory(info: crate::boot::boot_info::FramebufferInfo, mapped: u64) {
+    {
+        let mut state = CONSOLE_STATE.lock();
+        let mut writer = super::framebuffer::GopWriter::empty();
+        writer.init_at(info, mapped);
+        let firmware = core::mem::replace(&mut *GOP_WRITER.lock(), writer);
+        state.firmware = Some((state.kind, firmware));
+        state.kind = ConsoleKind::Gop;
+    }
+    crate::klog::redraw_early_screen();
+}
+
+/// Undo [`attach_memory`], as the firmware's screen is visible again.
+#[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+pub fn back_to_firmware() {
+    let mut state = CONSOLE_STATE.lock();
+    if let Some((kind, writer)) = state.firmware.take() {
+        state.kind = kind;
+        *GOP_WRITER.lock() = writer;
+        clear_locked(&mut state);
+    }
 }
 
 /// Active console dimensions `(rows, cols, x_pixels, y_pixels)`.

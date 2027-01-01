@@ -764,14 +764,21 @@ fn worker() -> ! {
         };
         let unused = {
             let state = controller.state.lock();
-            state.pending.is_empty() && state.outputs.iter().all(|output| output.owner.is_none())
+            state.pending.is_empty()
+                && state
+                    .outputs
+                    .iter()
+                    .all(|output| output.owner.is_none() && output.users == 0)
         };
+        let mut interval = 50_000_000;
         if submission.is_none()
             && unused
             && let Ok(driver) = backend.gpu()
         {
             // A driver that fails says so itself.
-            let _ = driver.show_console();
+            if driver.show_console() == Ok(true) {
+                interval = 16_000_000;
+            }
         }
         let completion = submission.map(|submission| {
             let result = if submission.generation == generation {
@@ -788,7 +795,7 @@ fn worker() -> ! {
                 submission.complete(&mut state, result);
             }
         }
-        next_probe = crate::time::now_ns().saturating_add(50_000_000);
+        next_probe = crate::time::now_ns().saturating_add(interval);
         crate::scheduler::wake_io();
     }
 }

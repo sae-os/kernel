@@ -5,6 +5,10 @@ use crate::drivers::vt::{Cell, CellAttrs, VtScreen};
 use crate::sync::SpinMutex;
 use core::fmt::{self, Write};
 use core::ptr::write_volatile;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Something was drawn, for a driver that has to copy it to its screen.
+pub static CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub struct GopWriter {
     mapped_base_addr: u64,
@@ -59,8 +63,13 @@ impl GopWriter {
     }
 
     pub fn init(&mut self, info: FramebufferInfo) {
-        self.mapped_base_addr =
-            crate::mm::paging::phys_to_virt(crate::mm::PhysAddr(info.base_addr)).0;
+        let physical = crate::mm::PhysAddr(info.base_addr);
+        self.init_at(info, crate::mm::paging::phys_to_virt(physical).0);
+    }
+
+    /// Draw on the memory at `mapped`.
+    pub fn init_at(&mut self, info: FramebufferInfo, mapped: u64) {
+        self.mapped_base_addr = mapped;
         self.width = info.width;
         self.height = info.height;
         self.stride = info.stride;
@@ -152,6 +161,7 @@ impl GopWriter {
             *copy = color;
         }
         unsafe { write_volatile((self.mapped_base_addr as *mut u32).add(index), color) };
+        CHANGED.store(true, Ordering::Release);
     }
 
     pub fn draw_char(&mut self, c: char, col: usize, row: usize, fg: u32, bg: u32) {

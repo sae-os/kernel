@@ -4,7 +4,7 @@
 //! UEFI: the GOP framebuffer the firmware set up (registered at boot)
 //! BIOS: QEMU's VGA through Bochs VBE (drivers/bochs_vbe.rs), switched to
 //!       its graphics mode when /dev/fb0 is first opened
-//! QEMU: an optional VirtIO GPU, a separate scanout from the boot console
+//! QEMU: an optional VirtIO GPU, which takes the console along if it has the VGA
 //! ```
 //!
 //! While the boot display's framebuffer is open, the console stops drawing
@@ -158,9 +158,10 @@ pub(crate) trait GpuDriver: Send {
     }
     fn apply(&mut self, updates: &[ScanoutUpdate<'_>], disabled: &[u32]) -> FsResult<()>;
     /// No program uses the outputs: show the text console, if it is on this
-    /// GPU.
-    fn show_console(&mut self) -> FsResult<()> {
-        Ok(())
+    /// GPU. Returns whether the driver has to copy what the console draws, so it
+    /// wants to be asked often.
+    fn show_console(&mut self) -> FsResult<bool> {
+        Ok(false)
     }
     fn destroy_scanout(&mut self, head: u32, handle: u32) -> FsResult<()>;
     fn release_scanout(&mut self, head: u32) -> FsResult<()>;
@@ -371,8 +372,29 @@ pub(crate) fn console_on_gpu() {
     DISPLAYS.lock().console_moved = true;
 }
 
+/// The console draws on the GPU that had the firmware's screen in `start..end`,
+/// where nobody sees it anymore.
+#[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+pub(crate) fn console_left(start: u64, end: u64) {
+    let mut registry = DISPLAYS.lock();
+    registry.displays.retain(|display| {
+        !(display.shares_console && (start..end).contains(&display.mode.physical))
+    });
+    registry.console_moved = true;
+}
+
+/// Whether the console is on a display that is known here. VGA text is not.
+#[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+pub(crate) fn has_console() -> bool {
+    let registry = DISPLAYS.lock();
+    registry.console_moved || registry.displays.iter().any(|d| d.shares_console)
+}
+
 /// The firmware's screen, if it is in `start..end`.
-#[cfg(all(feature = "amdgpu", feature = "iommu"))]
+#[cfg(any(
+    all(feature = "virtio-gpu", feature = "framebuffer"),
+    all(feature = "amdgpu", feature = "iommu")
+))]
 pub(crate) fn console_inside(start: u64, end: u64) -> bool {
     DISPLAYS
         .lock()
@@ -987,6 +1009,8 @@ impl Drop for FbHandle {
 pub fn reclaim_for_panic() {
     #[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
     crate::drivers::gpu::amdgpu::show_console_for_panic();
+    #[cfg(all(feature = "virtio-gpu", feature = "framebuffer"))]
+    crate::drivers::virtio_gpu::show_console_for_panic();
     if let Some(registry) = DISPLAYS.try_lock()
         && let Some(console) = registry.displays.iter().find(|entry| entry.shares_console)
         && let Some(mut state) = console.controller.state.try_lock()

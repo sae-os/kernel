@@ -246,7 +246,10 @@ pub fn start_early_screen() {
 }
 
 /// The console moved to an empty screen: draw the log again.
-#[cfg(all(feature = "amdgpu", feature = "iommu", feature = "framebuffer"))]
+#[cfg(all(
+    feature = "framebuffer",
+    any(feature = "virtio-gpu", all(feature = "amdgpu", feature = "iommu"))
+))]
 pub fn redraw_early_screen() {
     *SCREEN.lock() = LOG.lock().oldest();
     draw_directly();

@@ -11,15 +11,21 @@ mod virgl;
 #[cfg(feature = "virtio-gpu-virgl")]
 use super::drm::abi;
 use super::fb::{self, GpuDriver, Mode, PixelOrder, Rect, ScanoutUpdate};
+#[cfg(feature = "framebuffer")]
+use super::pci::device::Bar;
 use super::pci::device::PciDevice;
 use super::virtio_pci::{Transport, read, write};
 #[cfg(feature = "virtio-gpu-virgl")]
 use crate::fs::Inode;
 use crate::fs::{Errno, FsResult};
 use crate::mm::dma::{DmaBuffer, DmaConstraints};
+#[cfg(feature = "framebuffer")]
+use crate::sync::IrqSpinMutex;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(feature = "framebuffer")]
+use core::sync::atomic::Ordering;
 use protocol::Response;
 use queue::ControlQueue;
 
@@ -40,6 +46,8 @@ const MAX_SCANOUTS: u32 = 16;
 // ID 2 is reserved for the kernel's VirGL smoke test.
 const FIRST_NATIVE_RESOURCE: u32 = 3;
 const B8G8R8X8_UNORM: u32 = 2;
+/// What the text console draws on.
+const CONSOLE_RESOURCE: u32 = 0xffff;
 const MAX_PIXELS: usize = 4096 * 4096;
 
 /// Display commands. They have no fence: the device answers once it ran them.
@@ -172,8 +180,8 @@ impl LegacyScanout {
     fn new(
         transport: Transport,
         head: u32,
-        width: usize,
-        height: usize,
+        id: u32,
+        (width, height): (usize, usize),
     ) -> Result<Self, &'static str> {
         let size = width * height * 4;
         let staging = DmaBuffer::new_scatter(size, DmaConstraints::BELOW_4G)
@@ -190,7 +198,6 @@ impl LegacyScanout {
             order: PixelOrder::Bgrx,
             write_combining: false,
         };
-        let id = if head == 0 { 1 } else { head + 2 };
         Ok(Self {
             head,
             id,
@@ -251,6 +258,8 @@ struct ScanoutResource {
 struct Gpu {
     control: Option<Arc<ControlQueue>>,
     legacy: Vec<LegacyScanout>,
+    /// The text console, if it was on the VGA of this adapter.
+    console: Option<LegacyScanout>,
     native: Vec<ScanoutResource>,
     disabled: u32,
     active_resources: [u32; MAX_SCANOUTS as usize],
@@ -283,6 +292,7 @@ impl Gpu {
             events_read: 0,
             events_clear: 0,
             legacy: Vec::new(),
+            console: None,
             native: Vec::new(),
             disabled: 0,
             active_resources: [0; MAX_SCANOUTS as usize],
@@ -306,21 +316,25 @@ impl Gpu {
         gpu.host = queue.scanouts(gpu.scanout_count)?;
         for head in 0..gpu.scanout_count {
             let (width, height) = gpu.host[head as usize].unwrap_or((1024, 768));
-            gpu.legacy.push(LegacyScanout::new(
-                transport,
-                head,
-                width as usize,
-                height as usize,
-            )?);
+            let size = (width as usize, height as usize);
+            let id = if head == 0 { 1 } else { head + 2 };
+            gpu.legacy
+                .push(LegacyScanout::new(transport, head, id, size)?);
+            if head == 0 && console_screen(device).is_some() {
+                let console = LegacyScanout::new(transport, head, CONSOLE_RESOURCE, size)?;
+                gpu.console = Some(console);
+            }
         }
-        for output in &mut gpu.legacy {
+        for output in gpu.legacy.iter_mut().chain(&mut gpu.console) {
             queue.create_2d(
                 output.id,
                 output.mode.width as u32,
                 output.mode.height as u32,
                 output.backing.as_ref().unwrap(),
             )?;
-            if gpu.host[output.head as usize].is_some() {
+            // The firmware's picture stays until the console can be shown.
+            let firmware = output.head == 0 && console_screen(device).is_some();
+            if gpu.host[output.head as usize].is_some() && !firmware {
                 output.restore(queue)?;
                 gpu.active_resources[output.head as usize] = output.id;
                 output.submit(queue, output.rect())?;
@@ -486,8 +500,9 @@ impl Gpu {
         }
         if self.host[head as usize].is_some() {
             let legacy = self
-                .legacy
+                .console
                 .iter()
+                .chain(&self.legacy)
                 .find(|output| output.head == head)
                 .unwrap();
             legacy.restore(queue)?;
@@ -532,7 +547,13 @@ impl Gpu {
         } else {
             self.native.clear();
         }
-        for output in &mut self.legacy {
+        #[cfg(feature = "framebuffer")]
+        if self.console.is_some() && stopped {
+            // The reset turned the adapter into a VGA card again.
+            *VGA.lock() = None;
+            super::console::back_to_firmware();
+        }
+        for output in self.legacy.iter_mut().chain(&mut self.console) {
             let backing = output.backing.take();
             if !stopped {
                 core::mem::forget(backing);
@@ -624,7 +645,8 @@ impl GpuDriver for Gpu {
             .iter()
             .enumerate()
             .fold(0, |mask, (head, resource)| {
-                mask | (u32::from(*resource != 0) << head)
+                let used = *resource != 0 && *resource != CONSOLE_RESOURCE;
+                mask | (u32::from(used) << head)
             })
     }
 
@@ -682,6 +704,29 @@ impl GpuDriver for Gpu {
         self.finish_runtime(result)
     }
 
+    #[cfg(feature = "framebuffer")]
+    fn show_console(&mut self) -> FsResult<bool> {
+        let (Some(console), Some(queue)) = (&mut self.console, self.control.clone()) else {
+            return Ok(false);
+        };
+        if queue.is_dead() || self.host[0].is_none() {
+            return Ok(false);
+        }
+        let active = self.active_resources[0] == CONSOLE_RESOURCE;
+        // Cleared first: what is drawn during the copy comes with the next one.
+        if !super::framebuffer::CHANGED.swap(false, Ordering::AcqRel) && active {
+            return Ok(true);
+        }
+        let result = console.submit(&queue, console.rect()).and_then(|()| {
+            if !active {
+                console.restore(&queue)?;
+                self.active_resources[0] = CONSOLE_RESOURCE;
+            }
+            Ok(())
+        });
+        self.finish_runtime(result).map(|()| true)
+    }
+
     fn destroy_scanout(&mut self, head: u32, handle: u32) -> FsResult<()> {
         let queue = self.control.clone().ok_or(Errno::EIO)?;
         if let Some(index) = self
@@ -734,10 +779,68 @@ pub fn matches(device: &PciDevice) -> bool {
     device.vendor == 0x1af4
         && device.device_id == 0x1050
         && device.class == 0x03
-        && device.subclass == 0x80
+        // One with VGA has the text console, which can only move to pixels.
+        && (device.subclass == 0x80 || cfg!(feature = "framebuffer") && device.subclass == 0)
+}
+
+/// Where the firmware's screen can be, if the text console is on this adapter.
+#[cfg(feature = "framebuffer")]
+fn console_screen(device: &PciDevice) -> Option<core::ops::Range<u64>> {
+    let Some(Bar::Memory { address, size, .. }) = device.bars[0] else {
+        return None;
+    };
+    let end = address.checked_add(size)?;
+    // Without a framebuffer the console is VGA text.
+    (device.subclass == 0 && (fb::console_inside(address, end) || !fb::has_console()))
+        .then_some(address..end)
+}
+
+#[cfg(not(feature = "framebuffer"))]
+fn console_screen(_device: &PciDevice) -> Option<core::ops::Range<u64>> {
+    None
+}
+
+/// The adapter that the text console is on.
+#[cfg(feature = "framebuffer")]
+static VGA: IrqSpinMutex<Option<Transport>> = IrqSpinMutex::new(None);
+
+/// Move the text console from the VGA of the adapter to its first scanout.
+#[cfg(feature = "framebuffer")]
+fn move_console(screen: core::ops::Range<u64>, transport: Transport, mode: Mode) {
+    use crate::boot::boot_info::{FramebufferInfo, PixelFormat};
+    fb::console_left(screen.start, screen.end);
+    *VGA.lock() = Some(transport);
+    let info = FramebufferInfo {
+        firmware_gop: false,
+        base_addr: mode.physical,
+        size: mode.size(),
+        width: mode.width,
+        height: mode.height,
+        stride: mode.width,
+        pixel_format: PixelFormat::Bgr,
+    };
+    super::console::attach_memory(info, mode.mapped);
+    crate::kinfo!("virtio-gpu: text console on {}x{}", mode.width, mode.height);
+}
+
+/// The fatal path: a reset turns the adapter into a VGA card again. That needs
+/// no request, which could wait for a lock or for memory.
+#[cfg(feature = "framebuffer")]
+pub fn show_console_for_panic() {
+    if let Some(transport) = VGA.try_lock().and_then(|mut vga| vga.take())
+        && transport.stop()
+    {
+        super::console::back_to_firmware();
+    }
 }
 
 pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
+    #[cfg(feature = "framebuffer")]
+    let screen = console_screen(device);
+    #[cfg(feature = "framebuffer")]
+    if screen.is_some() && crate::cmdline::params().get("saeos.console") == Some("boot") {
+        return Err("the text console stays on this adapter");
+    }
     let gpu = Gpu::initialize(device)?;
     #[cfg(feature = "user-test")]
     let gpu = {
@@ -780,6 +883,10 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         })
         .collect();
     let host = gpu.host;
+    #[cfg(feature = "framebuffer")]
+    let console = screen
+        .zip(gpu.control.as_ref().map(|queue| queue.transport))
+        .zip(gpu.console.as_ref().map(|console| console.mode));
     #[cfg(feature = "virtio-gpu-virgl")]
     let render = gpu.render.clone();
     let registered = fb::register_gpu(
@@ -792,6 +899,10 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
     );
     if !registered {
         return Err("duplicate VirtIO GPU display");
+    }
+    #[cfg(feature = "framebuffer")]
+    if let Some(((screen, transport), mode)) = console {
+        move_console(screen, transport, mode);
     }
     #[cfg(feature = "virtio-gpu-virgl")]
     if let Some(render) = render {

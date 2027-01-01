@@ -2796,16 +2796,16 @@ impl fb::GpuDriver for DesktopOutput {
         Ok(())
     }
 
-    fn show_console(&mut self) -> FsResult<()> {
+    fn show_console(&mut self) -> FsResult<bool> {
         let Some(target) = self.console else {
-            return Ok(());
+            return Ok(false);
         };
         if self.failed || self.console_shown || self.mode.is_none() || self.link.unstable() {
-            return Ok(());
+            return Ok(false);
         }
         self.draw_console(target).map_err(|e| self.fail(e))?;
         crate::kinfo!("amdgpu: text console on HDMI");
-        Ok(())
+        Ok(false)
     }
 
     fn apply(&mut self, updates: &[fb::ScanoutUpdate<'_>], disabled: &[u32]) -> FsResult<()> {

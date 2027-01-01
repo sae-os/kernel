@@ -97,7 +97,7 @@ name = "VirtIO GPU 2D"
 type = "bool"
 default = false
 feature = "virtio-gpu"
-help = "Use a modern non-VGA VirtIO GPU PCI device for /dev/fb0 on a separate QEMU output."
+help = "Use a modern VirtIO GPU PCI device for /dev/fb0. The text console moves along if it was on the VGA of this device, which needs the framebuffer option."
 
 [[option]]
 id = "virtio_gpu_virgl"
