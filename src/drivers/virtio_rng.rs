@@ -180,7 +180,10 @@ mod tests {
         config::{Address, ConfigSpace},
         device::{Bar, PciDevice},
     };
-    use crate::virtio_pci::{CAP_COMMON, CAP_NOTIFY, CAP_VENDOR, layout, notification_offset};
+    use crate::virtio_pci::{
+        CAP_COMMON, CAP_NOTIFY, CAP_SHARED_MEMORY, CAP_VENDOR, SharedMemory, layout,
+        notification_offset, shared_memory,
+    };
     use alloc::vec;
 
     struct Config([u8; 256]);
@@ -254,6 +257,49 @@ mod tests {
         device.capabilities.pop();
         device.capabilities.push((CAP_VENDOR, 0xff));
         assert!(layout(&config, &device).is_err());
+    }
+
+    #[test]
+    fn shared_memory_beyond_4_gib() {
+        let (mut config, mut device) = fixture();
+        const SIZE: u64 = 8 << 30;
+        device.bars[2] = Some(Bar::Memory {
+            address: SIZE,
+            size: SIZE,
+            prefetchable: true,
+            wide: true,
+        });
+        device.capabilities.push((CAP_VENDOR, 0x80));
+        // Length, type, BAR, ID; then offset and length with their upper halves.
+        config.0[0x82..0x86].copy_from_slice(&[24, CAP_SHARED_MEMORY, 2, 1]);
+        config.0[0x89] = 0x10;
+        config.0[0x90] = 1;
+        config.0[0x94] = 1;
+        assert!(layout(&config, &device).is_ok());
+        assert_eq!(shared_memory(&config, &device, 0), Ok(None));
+        let found = SharedMemory {
+            address: SIZE + (1 << 32) + 0x1000,
+            length: 1 << 32,
+        };
+        // It ends after the BAR.
+        assert!(shared_memory(&config, &device, 1).is_err());
+        config.0[0x89] = 0;
+        let found = SharedMemory {
+            address: found.address - 0x1000,
+            ..found
+        };
+        assert_eq!(shared_memory(&config, &device, 1), Ok(Some(found)));
+        config.0[0x89] = 0x08;
+        assert!(shared_memory(&config, &device, 1).is_err());
+        config.0[0x89] = 0;
+        config.0[0x94] = 0;
+        assert!(shared_memory(&config, &device, 1).is_err());
+        config.0[0x94] = 1;
+        config.0[0x82] = 16;
+        assert!(shared_memory(&config, &device, 1).is_err());
+        config.0[0x82] = 24;
+        device.capabilities.push((CAP_VENDOR, 0x80));
+        assert!(shared_memory(&config, &device, 1).is_err());
     }
 
     #[test]

@@ -4,7 +4,12 @@
 //! guest memory, which the host copies from and to only if a client asks for it.
 //! Commands run in order, so most of them need no answer. A fence tells when the
 //! GPU of the host finished everything before it.
+//!
+//! If QEMU is told to offer it, the same node serves Mesa's Vulkan driver, Venus.
+//! It writes its commands to memory of the host, which `blob.rs` is about.
 
+use super::blob::{Cache, HostMemory, Part, Share};
+use super::protocol::Response;
 use super::queue::{
     Answer, Command, ControlQueue, DISPLAY_RESERVE, SendError, TICK_NS, alloc_pieces,
 };
@@ -36,6 +41,10 @@ const RESOURCE_CREATE_3D: u32 = 0x0204;
 const TRANSFER_TO_HOST_3D: u32 = 0x0205;
 const TRANSFER_FROM_HOST_3D: u32 = 0x0206;
 const SUBMIT_3D: u32 = 0x0207;
+const RESOURCE_CREATE_BLOB: u32 = 0x010c;
+const RESOURCE_MAP_BLOB: u32 = 0x0208;
+const RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+const OK_MAP_INFO: Response = Response::new(0x1106, 8);
 
 // Linux's virtgpu_drm.h. The numbers follow DRM_COMMAND_BASE.
 const VIRTGPU_MAP: u8 = 0x41;
@@ -47,12 +56,23 @@ const VIRTGPU_TRANSFER_FROM_HOST: u8 = 0x46;
 const VIRTGPU_TRANSFER_TO_HOST: u8 = 0x47;
 const VIRTGPU_WAIT: u8 = 0x48;
 const VIRTGPU_GET_CAPS: u8 = 0x49;
+const VIRTGPU_RESOURCE_CREATE_BLOB: u8 = 0x4a;
+const VIRTGPU_CONTEXT_INIT: u8 = 0x4b;
 const PARAM_3D_FEATURES: u64 = 1;
 const PARAM_CAPSET_QUERY_FIX: u64 = 2;
-/// Blobs, host memory, sharing between devices, and context types.
-const PARAMS_UNSUPPORTED: core::ops::RangeInclusive<u64> = 3..=6;
+const PARAM_RESOURCE_BLOB: u64 = 3;
+const PARAM_HOST_VISIBLE: u64 = 4;
+const PARAM_CROSS_DEVICE: u64 = 5;
+const PARAM_CONTEXT_INIT: u64 = 6;
 const PARAM_SUPPORTED_CAPSETS: u64 = 7;
 const WAIT_NOWAIT: u32 = 1;
+const CONTEXT_PARAM_CAPSET_ID: u64 = 1;
+const CONTEXT_PARAM_NUM_RINGS: u64 = 2;
+const CONTEXT_PARAM_POLL_RINGS_MASK: u64 = 3;
+const MAX_RINGS: u64 = 64;
+const BLOB_MEM_HOST3D: u32 = 2;
+const BLOB_MAPPABLE: u32 = 1;
+const BLOB_SHAREABLE: u32 = 2;
 
 // From virglrenderer's virgl_hw.h.
 const TEXTURE_2D: u32 = 2;
@@ -107,7 +127,8 @@ impl Names {
 /// What the host must forget.
 enum Dead {
     Context(u32),
-    Buffer(u32, Vec<DmaBuffer>),
+    /// Its guest memory, and its part of the window for host memory.
+    Buffer(u32, Vec<DmaBuffer>, Option<Part>),
 }
 
 /// Answers about capability sets, by ID and version.
@@ -123,6 +144,7 @@ pub(super) struct Device {
     /// Buffers can go away where nobody may sleep, so the worker buries them.
     dead: IrqSpinMutex<Vec<Dead>>,
     memory: AtomicU64,
+    host: Option<HostMemory>,
     progress: Arc<Progress>,
 }
 
@@ -140,6 +162,7 @@ impl Device {
         capsets: Vec<virgl::Capset>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            host: queue.host_memory.map(HostMemory::new),
             queue,
             address,
             capsets,
@@ -161,6 +184,17 @@ impl Device {
         self.queue.submit(command).map_err(|error| match error {
             SendError::Memory => Errno::ENOMEM,
             SendError::Device => Errno::EIO,
+        })
+    }
+
+    /// Send a command and wait for the answer.
+    fn ask(&self, command: Command<'_>) -> FsResult<Vec<u8>> {
+        self.queue.ask(command, DISPLAY_RESERVE).map_err(|_| {
+            if self.queue.is_dead() {
+                Errno::EIO
+            } else {
+                Errno::EINVAL
+            }
         })
     }
 
@@ -230,9 +264,55 @@ impl Device {
             })
     }
 
+    /// A part of the window for host memory.
+    fn take_part(&self, host: &HostMemory, length: u64) -> FsResult<Part> {
+        let deadline = crate::time::now_ns().saturating_add(1_000_000_000);
+        loop {
+            if let Some(part) = host.take(length) {
+                return Ok(part);
+            }
+            // Closed buffers may still have theirs, until the host answers.
+            self.bury();
+            if !host.is_returning() || self.queue.is_dead() || crate::time::now_ns() >= deadline {
+                return host.take(length).ok_or(Errno::ENOMEM);
+            }
+            let tick = crate::time::now_ns().saturating_add(TICK_NS);
+            wait_io(|| {
+                self.queue.drain();
+                if host.has_answers() || crate::time::now_ns() >= tick {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(Some(tick))
+                }
+            });
+            host.reclaim();
+        }
+    }
+
     fn bury_later(&self, dead: Dead) {
+        if let (Dead::Buffer(.., Some(_)), Some(host)) = (&dead, &self.host) {
+            host.retire();
+        }
         self.dead.lock().push(dead);
         wake_io();
+    }
+
+    /// Ask the host to stop showing its memory. Returns whether it got the command.
+    fn hide(&self, dead: &mut Dead) -> bool {
+        if let (Dead::Buffer(name, _, place), Some(host)) = (dead, &self.host)
+            && let Some(part) = *place
+        {
+            let data = [*name, 0];
+            let answer = Arc::new(Answer::new(false));
+            let mut command = Command::new(RESOURCE_UNMAP_BLOB, 0, &data);
+            command.answer = Some(answer.clone());
+            if self.queue.submit(command).is_err() {
+                return false;
+            }
+            host.leave(answer, part);
+            *place = None;
+        }
+        true
     }
 
     /// Tell the host about everything that is gone. Returns whether it worked.
@@ -248,13 +328,17 @@ impl Device {
                 }
                 continue;
             }
+            if !self.hide(&mut dead) {
+                self.dead.lock().push(dead);
+                return false;
+            }
             let (resource, context);
             let mut command = match &mut dead {
                 Dead::Context(name) => {
                     context = *name;
                     Command::new(CTX_DESTROY, context, &[])
                 }
-                Dead::Buffer(name, pages) => {
+                Dead::Buffer(name, pages, _) => {
                     resource = [*name, 0];
                     let mut command = Command::new(RESOURCE_UNREF, 0, &resource);
                     command.retired = core::mem::take(pages);
@@ -267,11 +351,11 @@ impl Device {
                     self.memory.fetch_sub(bytes as u64, Ordering::Relaxed);
                     match dead {
                         Dead::Context(name) => self.contexts.lock().used.remove(&name),
-                        Dead::Buffer(name, _) => self.resources.lock().used.remove(&name),
+                        Dead::Buffer(name, ..) => self.resources.lock().used.remove(&name),
                     };
                 }
                 Err(error) => {
-                    if let Dead::Buffer(_, pages) = &mut dead {
+                    if let Dead::Buffer(_, pages, _) = &mut dead {
                         *pages = core::mem::take(&mut command.retired);
                     }
                     self.dead.lock().push(dead);
@@ -327,12 +411,13 @@ impl RenderNode for Device {
             stat,
             context: SleepMutex::new(None),
             buffers: SpinMutex::new(Handles::default()),
+            hosted: Arc::new(AtomicU64::new(0)),
         }))
     }
 }
 
 /// What a client asked for when it created a buffer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Shape {
     target: u32,
     format: u32,
@@ -341,12 +426,20 @@ struct Shape {
     height: u32,
 }
 
+/// A buffer in memory of the host.
+struct Blob {
+    /// Where programs can map it.
+    place: Option<(Part, Cache)>,
+    _share: Share,
+}
+
 pub(super) struct Buffer {
     device: Arc<Device>,
     pub(super) resource: u32,
     size: u64,
     shape: Shape,
     pages: Vec<DmaBuffer>,
+    blob: Option<Blob>,
     created: Arc<Answer>,
     /// The newest command that uses it.
     last: AtomicU64,
@@ -373,6 +466,11 @@ impl Buffer {
             || offset.checked_add(length).is_none_or(|end| end > self.size)
         {
             return Err(Errno::EINVAL);
+        }
+        if let Some(blob) = &self.blob {
+            let (part, cache) = blob.place.ok_or(Errno::EINVAL)?;
+            let host = self.device.host.as_ref().ok_or(Errno::EINVAL)?;
+            return Ok(host.mapping(part, cache, offset, self.clone()));
         }
         let pages = (length / PAGE) as usize;
         let mut frames = Vec::new();
@@ -401,7 +499,10 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         let pages = core::mem::take(&mut self.pages);
-        self.device.bury_later(Dead::Buffer(self.resource, pages));
+        let place = self.blob.as_ref().and_then(|blob| blob.place);
+        let part = place.map(|(part, _)| part);
+        self.device
+            .bury_later(Dead::Buffer(self.resource, pages, part));
     }
 }
 
@@ -457,6 +558,8 @@ struct Client {
     /// The context on the host. Programs that only look around need none.
     context: SleepMutex<Option<u32>>,
     buffers: SpinMutex<Handles>,
+    /// How much memory of the host it has.
+    hosted: Arc<AtomicU64>,
     syncobjs: SyncObjects,
 }
 
@@ -474,18 +577,66 @@ impl Client {
         if let Some(context) = *context {
             return Ok(context);
         }
+        let name = self.create_context(0)?;
+        *context = Some(name);
+        Ok(name)
+    }
+
+    /// `kind` is a capability set, or zero for the one of OpenGL.
+    fn create_context(&self, kind: u32) -> FsResult<u32> {
         let name = self.device.contexts.lock().take();
         let mut data = [0; 18];
         data[0] = 5;
+        data[1] = kind;
         data[2] = u32::from_le_bytes(*b"saeo");
         data[3] = u32::from_le_bytes(*b"s\0\0\0");
-        let created = self.device.submit(Command::new(CTX_CREATE, name, &data));
+        let command = Command::new(CTX_CREATE, name, &data);
+        let created = if kind == 0 {
+            self.device.submit(command).map(|_| ())
+        } else {
+            self.device.ask(command).map(|_| ())
+        };
         if let Err(error) = created {
             self.device.contexts.lock().used.remove(&name);
             return Err(error);
         }
-        *context = Some(name);
         Ok(name)
+    }
+
+    fn ioctl_context_init(&self, arg: u64, io: &dyn UserIo) -> FsResult<()> {
+        // struct drm_virtgpu_context_init: num_params@0, pad@4, pointer@8
+        // struct drm_virtgpu_context_set_param: param@0, value@8
+        let request = drm::read::<16>(io, arg)?;
+        let count = read_u32(&request, 0) as usize;
+        let mut params = [[0u8; 16]; 3];
+        if self.device.host.is_none() || count > params.len() || read_u32(&request, 4) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let params = &mut params[..count];
+        io.read_user(read_u64(&request, 8), params.as_flattened_mut())?;
+        let (mut kind, mut rings) = (None, None);
+        for param in params {
+            let value = read_u64(param, 8);
+            let (slot, valid) = match read_u64(param, 0) {
+                CONTEXT_PARAM_CAPSET_ID => {
+                    let mut known = self.device.capsets.iter();
+                    (&mut kind, known.any(|capset| u64::from(capset.id) == value))
+                }
+                CONTEXT_PARAM_NUM_RINGS => (&mut rings, value <= MAX_RINGS),
+                // Fences of these rings would become events of the file.
+                CONTEXT_PARAM_POLL_RINGS_MASK if value == 0 => continue,
+                _ => return Err(Errno::EINVAL),
+            };
+            if !valid || slot.replace(value as u32).is_some() {
+                return Err(Errno::EINVAL);
+            }
+        }
+        let mut context = self.context.lock();
+        if context.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        *context = Some(self.create_context(kind.unwrap_or(0))?);
+        Ok(())
     }
 
     fn buffer(&self, handle: u32) -> FsResult<Arc<Buffer>> {
@@ -506,7 +657,10 @@ impl Client {
         let request = drm::read::<16>(io, arg)?;
         let value = match read_u64(&request, 0) {
             PARAM_3D_FEATURES | PARAM_CAPSET_QUERY_FIX => 1,
-            param if PARAMS_UNSUPPORTED.contains(&param) => 0,
+            PARAM_RESOURCE_BLOB | PARAM_HOST_VISIBLE | PARAM_CONTEXT_INIT => {
+                self.device.host.is_some().into()
+            }
+            PARAM_CROSS_DEVICE => 0,
             PARAM_SUPPORTED_CAPSETS => self
                 .device
                 .capsets
@@ -567,6 +721,7 @@ impl Client {
                 height: words[5],
             },
             pages,
+            blob: None,
             created: Arc::new(Answer::new(false)),
             last: AtomicU64::new(0),
         });
@@ -592,13 +747,106 @@ impl Client {
         buffer.used_by(device.submit(attach)?);
         device.submit(Command::new(CTX_ATTACH_RESOURCE, context, &[resource, 0]))?;
 
-        let handle = self.buffers.lock().add(buffer);
+        self.add_buffer(buffer, arg + 40, io)
+    }
+
+    /// Tell a program the handle of a new buffer, and its name on the host.
+    fn add_buffer(&self, buffer: Arc<Buffer>, arg: u64, io: &dyn UserIo) -> FsResult<()> {
         let mut names = [0; 8];
+        write_u32(&mut names, 4, buffer.resource);
+        let handle = self.buffers.lock().add(buffer);
         write_u32(&mut names, 0, handle);
-        write_u32(&mut names, 4, resource);
-        io.write_user(arg + 40, &names).inspect_err(|_| {
+        io.write_user(arg, &names).inspect_err(|_| {
             let _ = self.close(handle);
         })
+    }
+
+    fn ioctl_resource_create_blob(&self, arg: u64, io: &dyn UserIo) -> FsResult<()> {
+        // struct drm_virtgpu_resource_create_blob: blob_mem@0, blob_flags@4,
+        // bo_handle@8, res_handle@12, size@16, pad@24, cmd_size@28, cmd@32, blob_id@40
+        let request = drm::read::<48>(io, arg)?;
+        let device = &self.device;
+        let host = device.host.as_ref().ok_or(Errno::EINVAL)?;
+        let (kind, flags) = (read_u32(&request, 0), read_u32(&request, 4));
+        let size = read_u64(&request, 16);
+        let length = read_u32(&request, 28) as usize;
+        if kind != BLOB_MEM_HOST3D
+            || flags & !(BLOB_MAPPABLE | BLOB_SHAREABLE) != 0
+            || size == 0
+            || !size.is_multiple_of(PAGE)
+            || !length.is_multiple_of(4)
+            || length > MAX_COMMANDS
+        {
+            return Err(Errno::EINVAL);
+        }
+        // This also keeps offsets of mappings below 4 GiB.
+        if size > u64::from(u32::MAX) {
+            return Err(Errno::ENOMEM);
+        }
+        let share = Share::take(&self.hosted, size, host.share()).ok_or(Errno::ENOMEM)?;
+        let context = self.context()?;
+        if length != 0 {
+            // The commands make what the blob stands for.
+            let data = [length as u32, 0];
+            let mut command = Command::new(SUBMIT_3D, context, &data);
+            command.bulk = self.commands(read_u64(&request, 32), length, io)?;
+            command.fenced = true;
+            device.submit(command)?;
+        }
+        let part = if flags & BLOB_MAPPABLE != 0 {
+            Some(device.take_part(host, size)?)
+        } else {
+            None
+        };
+
+        let resource = device.resources.lock().take();
+        let id = read_u64(&request, 40);
+        let data = [
+            resource,
+            kind,
+            flags,
+            0,
+            id as u32,
+            (id >> 32) as u32,
+            size as u32,
+            (size >> 32) as u32,
+        ];
+        let created = device.ask(Command::new(RESOURCE_CREATE_BLOB, context, &data));
+        if let Err(error) = created {
+            device.resources.lock().used.remove(&resource);
+            if let Some(part) = part {
+                host.give(part);
+            }
+            return Err(error);
+        }
+        let forget = || device.bury_later(Dead::Buffer(resource, Vec::new(), part));
+        let data = [resource, 0];
+        device
+            .submit(Command::new(CTX_ATTACH_RESOURCE, context, &data))
+            .inspect_err(|_| forget())?;
+        let mut place = None;
+        if let Some(part) = part {
+            let at = part.start;
+            let data = [resource, 0, at as u32, (at >> 32) as u32];
+            let mut command = Command::new(RESOURCE_MAP_BLOB, 0, &data);
+            command.response = OK_MAP_INFO;
+            let answer = device.ask(command).inspect_err(|_| forget())?;
+            place = Some((part, Cache::from_host(read_u32(&answer, 0))));
+        }
+        let buffer = Arc::new(Buffer {
+            device: device.clone(),
+            resource,
+            size,
+            shape: Shape::default(),
+            pages: Vec::new(),
+            blob: Some(Blob {
+                place,
+                _share: share,
+            }),
+            created: Arc::new(Answer::new(false)),
+            last: AtomicU64::new(0),
+        });
+        self.add_buffer(buffer, arg + 8, io)
     }
 
     fn ioctl_resource_info(&self, arg: u64, io: &dyn UserIo) -> FsResult<()> {
@@ -607,7 +855,8 @@ impl Client {
         let buffer = self.buffer(read_u32(&reply, 0))?;
         write_u32(&mut reply, 4, buffer.resource);
         write_u32(&mut reply, 8, buffer.size as u32);
-        write_u32(&mut reply, 12, 0);
+        let kind = buffer.blob.as_ref().map_or(0, |_| BLOB_MEM_HOST3D);
+        write_u32(&mut reply, 12, kind);
         io.write_user(arg, &reply)
     }
 
@@ -617,6 +866,20 @@ impl Client {
         self.buffer(handle)?;
         // The upper half of an offset is the handle.
         io.write_user(arg, &(u64::from(handle) << 32).to_ne_bytes())
+    }
+
+    /// Copy commands to memory that the host can read.
+    fn commands(&self, from: u64, length: usize, io: &dyn UserIo) -> FsResult<Vec<DmaBuffer>> {
+        let transport = self.device.queue.transport;
+        let mut bulk = alloc_pieces(transport, length, 16 * 1024).ok_or(Errno::ENOMEM)?;
+        let mut done = 0;
+        for piece in &mut bulk {
+            let part = (length - done).min(piece.len());
+            let from = from.checked_add(done as u64).ok_or(Errno::EFAULT)?;
+            io.read_user(from, &mut piece.as_mut_slice()[..part])?;
+            done += part;
+        }
+        Ok(bulk)
     }
 
     fn ioctl_execbuffer(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<()> {
@@ -652,17 +915,7 @@ impl Client {
             return Ok(());
         }
         let context = self.context()?;
-        let transport = self.device.queue.transport;
-        let mut bulk = alloc_pieces(transport, length, 16 * 1024).ok_or(Errno::ENOMEM)?;
-        let mut done = 0;
-        for piece in &mut bulk {
-            let part = (length - done).min(piece.len());
-            let from = read_u64(&request, 8)
-                .checked_add(done as u64)
-                .ok_or(Errno::EFAULT)?;
-            io.read_user(from, &mut piece.as_mut_slice()[..part])?;
-            done += part;
-        }
+        let bulk = self.commands(read_u64(&request, 8), length, io)?;
         let data = [length as u32, 0];
         let mut command = Command::new(SUBMIT_3D, context, &data);
         command.bulk = bulk;
@@ -805,6 +1058,10 @@ impl Inode for Client {
                     self.ioctl_transfer(request, arg, io, TRANSFER_TO_HOST_3D)
                 }
                 VIRTGPU_WAIT => sized(8).and_then(|()| self.ioctl_wait(arg, io)),
+                VIRTGPU_RESOURCE_CREATE_BLOB => {
+                    sized(48).and_then(|()| self.ioctl_resource_create_blob(arg, io))
+                }
+                VIRTGPU_CONTEXT_INIT => sized(16).and_then(|()| self.ioctl_context_init(arg, io)),
                 VIRTGPU_GET_CAPS => sized(24).and_then(|()| self.ioctl_get_caps(arg, io)),
                 _ => Err(Errno::ENOTTY),
             },
@@ -950,6 +1207,9 @@ fn worker() -> ! {
         device.progress.report(&mut reported);
         queue.reap();
         let buried = device.bury();
+        if let Some(host) = &device.host {
+            host.reclaim();
+        }
         if let Some((command, answer)) = queue.take_refused()
             && reports < 20
         {
@@ -980,6 +1240,7 @@ fn worker() -> ! {
             let work = (buried && !device.dead.lock().is_empty())
                 || (now.is_none() && queue.position().is_some())
                 || queue.has_garbage()
+                || device.host.as_ref().is_some_and(HostMemory::has_answers)
                 || queue.completed() != completed.gfx;
             if work || (wait && crate::time::now_ns() >= tick) {
                 ControlFlow::Break(())

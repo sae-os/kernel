@@ -12,6 +12,8 @@ use pci::{
 pub(super) const CAP_VENDOR: u8 = 9;
 pub(super) const CAP_COMMON: u8 = 1;
 pub(super) const CAP_NOTIFY: u8 = 2;
+#[cfg(any(host_model, feature = "virtio-gpu"))]
+pub(super) const CAP_SHARED_MEMORY: u8 = 8;
 
 #[derive(Clone, Copy)]
 pub(super) struct Region {
@@ -93,6 +95,55 @@ pub(super) fn layout(config: &dyn ConfigSpace, device: &PciDevice) -> Result<Lay
         notify,
         multiplier,
     })
+}
+
+#[cfg(any(host_model, feature = "virtio-gpu"))]
+/// Physical memory of a device that the CPU can map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SharedMemory {
+    pub address: u64,
+    pub length: u64,
+}
+
+#[cfg(any(host_model, feature = "virtio-gpu"))]
+/// The shared memory with this ID, if the device has it.
+pub(super) fn shared_memory(
+    config: &dyn ConfigSpace,
+    device: &PciDevice,
+    id: u8,
+) -> Result<Option<SharedMemory>, &'static str> {
+    let mut found = None;
+    for &(capability, offset) in &device.capabilities {
+        let read = |at| config.read32(device.address, offset + at);
+        if capability != CAP_VENDOR
+            || config.read8(device.address, offset + 3) != CAP_SHARED_MEMORY
+            || config.read8(device.address, offset + 5) != id
+        {
+            continue;
+        }
+        if config.read8(device.address, offset + 2) < 24 || offset > 232 {
+            return Err("truncated VirtIO shared memory capability");
+        }
+        let bar = usize::from(config.read8(device.address, offset + 4));
+        let start = u64::from(read(8)) | u64::from(read(16)) << 32;
+        let length = u64::from(read(12)) | u64::from(read(20)) << 32;
+        let Some(Some(Bar::Memory { address, size, .. })) = device.bars.get(bar) else {
+            return Err("VirtIO shared memory needs a memory BAR");
+        };
+        if length == 0
+            || *address == 0
+            || start.checked_add(length).is_none_or(|end| end > *size)
+            || address.checked_add(*size).is_none()
+            || !(address + start).is_multiple_of(4096)
+        {
+            return Err("invalid VirtIO shared memory range");
+        }
+        let address = address + start;
+        if found.replace(SharedMemory { address, length }).is_some() {
+            return Err("duplicate VirtIO shared memory");
+        }
+    }
+    Ok(found)
 }
 
 pub(super) fn notification_offset(

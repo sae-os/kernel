@@ -1,5 +1,7 @@
 //! Scanouts on a modern VirtIO-GPU PCI adapter, sharing one control queue.
 
+#[cfg(feature = "virtio-gpu-virgl")]
+mod blob;
 mod protocol;
 mod queue;
 #[cfg(feature = "virtio-gpu-virgl")]
@@ -7,6 +9,8 @@ mod render;
 mod ring;
 #[cfg(feature = "virtio-gpu-virgl")]
 mod virgl;
+#[cfg(feature = "virtio-gpu-virgl")]
+mod window;
 
 #[cfg(feature = "virtio-gpu-virgl")]
 use super::drm::abi;
@@ -342,7 +346,7 @@ impl Gpu {
         }
         #[cfg(feature = "virtio-gpu-virgl")]
         {
-            let capsets = if queue.virgl {
+            let capsets = if queue.has(queue::F_VIRGL) {
                 virgl::discover(queue, device)?
             } else {
                 Vec::new()
@@ -350,6 +354,13 @@ impl Gpu {
             let control = gpu.control.clone().unwrap();
             gpu.render = (!capsets.is_empty())
                 .then(|| render::Device::new(control, device.address, capsets));
+            if let Some(memory) = queue.host_memory {
+                crate::serial_println!(
+                    "virgl: {} window for {} MiB of host memory",
+                    device.address,
+                    memory.length >> 20
+                );
+            }
         }
         Ok(gpu)
     }

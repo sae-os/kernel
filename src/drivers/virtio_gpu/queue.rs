@@ -11,7 +11,7 @@ use super::ring::{InFlight, Layout};
 use super::{CONTROL_QUEUE, OK_NODATA};
 use crate::arch::x86_64::cpu;
 use crate::drivers::pci::{self, device::PciDevice};
-use crate::drivers::virtio_pci::{Transport, read, write};
+use crate::drivers::virtio_pci::{SharedMemory, Transport, read, shared_memory, write};
 use crate::mm::dma::{DmaBuffer, DmaConstraints};
 use crate::scheduler::{wait_io, wake_io};
 use crate::sync::IrqSpinMutex;
@@ -20,7 +20,11 @@ use alloc::vec::Vec;
 use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
-const F_VIRGL: u32 = 1 << 0;
+pub(super) const F_VIRGL: u32 = 1 << 0;
+const F_RESOURCE_BLOB: u32 = 1 << 3;
+const F_CONTEXT_INIT: u32 = 1 << 4;
+/// The shared memory for blobs.
+const HOST_VISIBLE: u8 = 1;
 const MAX_ENTRIES: u16 = 256;
 /// Descriptors that rendering leaves for the display.
 pub(super) const DISPLAY_RESERVE: usize = 16;
@@ -165,7 +169,9 @@ struct State {
 
 pub(super) struct ControlQueue {
     pub(super) transport: Transport,
-    pub(super) virgl: bool,
+    features: u32,
+    /// Where the host can show its memory. QEMU has it only if it is told to.
+    pub(super) host_memory: Option<SharedMemory>,
     notify: u64,
     state: IrqSpinMutex<State>,
     completed: AtomicU64,
@@ -183,13 +189,19 @@ impl ControlQueue {
     pub(super) fn start(device: &PciDevice) -> Result<Arc<Self>, &'static str> {
         let mut transport = Transport::open(device)?;
         let optional = if cfg!(feature = "virtio-gpu-virgl") {
-            F_VIRGL
+            F_VIRGL | F_RESOURCE_BLOB | F_CONTEXT_INIT
         } else {
             0
         };
         let accepted = transport
             .negotiate_features(optional)
             .inspect_err(|_| transport.mark_failed())?;
+        let blobs = F_VIRGL | F_RESOURCE_BLOB | F_CONTEXT_INIT;
+        let host_memory = if accepted & blobs == blobs {
+            shared_memory(pci::config_space(), device, HOST_VISIBLE)?
+        } else {
+            None
+        };
         let entries = transport.queue_max_size(CONTROL_QUEUE)?.min(MAX_ENTRIES);
         let layout = Layout::new(1 << entries.ilog2());
         let ring = transport
@@ -216,7 +228,8 @@ impl ControlQueue {
 
         let queue = Arc::new(Self {
             transport,
-            virgl: accepted & F_VIRGL != 0,
+            features: accepted,
+            host_memory,
             notify,
             state: IrqSpinMutex::new(State {
                 ring,
@@ -241,6 +254,10 @@ impl ControlQueue {
             *ADAPTERS[slot].lock() = Some(queue.clone());
         }
         Ok(queue)
+    }
+
+    pub(super) fn has(&self, feature: u32) -> bool {
+        self.features & feature != 0
     }
 
     /// Spoil the length of the next answer.
@@ -337,7 +354,7 @@ impl ControlQueue {
             return None;
         }
         // A 3D backend can take a while, such as to compile shaders.
-        let (timeout, polls) = if self.virgl {
+        let (timeout, polls) = if self.has(F_VIRGL) {
             (5_000_000_000, 160_000_000)
         } else {
             (100_000_000, 1_000_000)
@@ -433,17 +450,28 @@ impl ControlQueue {
         data: &[u32],
         response: Response,
     ) -> Result<Vec<u8>, &'static str> {
+        let mut command = Command::new(kind, context, data);
+        command.response = response;
+        self.ask(command, 0)
+    }
+
+    /// Like [`Self::request`], for any command.
+    pub(super) fn ask(
+        &self,
+        mut command: Command<'_>,
+        reserve: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        let response = command.response;
         if !self.transport.ready() {
             return Err("VirtIO GPU is no longer ready");
         }
         let answer = Arc::new(Answer::new(true));
-        let mut command = Command::new(kind, context, data);
-        command.response = response;
         command.answer = Some(answer.clone());
-        self.send(&mut command, 0).map_err(|error| match error {
-            SendError::Memory => "out of memory for a VirtIO GPU command",
-            SendError::Device => "VirtIO GPU control request timed out or device stopped",
-        })?;
+        self.send(&mut command, reserve)
+            .map_err(|error| match error {
+                SendError::Memory => "out of memory for a VirtIO GPU command",
+                SendError::Device => "VirtIO GPU control request timed out or device stopped",
+            })?;
         let result = self.wait(|| match &mut *answer.state.lock() {
             AnswerState::Pending => None,
             state => Some(core::mem::take(state)),

@@ -122,6 +122,9 @@ mod virtio_pci;
 #[path = "../src/drivers/virtio_gpu/ring.rs"]
 mod virtio_gpu_ring;
 #[cfg(test)]
+#[path = "../src/drivers/virtio_gpu/window.rs"]
+mod virtio_gpu_window;
+#[cfg(test)]
 #[path = "../src/drivers/virtio_rng.rs"]
 mod virtio_rng;
 #[cfg(test)]
