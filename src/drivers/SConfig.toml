@@ -57,7 +57,7 @@ name = "USB mouse input"
 type = "bool"
 default = true
 feature = "usb-mouse"
-help = "Use a directly attached USB boot mouse on an xHCI controller."
+help = "Use a directly attached USB mouse, or the USB tablet of QEMU, on an xHCI controller."
 
 [[option]]
 id = "bochs_vbe"

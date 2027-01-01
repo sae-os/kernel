@@ -1,4 +1,4 @@
-//! Relative mouse packets normalized to screen coordinates.
+//! Packets of mice and tablets normalized to screen coordinates.
 
 pub const LEFT: u8 = 1;
 pub const MIDDLE: u8 = 4;
@@ -7,6 +7,14 @@ pub const MIDDLE: u8 = 4;
 pub struct Motion {
     pub dx: i16,
     pub dy: i16,
+    pub buttons: u8,
+}
+
+/// Where a tablet points, from 0 at the left and top edges to 65535.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub x: u16,
+    pub y: u16,
     pub buttons: u8,
 }
 

@@ -119,6 +119,8 @@ impl Input {
                 };
                 if let Some(motion) = motion {
                     mouse.report(motion);
+                } else if let Some(at) = layout.as_ref().and_then(|l| l.position(report)) {
+                    mouse.point(at);
                 }
             }
         }

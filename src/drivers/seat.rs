@@ -359,16 +359,20 @@ pub(crate) fn key(code: u16, pressed: bool) -> bool {
 
 #[cfg(feature = "gpm")]
 pub(crate) fn pointer(event: super::mouse_packet::Motion) -> bool {
+    let (dx, dy) = (i32::from(event.dx), i32::from(event.dy));
+    mouse(4, [dx as u32, dy as u32, u32::from(event.buttons)])
+}
+
+/// Like [`pointer`], for a tablet.
+#[cfg(feature = "usb-mouse")]
+pub(crate) fn position(at: super::mouse_packet::Position) -> bool {
+    mouse(6, [at.x, at.y, u16::from(at.buttons)].map(u32::from))
+}
+
+#[cfg(feature = "gpm")]
+fn mouse(kind: u32, fields: [u32; 3]) -> bool {
     let state = STATE.lock();
-    let file = deliver(
-        &state,
-        4,
-        [
-            i32::from(event.dx) as u32,
-            i32::from(event.dy) as u32,
-            u32::from(event.buttons),
-        ],
-    );
+    let file = deliver(&state, kind, fields);
     let captured = file.is_some() || state.handoff;
     drop(state);
     drop(file);

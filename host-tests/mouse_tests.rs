@@ -6,7 +6,7 @@ mod mouse_packet;
 mod text_mouse;
 use crate::tty;
 
-use mouse_packet::{LEFT, MIDDLE, Microsoft, Motion, Ps2};
+use mouse_packet::{LEFT, MIDDLE, Microsoft, Motion, Position, Ps2};
 use text_mouse::{Screen, TextMouse};
 
 #[test]
@@ -61,11 +61,33 @@ fn hid_mice_describe_their_reports() {
     assert_eq!(layout.motion(&[1, 0xe9, 0]), None);
     assert_eq!(layout.motion(&[]), None);
 
-    // Absolute axes are not a mouse, and damage never panics.
-    let mut tablet = simple;
-    tablet[49] = 2;
-    assert_eq!(hid::Layout::parse(&tablet), None);
-    for descriptor in [&simple[..], &receiver] {
+    // The tablet of QEMU: absolute axes up to 0x7fff, then a relative wheel.
+    let tablet = [
+        5, 1, 9, 2, 0xa1, 1, 9, 1, 0xa1, 0, 5, 9, 0x19, 1, 0x29, 3, 0x15, 0, 0x25, 1, 0x95, 3,
+        0x75, 1, 0x81, 2, 0x95, 1, 0x75, 5, 0x81, 1, 5, 1, 9, 0x30, 9, 0x31, 0x15, 0, 0x26, 0xff,
+        0x7f, 0x35, 0, 0x46, 0xff, 0x7f, 0x75, 16, 0x95, 2, 0x81, 2, 5, 1, 9, 0x38, 0x15, 0x81,
+        0x25, 0x7f, 0x35, 0, 0x45, 0, 0x75, 8, 0x95, 1, 0x81, 6, 0xc0, 0xc0,
+    ];
+    let layout = hid::Layout::parse(&tablet).unwrap();
+    let report = [1, 0xff, 0x7f, 0, 0x40, 0];
+    assert_eq!(layout.motion(&report), None);
+    assert_eq!(
+        layout.position(&report),
+        Some(Position {
+            x: 65535,
+            y: 32768,
+            buttons: LEFT
+        })
+    );
+    // A joystick has such axes too, and a mouse does not start below zero.
+    let mut joystick = tablet;
+    joystick[3] = 4;
+    assert_eq!(hid::Layout::parse(&joystick), None);
+    let mut signed = simple;
+    signed[49] = 2;
+    assert_eq!(hid::Layout::parse(&signed), None);
+    // Damage never panics.
+    for descriptor in [&simple[..], &receiver, &tablet] {
         for index in 0..descriptor.len() {
             let _ = hid::Layout::parse(&descriptor[..index]);
             for value in 0..=255 {
@@ -73,6 +95,7 @@ fn hid_mice_describe_their_reports() {
                 bad[index] = value;
                 if let Some(layout) = hid::Layout::parse(&bad) {
                     let _ = layout.motion(&[2; 64]);
+                    let _ = layout.position(&[2; 64]);
                 }
             }
         }
@@ -143,5 +166,13 @@ fn reverse_drag_copies_rows_and_middle_click_requests_one_paste() {
         screen.flipped,
         [false, true, false, false, false, false, false, false]
     );
+    let corner = Position {
+        x: 65535,
+        y: 65535,
+        buttons: 0,
+    };
+    let event = mouse.toward(&screen, corner);
+    mouse.motion(&mut screen, event, 1, 0, &mut clipboard);
+    assert_eq!(screen.flipped, [false, false, false, false, false, false, false, true]);
     assert_eq!(clipboard, b"bc\ndef");
 }

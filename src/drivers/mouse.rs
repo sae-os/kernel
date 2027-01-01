@@ -1,5 +1,7 @@
 //! Legacy mouse input. COM2 is opt-in and independent of the COM1 console.
 
+#[cfg(feature = "usb-mouse")]
+use super::mouse_packet::Position;
 use super::mouse_packet::{Microsoft, Motion, Ps2};
 use crate::arch::x86_64::cpu::{inb, outb};
 use crate::scheduler;
@@ -121,6 +123,14 @@ impl Input {
             super::console::mouse_motion(motion, self.source, self.buttons);
         }
         self.buttons = motion.buttons;
+    }
+
+    #[cfg(feature = "usb-mouse")]
+    pub fn point(&mut self, at: Position) {
+        if !super::seat::position(at) {
+            super::console::mouse_position(at, self.source, self.buttons);
+        }
+        self.buttons = at.buttons;
     }
 }
 

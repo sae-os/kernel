@@ -366,6 +366,20 @@ pub fn mouse_motion(event: super::mouse_packet::Motion, source: usize, previous:
     });
 }
 
+#[cfg(feature = "usb-mouse")]
+pub fn mouse_position(at: super::mouse_packet::Position, source: usize, previous: u8) {
+    crate::fs::physical_tty::mouse_input(|clipboard| {
+        let mut state = CONSOLE_STATE.lock();
+        drawing()
+            && state
+                .with_screen(|mouse, screen| {
+                    let event = mouse.toward(screen, at);
+                    mouse.motion(screen, event, source, previous, clipboard)
+                })
+                .unwrap_or(false)
+    });
+}
+
 #[cfg(feature = "gpm")]
 pub fn mouse_disconnected(source: usize) {
     let mut state = CONSOLE_STATE.lock();

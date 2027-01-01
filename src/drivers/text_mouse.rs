@@ -1,5 +1,7 @@
 use alloc::vec::Vec;
 
+#[cfg(any(host_model, feature = "usb-mouse"))]
+use super::mouse_packet::Position;
 use super::mouse_packet::{LEFT, MIDDLE, Motion};
 
 pub trait Screen {
@@ -48,6 +50,20 @@ impl TextMouse {
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.dragging = None;
+    }
+
+    /// The motion that brings the pointer where a tablet points.
+    #[cfg(any(host_model, feature = "usb-mouse"))]
+    pub fn toward(&self, screen: &dyn Screen, at: Position) -> Motion {
+        let (cols, rows) = screen.size();
+        let (width, height) = ((cols * 8) as i32, (rows * 16) as i32);
+        let (x, y) = self.position.unwrap_or((width / 2, height / 2));
+        let step = |at: u16, size: i32, from: i32| (i32::from(at) * size / 65536 - from) as i16;
+        Motion {
+            dx: step(at.x, width, x),
+            dy: step(at.y, height, y),
+            buttons: at.buttons,
+        }
     }
 
     pub fn motion(
