@@ -17,8 +17,8 @@ use super::queue::{
     Answer, Command, ControlQueue, DISPLAY_RESERVE, Ring, SendError, TICK_NS, alloc_pieces,
 };
 use super::{
-    GET_DISPLAY_INFO, OK_DISPLAY_INFO, RESOURCE_ATTACH_BACKING, RESOURCE_UNREF, gpu_fence as fence,
-    virgl,
+    BlobLayout, GET_DISPLAY_INFO, OK_DISPLAY_INFO, RESOURCE_ATTACH_BACKING, RESOURCE_UNREF,
+    gpu_fence as fence, virgl,
 };
 use crate::drivers::drm::abi::{self, read_i32, read_u32, read_u64, write_u32};
 use crate::drivers::drm::sync::{Fence, Work};
@@ -468,6 +468,8 @@ struct Shape {
 struct Blob {
     /// Where programs can map it.
     place: Option<(Part, Cache)>,
+    /// Whether the host can show it, or give it to others.
+    shareable: bool,
     _share: Share,
 }
 
@@ -513,7 +515,7 @@ impl Buffer {
         self.device.queue.completed() >= self.last() && self.on_rings.lock().is_done()
     }
 
-    fn is_idle(&self) -> bool {
+    pub(super) fn is_idle(&self) -> bool {
         self.is_done() || self.device.queue.is_dead()
     }
 
@@ -945,6 +947,7 @@ impl Client {
             pages: Vec::new(),
             blob: Some(Blob {
                 place,
+                shareable: flags & BLOB_SHAREABLE != 0,
                 _share: share,
             }),
             created: Arc::new(Answer::new(false)),
@@ -1356,16 +1359,31 @@ impl Inode for DmaBufFile {
     }
 }
 
-/// The buffer behind a file if the host can show it at this size.
+/// The buffer behind a file if the host can show it like this, and whether it is
+/// a blob.
 pub(super) fn open_for_scanout(
     device: &Arc<Device>,
     inode: &Arc<dyn Inode>,
-    width: u32,
-    height: u32,
-) -> FsResult<Arc<Buffer>> {
+    (width, height): (u32, u32),
+    BlobLayout { stride, offset }: BlobLayout,
+) -> FsResult<(Arc<Buffer>, bool)> {
     let buffer = DmaBufFile::buffer(inode, device)?;
+    if let Some(blob) = &buffer.blob {
+        let end = u64::from(offset) + u64::from(stride) * u64::from(height);
+        if !blob.shareable
+            || stride < width * 4
+            || !stride.is_multiple_of(4)
+            || !offset.is_multiple_of(4)
+            || end > buffer.size
+        {
+            return Err(Errno::EINVAL);
+        }
+        return Ok((buffer, true));
+    }
     let shape = buffer.shape;
-    if shape.target != TEXTURE_2D
+    // The host looks at a texture itself and takes no layout.
+    if (stride, offset) != (width * 4, 0)
+        || shape.target != TEXTURE_2D
         || !matches!(shape.format, B8G8R8A8_UNORM | B8G8R8X8_UNORM)
         || shape.bind & BIND_SCANOUT == 0
         || (shape.width, shape.height) != (width, height)
@@ -1373,7 +1391,7 @@ pub(super) fn open_for_scanout(
     {
         return Err(Errno::EINVAL);
     }
-    Ok(buffer)
+    Ok((buffer, false))
 }
 
 /// One for each adapter.

@@ -40,6 +40,7 @@ const GET_DISPLAY_INFO: u32 = 0x0100;
 const RESOURCE_CREATE_2D: u32 = 0x0101;
 const RESOURCE_UNREF: u32 = 0x0102;
 const SET_SCANOUT: u32 = 0x0103;
+const SET_SCANOUT_BLOB: u32 = 0x010d;
 const RESOURCE_FLUSH: u32 = 0x0104;
 const TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
@@ -54,6 +55,13 @@ const B8G8R8X8_UNORM: u32 = 2;
 /// What the text console draws on.
 const CONSOLE_RESOURCE: u32 = 0xffff;
 const MAX_PIXELS: usize = 4096 * 4096;
+
+/// Where a picture is in a blob.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlobLayout {
+    stride: u32,
+    offset: u32,
+}
 
 /// The shared fences have several numbers for other GPUs.
 fn gpu_fence(seq: u64) -> Fence {
@@ -92,14 +100,24 @@ impl ControlQueue {
         self.attach_backing(resource, backing)
     }
 
+    /// A layout is for memory of the host's GPU. Of other resources, the host
+    /// knows it.
     fn set_scanout(
         &self,
         head: u32,
         resource: u32,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        layout: Option<BlobLayout>,
     ) -> Result<(), &'static str> {
-        self.command(SET_SCANOUT, &[0, 0, width, height, head, resource])
+        let Some(BlobLayout { stride, offset }) = layout else {
+            return self.command(SET_SCANOUT, &[0, 0, width, height, head, resource]);
+        };
+        let format = B8G8R8X8_UNORM;
+        let mut data = [0; 18];
+        data[2..9].copy_from_slice(&[width, height, head, resource, width, height, format]);
+        data[10] = stride;
+        data[14] = offset;
+        self.command(SET_SCANOUT_BLOB, &data)
     }
 
     fn transfer(
@@ -230,8 +248,8 @@ impl LegacyScanout {
         queue.set_scanout(
             self.head,
             self.id,
-            self.mode.width as u32,
-            self.mode.height as u32,
+            (self.mode.width as u32, self.mode.height as u32),
+            None,
         )?;
         queue.flush(self.id, self.rect())
     }
@@ -273,6 +291,7 @@ struct Gpu {
     native: Vec<ScanoutResource>,
     disabled: u32,
     active_resources: [u32; MAX_SCANOUTS as usize],
+    layouts: [Option<BlobLayout>; MAX_SCANOUTS as usize],
     host: fb::HostOutputs,
     scanout_count: u32,
     events_read: u64,
@@ -306,6 +325,7 @@ impl Gpu {
             native: Vec::new(),
             disabled: 0,
             active_resources: [0; MAX_SCANOUTS as usize],
+            layouts: [None; MAX_SCANOUTS as usize],
             #[cfg(feature = "virtio-gpu-virgl")]
             render: None,
             #[cfg(feature = "virtio-gpu-virgl")]
@@ -427,11 +447,13 @@ impl Gpu {
         Ok(())
     }
 
+    /// Returns whether the host took all buffers of programs. It may refuse one,
+    /// and the adapter still works.
     fn submit_batch(
         &mut self,
         updates: &[ScanoutUpdate<'_>],
         first_new: usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let queue = self.control.as_deref().unwrap();
         for resource in &self.native[first_new..] {
             queue.create_2d(
@@ -444,11 +466,13 @@ impl Gpu {
         let mut targets = [(0, 0, 0, 0, full_rect(0, 0)); MAX_SCANOUTS as usize];
         for (update, target) in updates.iter().zip(&mut targets) {
             #[cfg(feature = "virtio-gpu-virgl")]
-            if let Some(buffer) = shared_buffer(update) {
+            if let Some(SharedScanout { buffer, .. }) = shared_scanout(update) {
                 // The host would show what the GPU has drawn so far.
                 queue
                     .wait_fence(buffer.last())
                     .map_err(|()| "the GPU did not finish a frame")?;
+                // A program can get its own ring stuck. Then show what is there.
+                queue.wait_for(|| buffer.is_idle());
                 let (width, height) = (update.mode.width, update.mode.height);
                 let rect = update.damage.unwrap_or_else(|| full_rect(width, height));
                 *target = (update.head, buffer.resource, width, height, rect);
@@ -478,29 +502,39 @@ impl Gpu {
                 rect,
             );
         }
-        for &(head, id, width, height, damage) in &targets[..updates.len()] {
+        let mut accepted = true;
+        for (update, &(head, id, width, height, damage)) in updates.iter().zip(&targets) {
             #[cfg(feature = "user-test")]
             if self.truncate_on_head == Some(head) {
                 self.truncate_on_head = None;
                 queue.truncate_next();
             }
-            let active = &mut self.active_resources[head as usize];
-            let flush = if *active == id {
+            let index = head as usize;
+            let layout = blob_layout(update);
+            let flush = if self.active_resources[index] == id && self.layouts[index] == layout {
                 damage
             } else {
-                queue.set_scanout(head, id, width, height)?;
-                *active = id;
+                let size = (width, height);
+                match queue.set_scanout(head, id, size, layout) {
+                    Err(_) if layout.is_some() && !queue.is_dead() => {
+                        accepted = false;
+                        continue;
+                    }
+                    result => result?,
+                }
+                self.active_resources[index] = id;
+                self.layouts[index] = layout;
                 full_rect(width, height)
             };
             queue.flush(id, flush)?;
             self.disabled &= !(1 << head);
+            // The host does not need the last one anymore.
+            #[cfg(feature = "virtio-gpu-virgl")]
+            {
+                self.shown[index] = shared_scanout(update).map(|shared| shared.buffer.clone());
+            }
         }
-        // The host does not need the last ones anymore.
-        #[cfg(feature = "virtio-gpu-virgl")]
-        for update in updates {
-            self.shown[update.head as usize] = shared_buffer(update).cloned();
-        }
-        Ok(())
+        Ok(accepted)
     }
 
     fn restore_legacy(&mut self, head: u32) -> Result<(), &'static str> {
@@ -526,7 +560,7 @@ impl Gpu {
             self.active_resources[head as usize] = legacy.id;
         } else {
             if shared {
-                queue.set_scanout(head, 0, 0, 0)?;
+                queue.set_scanout(head, 0, (0, 0), None)?;
             }
             self.active_resources[head as usize] = 0;
         }
@@ -546,7 +580,7 @@ impl Gpu {
         Ok(())
     }
 
-    fn finish_runtime(&mut self, result: Result<(), &'static str>) -> FsResult<()> {
+    fn finish_runtime<T>(&mut self, result: Result<T, &'static str>) -> FsResult<T> {
         result.map_err(|error| {
             self.stop_adapter();
             crate::kwarn!("{error}");
@@ -582,7 +616,10 @@ impl Gpu {
 
 /// A buffer of the render node, as opposed to memory that the host must copy.
 #[cfg(feature = "virtio-gpu-virgl")]
-struct SharedScanout(Arc<render::Buffer>);
+struct SharedScanout {
+    buffer: Arc<render::Buffer>,
+    layout: Option<BlobLayout>,
+}
 
 #[cfg(feature = "virtio-gpu-virgl")]
 impl fb::VramScanout for SharedScanout {
@@ -592,13 +629,18 @@ impl fb::VramScanout for SharedScanout {
 }
 
 #[cfg(feature = "virtio-gpu-virgl")]
-fn shared_buffer<'a>(update: &ScanoutUpdate<'a>) -> Option<&'a Arc<render::Buffer>> {
-    let shared = update
-        .pixels
-        .vram()?
-        .as_any()
-        .downcast_ref::<SharedScanout>();
-    shared.map(|shared| &shared.0)
+fn shared_scanout<'a>(update: &ScanoutUpdate<'a>) -> Option<&'a SharedScanout> {
+    update.pixels.vram()?.as_any().downcast_ref()
+}
+
+#[cfg(feature = "virtio-gpu-virgl")]
+fn blob_layout(update: &ScanoutUpdate<'_>) -> Option<BlobLayout> {
+    shared_scanout(update)?.layout
+}
+
+#[cfg(not(feature = "virtio-gpu-virgl"))]
+fn blob_layout(_update: &ScanoutUpdate<'_>) -> Option<BlobLayout> {
+    None
 }
 
 fn full_rect(width: u32, height: u32) -> Rect {
@@ -639,15 +681,14 @@ impl GpuDriver for Gpu {
     ) -> FsResult<Arc<dyn fb::VramScanout>> {
         let device = self.render.as_ref().ok_or(Errno::EOPNOTSUPP)?;
         let known = [abi::DRM_FORMAT_XRGB8888, abi::DRM_FORMAT_ARGB8888];
-        // The host looks at the texture itself and takes no layout.
-        if !known.contains(&format)
-            || modifier != abi::DRM_FORMAT_MOD_LINEAR
-            || (stride, offset) != (mode.width * 4, 0)
-        {
+        if !known.contains(&format) || modifier != abi::DRM_FORMAT_MOD_LINEAR {
             return Err(Errno::EINVAL);
         }
-        let buffer = render::open_for_scanout(device, inode, mode.width, mode.height)?;
-        Ok(Arc::new(SharedScanout(buffer)))
+        let layout = BlobLayout { stride, offset };
+        let (buffer, blob) =
+            render::open_for_scanout(device, inode, (mode.width, mode.height), layout)?;
+        let layout = blob.then_some(layout);
+        Ok(Arc::new(SharedScanout { buffer, layout }))
     }
 
     fn failed(&self) -> bool {
@@ -683,7 +724,7 @@ impl GpuDriver for Gpu {
         let changed = queue.scanouts(self.scanout_count).and_then(|host| {
             for (head, size) in host.iter().enumerate() {
                 if size.is_none() && self.active_resources[head] != 0 {
-                    queue.set_scanout(head as u32, 0, 0, 0)?;
+                    queue.set_scanout(head as u32, 0, (0, 0), None)?;
                     self.active_resources[head] = 0;
                     #[cfg(feature = "virtio-gpu-virgl")]
                     {
@@ -706,9 +747,12 @@ impl GpuDriver for Gpu {
         }
         let first_new = self.native.len();
         self.reserve_batch(updates)?;
-        let result = self.submit_batch(updates, first_new).and_then(|()| {
+        let result = self.submit_batch(updates, first_new).and_then(|accepted| {
             for &head in disabled {
-                self.control.as_ref().unwrap().set_scanout(head, 0, 0, 0)?;
+                self.control
+                    .as_ref()
+                    .unwrap()
+                    .set_scanout(head, 0, (0, 0), None)?;
                 self.disabled |= 1 << head;
                 self.active_resources[head as usize] = 0;
                 #[cfg(feature = "virtio-gpu-virgl")]
@@ -716,9 +760,13 @@ impl GpuDriver for Gpu {
                     self.shown[head as usize] = None;
                 }
             }
-            Ok(())
+            Ok(accepted)
         });
-        self.finish_runtime(result)
+        if self.finish_runtime(result)? {
+            Ok(())
+        } else {
+            Err(Errno::EINVAL)
+        }
     }
 
     #[cfg(feature = "framebuffer")]

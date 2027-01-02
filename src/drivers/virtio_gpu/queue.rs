@@ -571,6 +571,12 @@ impl ControlQueue {
             .ok_or(())
     }
 
+    /// Wait until something is done, or for as long as the device can be silent.
+    #[cfg(feature = "virtio-gpu-virgl")]
+    pub(super) fn wait_for(&self, done: impl Fn() -> bool) {
+        self.wait(|| done().then_some(()));
+    }
+
     /// Give the adapter up. Returns whether the device stopped using memory.
     pub(super) fn shut_down(&self) -> bool {
         self.dead.store(true, Ordering::Release);
