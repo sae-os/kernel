@@ -308,7 +308,7 @@ impl SyncObj {
         }
     }
 
-    fn reset(&self) {
+    pub(crate) fn reset(&self) {
         self.state.lock().payload = Payload::Empty;
     }
 }

@@ -7,7 +7,9 @@
 //! about the work on this ring.
 //!
 //! If QEMU is told to offer it, the same node serves Mesa's Vulkan driver, Venus.
-//! It writes its commands to memory of the host, which `blob.rs` is about.
+//! It writes its commands to memory of the host, which `blob.rs` is about. Or it
+//! serves the driver that the host itself would use, such as RADV. Such a driver
+//! makes the commands for the GPU, and the host's kernel runs them.
 
 use super::blob::{Cache, HostMemory, Part, Share};
 use super::protocol::Response;
@@ -20,7 +22,9 @@ use super::{
 };
 use crate::drivers::drm::abi::{self, read_i32, read_u32, read_u64, write_u32};
 use crate::drivers::drm::sync::{Fence, Work};
-use crate::drivers::drm::syncobj::{self, FenceSource, Fences, Progress, SyncFile, SyncObjects};
+use crate::drivers::drm::syncobj::{
+    self, FenceSource, Fences, Progress, SyncFile, SyncObj, SyncObjects, SyncRef,
+};
 use crate::drivers::drm::{self, RenderNode};
 use crate::drivers::pci::config::Address;
 use crate::fs::credentials::Permissions;
@@ -92,11 +96,16 @@ const MAX_BUFFER: u64 = MAX_MEMORY / 2;
 const MAX_PIECES: usize = 16384;
 const MAX_COMMANDS: usize = 512 * 1024;
 const MAX_HANDLES: usize = 16384;
+/// What one client can have: buffers, and host memory that it cannot map.
+const MAX_BUFFERS: usize = 65536;
+const MAX_HIDDEN: u64 = 16 << 30;
 /// `VIRTGPU_EXECBUF_FENCE_FD_IN` and `_OUT`.
 const FENCE_IN: u32 = 1;
 const FENCE_OUT: u32 = 2;
 /// `VIRTGPU_EXECBUF_RING_IDX`.
 const ON_RING: u32 = 4;
+/// `VIRTGPU_EXECBUF_SYNCOBJ_RESET`.
+const RESET_AFTER: u32 = 1;
 const WAIT_NS: u64 = 15_000_000_000;
 /// QEMU never answers requests on rings of a destroyed context, so a context
 /// stays until they are done, or for this long.
@@ -440,6 +449,7 @@ impl RenderNode for Device {
             context: SleepMutex::new(None),
             buffers: SpinMutex::new(Handles::default()),
             hosted: Arc::new(AtomicU64::new(0)),
+            hidden: Arc::new(AtomicU64::new(0)),
         }))
     }
 }
@@ -582,13 +592,16 @@ impl Handles {
             .map(|index| index as u32 + 1)
     }
 
-    fn add(&mut self, buffer: Arc<Buffer>) -> u32 {
+    fn add(&mut self, buffer: Arc<Buffer>) -> FsResult<u32> {
         if let Some(handle) = self.free.pop() {
             self.buffers[handle as usize - 1] = Some(buffer);
-            return handle;
+            return Ok(handle);
+        }
+        if self.buffers.len() >= MAX_BUFFERS {
+            return Err(Errno::ENOMEM);
         }
         self.buffers.push(Some(buffer));
-        self.buffers.len() as u32
+        Ok(self.buffers.len() as u32)
     }
 
     fn close(&mut self, handle: u32) -> Option<Arc<Buffer>> {
@@ -613,8 +626,9 @@ struct Client {
     /// The context on the host. Programs that only look around need none.
     context: SleepMutex<Option<Context>>,
     buffers: SpinMutex<Handles>,
-    /// How much memory of the host it has.
+    /// How much memory of the host it has, in the window and outside of it.
     hosted: Arc<AtomicU64>,
+    hidden: Arc<AtomicU64>,
     syncobjs: SyncObjects,
 }
 
@@ -831,7 +845,7 @@ impl Client {
     fn add_buffer(&self, buffer: Arc<Buffer>, arg: u64, io: &dyn UserIo) -> FsResult<()> {
         let mut names = [0; 8];
         write_u32(&mut names, 4, buffer.resource);
-        let handle = self.buffers.lock().add(buffer);
+        let handle = self.buffers.lock().add(buffer)?;
         write_u32(&mut names, 0, handle);
         io.write_user(arg, &names).inspect_err(|_| {
             let _ = self.close(handle);
@@ -845,12 +859,13 @@ impl Client {
         let device = &self.device;
         let host = device.host.as_ref().ok_or(Errno::EINVAL)?;
         let (kind, flags) = (read_u32(&request, 0), read_u32(&request, 4));
-        let size = read_u64(&request, 16);
+        // RADV asks for odd sizes too.
+        let size = read_u64(&request, 16).checked_next_multiple_of(PAGE);
+        let size = size.ok_or(Errno::ENOMEM)?;
         let length = read_u32(&request, 28) as usize;
         if kind != BLOB_MEM_HOST3D
             || flags & !(BLOB_MAPPABLE | BLOB_SHAREABLE) != 0
             || size == 0
-            || !size.is_multiple_of(PAGE)
             || !length.is_multiple_of(4)
             || length > MAX_COMMANDS
         {
@@ -860,21 +875,33 @@ impl Client {
         if size > u64::from(u32::MAX) {
             return Err(Errno::ENOMEM);
         }
-        let share = Share::take(&self.hosted, size, host.share()).ok_or(Errno::ENOMEM)?;
+        let mappable = flags & BLOB_MAPPABLE != 0;
+        let (used, limit) = if mappable {
+            (&self.hosted, host.share())
+        } else {
+            (&self.hidden, MAX_HIDDEN)
+        };
+        let share = Share::take(used, size, limit).ok_or(Errno::ENOMEM)?;
         let context = self.context()?;
-        if length != 0 {
-            // The commands make what the blob stands for.
-            let data = [length as u32, 0];
-            let mut command = Command::new(SUBMIT_3D, context, &data);
-            command.bulk = self.commands(read_u64(&request, 32), length, io)?;
-            command.fenced = true;
-            device.submit(command)?;
-        }
-        let part = if flags & BLOB_MAPPABLE != 0 {
+        let bulk = self.commands(read_u64(&request, 32), length, io)?;
+        // First, as the host would keep what the commands make if this fails.
+        let part = if mappable {
             Some(device.take_part(host, size)?)
         } else {
             None
         };
+        if length != 0 {
+            // The commands make what the blob stands for. The host runs them
+            // before the next request, so they need no fence.
+            let data = [length as u32, 0];
+            let mut command = Command::new(SUBMIT_3D, context, &data);
+            command.bulk = bulk;
+            device.submit(command).inspect_err(|_| {
+                if let Some(part) = part {
+                    host.give(part);
+                }
+            })?;
+        }
 
         let resource = device.resources.lock().take();
         let id = read_u64(&request, 40);
@@ -948,6 +975,9 @@ impl Client {
 
     /// Copy commands to memory that the host can read.
     fn commands(&self, from: u64, length: usize, io: &dyn UserIo) -> FsResult<Vec<DmaBuffer>> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
         let transport = self.device.queue.transport;
         let mut bulk = alloc_pieces(transport, length, 16 * 1024).ok_or(Errno::ENOMEM)?;
         let mut done = 0;
@@ -960,19 +990,49 @@ impl Client {
         Ok(bulk)
     }
 
+    /// Sync objects of a submission, with their points.
+    fn sync_list(
+        &self,
+        io: &dyn UserIo,
+        pointer: u64,
+        count: u32,
+        stride: u32,
+    ) -> FsResult<Vec<(SyncRef, Arc<SyncObj>)>> {
+        // struct drm_virtgpu_execbuffer_syncobj: handle@0, flags@4, point@8
+        const SIZE: u32 = 16;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if count as usize > syncobj::MAX_HANDLES || stride < SIZE {
+            return Err(Errno::EINVAL);
+        }
+        let mut list = Vec::with_capacity(count as usize);
+        for i in 0..u64::from(count) {
+            let from = pointer.checked_add(i * u64::from(stride));
+            let entry = drm::read::<{ SIZE as usize }>(io, from.ok_or(Errno::EFAULT)?)?;
+            let at = SyncRef {
+                handle: read_u32(&entry, 0),
+                flags: read_u32(&entry, 4),
+                point: read_u64(&entry, 8),
+            };
+            let object = self.syncobjs.get(at.handle)?;
+            list.push((at, object));
+        }
+        Ok(list)
+    }
+
     fn ioctl_execbuffer(&self, request: u64, arg: u64, io: &dyn UserIo) -> FsResult<()> {
         // struct drm_virtgpu_execbuffer: flags@0, size@4, command@8,
-        // bo_handles@16, num_bo_handles@24, fence_fd@28, ring_idx@32, then sync
-        // objects
+        // bo_handles@16, num_bo_handles@24, fence_fd@28, ring_idx@32,
+        // syncobj_stride@36, num_in_syncobjs@40, num_out_syncobjs@44,
+        // in_syncobjs@48, out_syncobjs@56
         let request = drm::read_grown::<64>(io, arg, request, 32)?;
         let length = read_u32(&request, 4) as usize;
         let count = read_u32(&request, 24) as usize;
         let flags = read_u32(&request, 0);
         let on_ring = flags & ON_RING != 0;
         if flags & !(FENCE_IN | FENCE_OUT | ON_RING) != 0
-            || request[if on_ring { 36 } else { 32 }..]
-                .iter()
-                .any(|&byte| byte != 0)
+            || (!on_ring && read_u32(&request, 32) != 0)
             || length > MAX_COMMANDS
             || count > MAX_HANDLES
         {
@@ -995,15 +1055,37 @@ impl Client {
         let progress = ring
             .as_ref()
             .map_or(&self.device.progress, |ring| &ring.progress);
-        if flags & FENCE_IN != 0 {
-            let after = SyncFile::open(io, read_i32(&request, 28)).map_err(|_| Errno::EINVAL)?;
-            // The host runs work in order, but only within a ring, or else outside
-            // of them. It cannot be told to wait for anything else.
-            if after.on(progress).is_none() {
-                self.device.wait(|| after.is_over(), u64::MAX)?;
-            }
+        let stride = read_u32(&request, 36);
+        let list = |count, at| {
+            let pointer = read_u64(&request, at);
+            self.sync_list(io, pointer, read_u32(&request, count), stride)
+        };
+        let (before, after) = (list(40, 48)?, list(44, 56)?);
+        if before.iter().any(|(at, _)| at.flags & !RESET_AFTER != 0)
+            || after.iter().any(|(at, _)| at.flags != 0)
+        {
+            return Err(Errno::EINVAL);
         }
-        if length == 0 && flags & FENCE_OUT == 0 {
+        let points = before.iter().map(|(at, _)| SyncRef { flags: 0, ..*at });
+        let mut first = self
+            .syncobjs
+            .submitted_fences(&points.collect::<Vec<_>>())?;
+        if flags & FENCE_IN != 0 {
+            let file = SyncFile::open(io, read_i32(&request, 28)).map_err(|_| Errno::EINVAL)?;
+            first = first.and(&file);
+        }
+        // The host runs work in order, but only within a ring, or else outside of
+        // them. It cannot be told to wait for anything else.
+        if first.on(progress).is_none() {
+            self.device.wait(|| first.is_over(), u64::MAX)?;
+        }
+        let reset = || {
+            for (_, object) in before.iter().filter(|(at, _)| at.flags != 0) {
+                object.reset();
+            }
+        };
+        if length == 0 && flags & FENCE_OUT == 0 && after.is_empty() {
+            reset();
             return Ok(());
         }
         let context = self.context()?;
@@ -1012,7 +1094,8 @@ impl Client {
         let mut command = Command::new(SUBMIT_3D, context, &data);
         command.bulk = bulk;
         // Vulkan programs do most of their work without asking for a fence.
-        command.fenced = ring.is_none() || flags & FENCE_OUT != 0 || count != 0;
+        command.fenced =
+            ring.is_none() || flags & FENCE_OUT != 0 || count != 0 || !after.is_empty();
         let _turn = match &ring {
             Some(ring) if command.fenced => {
                 let turn = ring.turn.lock();
@@ -1026,6 +1109,11 @@ impl Client {
         let work = Fences::of(progress, fence(self.device.submit(command)?));
         for buffer in &buffers {
             buffer.used_by_all(&work);
+        }
+        reset();
+        for (at, object) in &after {
+            // The worker tells eventfds, for all rings.
+            object.set(&self.device.progress, at.point, work.clone());
         }
         if flags & FENCE_OUT != 0 {
             let file = SyncFile::create(work);
@@ -1104,7 +1192,7 @@ impl Client {
             let mut buffers = self.buffers.lock();
             match buffers.find(&buffer) {
                 Some(handle) => (handle, false),
-                None => (buffers.add(buffer.clone()), true),
+                None => (buffers.add(buffer.clone())?, true),
             }
         };
         if new {

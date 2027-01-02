@@ -16,6 +16,9 @@ const CAPSET_VIRGL: u32 = 1;
 const CAPSET_VIRGL2: u32 = 2;
 /// Vulkan. It needs host memory that programs can map.
 const CAPSET_VENUS: u32 = 4;
+/// The host's own kernel driver, for the same Mesa driver that the host uses. It
+/// needs host memory too.
+const CAPSET_NATIVE: u32 = 6;
 const MAX_CAPSETS: u32 = 16;
 
 /// What a renderer on the host can do. Mesa wants the second one for OpenGL.
@@ -53,7 +56,7 @@ pub(super) fn discover(
             u32::from_le_bytes(info[i * 4..i * 4 + 4].try_into().unwrap())
         });
         if matches!(id, CAPSET_VIRGL | CAPSET_VIRGL2)
-            || (id == CAPSET_VENUS && queue.host_memory.is_some())
+            || (matches!(id, CAPSET_VENUS | CAPSET_NATIVE) && queue.host_memory.is_some())
         {
             if !(4..=MAX_RESPONSE - HEADER_SIZE).contains(&size) {
                 return Err("invalid VirGL capability set size");
