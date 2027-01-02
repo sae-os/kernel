@@ -203,7 +203,7 @@ struct PendingFence {
     ring_seq: u64,
     client_id: u64,
     user_fence: Option<UserFenceTarget>,
-    _retained_bos: Vec<Arc<BoBacking>>,
+    retained_bos: Vec<Arc<BoBacking>>,
 }
 
 #[derive(Default)]
@@ -465,6 +465,24 @@ impl RenderState {
             }
         }
         self.progress.publish(self.completed(), self.quarantined);
+    }
+
+    /// The jobs of a client, or only its jobs that use `bo`.
+    fn client_jobs(&self, client_id: u64, bo: Option<&Arc<BoBacking>>) -> Fence {
+        let newest = |jobs: &[PendingFence]| {
+            jobs.iter()
+                .filter(|job| job.client_id == client_id)
+                .filter(|job| {
+                    bo.is_none_or(|bo| job.retained_bos.iter().any(|b| Arc::ptr_eq(b, bo)))
+                })
+                .map(|job| job.ring_seq)
+                .max()
+                .unwrap_or(0)
+        };
+        Fence {
+            gfx: newest(&self.in_flight_gfx),
+            sdma: newest(&self.in_flight_sdma),
+        }
     }
 
     fn wait_client_idle_locked(&mut self, client_id: u64) -> bool {
@@ -807,6 +825,8 @@ impl RenderClient {
         let mut buf = [0u8; 8];
         io.read_user(arg, &mut buf)?;
         let handle = drm_abi::read_u32(&buf, 0);
+        let bo = self.inner.lock().bos.get(&handle).cloned();
+        self.wait_before_unmap(Some(&bo.ok_or(Errno::EINVAL)?))?;
         let (bo, pt_ops) = {
             let mut inner = self.inner.lock();
             let Some(bo) = inner.bos.remove(&handle) else {
@@ -1248,6 +1268,17 @@ impl RenderClient {
             write: (flags & drm_abi::AMDGPU_VM_PAGE_WRITEABLE) != 0,
             exec: (flags & drm_abi::AMDGPU_VM_PAGE_EXECUTABLE) != 0,
         };
+
+        match op {
+            drm_abi::AMDGPU_VA_OP_UNMAP => {
+                let bo = self.inner.lock().bos.get(&handle).cloned();
+                self.wait_before_unmap(Some(&bo.ok_or(Errno::ENOENT)?))?;
+            }
+            drm_abi::AMDGPU_VA_OP_CLEAR | drm_abi::AMDGPU_VA_OP_REPLACE => {
+                self.wait_before_unmap(None)?;
+            }
+            _ => {}
+        }
 
         let mut inner = self.inner.lock();
         let mut st = self.dev.state.lock();
@@ -1883,7 +1914,7 @@ impl RenderClient {
                     ring_seq: seq,
                     client_id: self.client_id,
                     user_fence,
-                    _retained_bos: retained_bos,
+                    retained_bos,
                 });
                 (seq, was_idle)
             } else {
@@ -1906,7 +1937,7 @@ impl RenderClient {
                     ring_seq: seq,
                     client_id: self.client_id,
                     user_fence,
-                    _retained_bos: retained_bos,
+                    retained_bos,
                 });
                 (seq, was_idle)
             }
@@ -1950,6 +1981,13 @@ impl RenderClient {
         bos.iter().fold(Fence::DONE, |fence, bo| {
             fence.merge(bo.implicit_fence(self.client_id))
         })
+    }
+
+    /// Programs may free a buffer while their own jobs still use it, and leave the
+    /// wait to the kernel. Without it, the GPU faults on the missing pages.
+    fn wait_before_unmap(&self, bo: Option<&Arc<BoBacking>>) -> FsResult<()> {
+        let jobs = self.dev.state.lock().client_jobs(self.client_id, bo);
+        self.wait_for_jobs(jobs).map(|_| ())
     }
 
     /// Returns whether it had to sleep.
